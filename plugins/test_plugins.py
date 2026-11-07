@@ -46,28 +46,22 @@ class PluginTests(unittest.TestCase):
         return request
 
     def invoke(self, plugin, request, directory=None):
+        # Business validation is tested directly; MCP wire behavior has separate tests.
         directory = directory or PLUGIN_DIRS[plugin]
-        manifest = json.loads((directory / "plugin.json").read_text(encoding="utf-8"))
-        raw = request if isinstance(request, str) else json.dumps(request, ensure_ascii=True, indent=2)
-        process = subprocess.run(manifest["entry"], cwd=directory, env=CHILD_ENV,
-                                 input=raw, text=True, encoding="utf-8", capture_output=True, timeout=10)
-        self.assertEqual(process.returncode, 0, process.stderr)
-        # raw_decode plus suffix check verifies exactly one object, not mixed logs.
-        response, end = json.JSONDecoder().raw_decode(process.stdout)
-        self.assertEqual(process.stdout[end:].strip(), "")
-        self.assertIsInstance(response, dict)
-        self.assertEqual(response["protocol_version"], 1)
-        if isinstance(request, dict):
-            self.assertEqual(response["call_id"], request.get("call_id", ""))
-        self.assertIs(type(response["ok"]), bool)
-        self.assertEqual(set(response), {"protocol_version", "call_id", "ok",
-                                         "result" if response["ok"] else "error"})
-        if not response["ok"]:
-            self.assertEqual(set(response["error"]), {"code", "message"})
-            self.assertIsInstance(response["error"]["code"], str)
-            self.assertIsInstance(response["error"]["message"], str)
-        self.assertEqual(process.stderr, "")
-        return response
+        spec = importlib.util.spec_from_file_location("plugin_under_test", directory / "main.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        if isinstance(request, str):
+            try:
+                request = json.loads(request, parse_constant=lambda x: (_ for _ in ()).throw(ValueError(x)))
+            except ValueError:
+                return {"ok": False, "error": {"code": "INVALID_REQUEST", "message": "invalid JSON"}}
+        try:
+            return {"ok": True, "result": module.execute(request)}
+        except FileNotFoundError as error:
+            return {"ok":False,"error":{"code":"NOT_FOUND","message":str(error)}}
+        except module.PluginError as error:
+            return {"ok": False, "error": {"code": error.code, "message": str(error)}}
 
     def ok(self, plugin, request, directory=None):
         response = self.invoke(plugin, request, directory)
@@ -104,14 +98,14 @@ class PluginTests(unittest.TestCase):
                 manifest = json.loads((directory / "plugin.json").read_text(encoding="utf-8"))
                 self.assertEqual(set(manifest), {"protocol_version", "id", "name", "version",
                                                 "description", "entry", "permissions", "config_schema",
-                                                "default_config", "tools"})
+                                                "default_config", "tools", "transport"})
                 self.assertEqual(manifest["protocol_version"], 1)
                 self.assertEqual(manifest["id"], plugin)
                 self.assertEqual(manifest["entry"], ["python3", "main.py"])
                 check_schema(manifest["config_schema"], manifest["default_config"])
                 for tool in manifest["tools"]:
                     check_schema(tool["input_schema"])
-                    self.assertEqual(tool["requires_confirmation"], plugin == "reports")
+                    self.assertEqual(tool["effect"], "write" if plugin == "reports" else "read")
 
     def test_actual_chinese_demo_search_then_read(self):
         result = self.ok("workspace", self.request("search", {"query": "第三题"}, workspace=str(BASE)))
@@ -332,8 +326,8 @@ class PluginTests(unittest.TestCase):
         for plugin, (tool, arguments) in cases.items():
             with self.subTest(plugin=plugin):
                 destination = self.workspace / "installed" / plugin
-                shutil.copytree(PLUGIN_DIRS[plugin], destination)
-                self.assertEqual({path.name for path in destination.iterdir()}, {"main.py", "plugin.json"})
+                shutil.copytree(PLUGIN_DIRS[plugin], destination, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+                self.assertEqual({path.name for path in destination.iterdir()}, {"main.py", "plugin.json", "mcp_server.py"})
                 result = self.ok(plugin, self.request(tool, arguments), directory=destination)
                 self.assertIsInstance(result, dict)
         self.assertEqual((self.reports / "copied.md").read_text(encoding="utf-8"), "独立复制")

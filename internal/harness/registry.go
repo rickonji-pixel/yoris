@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"sort"
 	"syscall"
+	"time"
 )
 
 // maxRegistryBytes 同时约束读取与写入：超过它的 registry 会被拒绝而不是截断解析。
@@ -32,20 +34,20 @@ type Plugin struct {
 	Config   map[string]any `json:"config"`
 }
 
-// Binding 是模型侧工具名（插件__工具）解析后的执行绑定。
+// Binding 是模型侧工具名（命名空间__工具）解析后的绑定；不承载可信审批权限。
 type Binding struct {
 	PluginID string
 	Tool     Tool
 }
 
-// NewStore 将 workspace/home 绝对化；home 为空时回落到 <workspace>/.harness。
+// NewStore 将 workspace/home 绝对化；home 为空时回落到 <workspace>/.harness-mcp。
 func NewStore(workspace, home string) (*Store, error) {
 	w, err := filepath.Abs(workspace)
 	if err != nil {
 		return nil, err
 	}
 	if home == "" {
-		home = filepath.Join(w, ".harness")
+		home = filepath.Join(w, ".harness-mcp")
 	}
 	h, err := filepath.Abs(home)
 	if err != nil {
@@ -377,33 +379,13 @@ func (s *Store) Configure(id, key string, value any) error {
 	})
 }
 
-// Tools 返回所有已启用插件的工具绑定，命名规则为 插件__工具。
+// Tools 返回宿主内置工具及已启用 MCP 工具，命名规则为 命名空间__工具。
+// Tools is a short-lived discovery for CLI/management. Agent uses Runner.Discover
+// and keeps the same sessions through the task.
 func (s *Store) Tools() (map[string]Binding, error) {
-	r, err := s.load()
-	if err != nil {
-		return nil, err
-	}
-
-	bindings := map[string]Binding{}
-	for id, installed := range r.Plugins {
-		// Disabled code is not part of runtime discovery, even if its files broke.
-		// 禁用插件即使文件损坏也不影响运行，因此先跳过再做加载。
-		if !installed.Enabled {
-			continue
-		}
-
-		p, err := s.Get(id)
-		if err != nil {
-			return nil, fmt.Errorf("enabled plugin %s cannot load: %w; disable it to isolate its tools", id, err)
-		}
-		if err = p.Manifest.ConfigSchema.Validate(p.Config, true); err != nil {
-			return nil, fmt.Errorf("%s config: %w", p.Manifest.ID, err)
-		}
-
-		// validName 禁止 "__"，因此该前缀可以无歧义地拆回插件与工具名。
-		for _, t := range p.Manifest.Tools {
-			bindings[p.Manifest.ID+"__"+t.Name] = Binding{PluginID: p.Manifest.ID, Tool: t}
-		}
-	}
-	return bindings, nil
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	runner := &Runner{Store: s}
+	defer runner.Close()
+	return runner.Discover(ctx)
 }

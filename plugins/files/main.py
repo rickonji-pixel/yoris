@@ -340,29 +340,8 @@ def finite_float(value):
 
 
 def main():
-    response = {"protocol_version": 1, "call_id": ""}
-    try:
-        data = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
-        if len(data) > MAX_REQUEST_BYTES:
-            fail("INVALID_REQUEST", "请求超过 512 KiB")
-        request = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
-                             parse_constant=reject_constant, parse_float=finite_float)
-        if isinstance(request, dict) and isinstance(request.get("call_id"), str):
-            response["call_id"] = request["call_id"]
-        response.update(ok=True, result=execute(request))
-    except PluginError as error:
-        response.update(ok=False, error={"code": error.code, "message": str(error)})
-    except (ValueError, UnicodeError, RecursionError):
-        response.update(ok=False, error={"code": "INVALID_REQUEST", "message": "请求必须为严格的单个 UTF-8 JSON，不允许重复键或非有限数字"})
-    except FileNotFoundError:
-        response.update(ok=False, error={"code": "NOT_FOUND", "message": "授权目录或指定路径不存在"})
-    except NotADirectoryError:
-        response.update(ok=False, error={"code": "NOT_DIRECTORY", "message": "指定路径不是目录"})
-    except OSError as error:
-        response.update(ok=False, error={"code": "IO_ERROR", "message": "文件操作失败：" + str(error)})
-    except Exception:
-        response.update(ok=False, error={"code": "INTERNAL_ERROR", "message": "插件发生未预期错误"})
-    sys.stdout.write(json.dumps(response, ensure_ascii=False, allow_nan=False) + "\n")
+    from mcp_server import serve
+    serve(execute, PluginError, os.path.dirname(os.path.abspath(__file__)))
 
 
 if __name__ == "__main__":

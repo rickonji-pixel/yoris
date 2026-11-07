@@ -11,7 +11,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def main():
-    files = [ROOT / name for name in ('go.mod', '.gitignore', 'TASK_BRIEF.md', 'HANDOFF.md')]
+    files = [ROOT / name for name in ('go.mod', 'go.sum', '.gitignore', 'TASK_BRIEF.md', 'HANDOFF.md')]
     for folder in ('cmd', 'internal', 'plugins', 'examples', 'scripts', 'tests'):
         files += [p for p in (ROOT / folder).rglob('*')
                   if p.is_file() and p.suffix != '.pyc' and '__pycache__' not in p.parts]
@@ -22,14 +22,14 @@ def main():
     files += [ROOT / 'review' / 'runtime-tools-20261104-1533.md']
     files += list((ROOT / 'outputs' / 'reports').glob('*.md'))
     files += list((ROOT / 'outputs' / 'plugins').glob('*.zip'))
-    secret = os.environ.get('OPENROUTER_API_KEY', '').encode()
+    secrets = [os.environ.get(name, '').encode() for name in ('OPENROUTER_API_KEY','REVIEWER_API_KEY')]
     for path in files:
         if path.is_symlink() or not path.is_file():
             raise RuntimeError(f'Expected a regular deliverable: {path.relative_to(ROOT)}')
         content = path.read_bytes()
-        if secret and secret in content:
+        if any(secret and secret in content for secret in secrets):
             raise RuntimeError(f'Credential detected; refusing package: {path.relative_to(ROOT)}')
-        if re.search(rb'sk-or-v1-[A-Za-z0-9]{20,}', content):
+        if re.search(rb'sk-[A-Za-z0-9_-]{24,}', content):
             raise RuntimeError(f'Possible credential detected; refusing package: {path.relative_to(ROOT)}')
     ROOT.joinpath('.work').mkdir(exist_ok=True)
     temporary = ROOT / '.work/harness-source.zip'
@@ -40,7 +40,7 @@ def main():
         assert archive.testzip() is None
         names = archive.namelist()
         assert not any('.work' in pathlib.PurePosixPath(n).parts or
-                       '.harness' in pathlib.PurePosixPath(n).parts or
+                       '.harness' in pathlib.PurePosixPath(n).parts or '.harness-mcp' in pathlib.PurePosixPath(n).parts or
                        '.secrets' in pathlib.PurePosixPath(n).parts or
                        pathlib.PurePosixPath(n).is_absolute() for n in names)
         for name in ('cmd/harness/main.go', 'plugins/workspace/main.py',

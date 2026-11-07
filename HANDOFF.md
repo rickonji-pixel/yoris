@@ -1,5 +1,41 @@
 # 第三题交接
 
+## 2026-11-08 MCP 管理页与审批方案
+
+已实现 /mcp 独立管理页，聊天侧栏入口；单服务连接检查、真实 tools/list、配置/启停、ZIP 预览/信任安装与故障隔离。Go race/vet/build、原页面回归及独立 Chrome 实际交互/窄屏测试通过；测试结果见 .work/mcp-page。正常服务地址 http://127.0.0.1:8764/mcp。
+
+用户已授权审批分流，已完成并验证：宿主原生注册工具显式 ApprovalAuto 才免审核，默认 Review；现有所有 MCP 一律模型审批。allow 执行，deny 拒绝，ask/模型异常转人工。destructive 只是风险信息，由模型综合用户授权、具体对象与影响范围判断，不再强制转人工；提示词已同步。新增原生 current_time 并实测自动通过路径，插件不能冒用 builtin 命名空间。必要的参数冻结、拒绝去重、配置复查和取消检查保留。Go race/vet、53 Python、Node、CLI 与 Chrome 通过；真实审核合成案例证明已授权 destructive 可 allow、越权 destructive 为 deny。整体审查还修正模型工具别名冲突、旧 UI 审批提示、面板直调插件描述混入用户授权的问题；清单与上下文处理记录见 .work/approval-review.md。
+
+## 2026-11-07 MCP 与模型审批（当前）
+
+已用官方 Go SDK v1.6.0 迁移到 MCP stdio，任务内复用服务进程，工具以 tools/list 为准。独立审核使用腾讯 TokenHub ep-itcfepxk；凭据在被忽略的 .secrets/reviewer.env，web.sh 加载，不能输出或打包。annotations 完整交模型参考，不可信；破坏性声明交模型综合判断，模型不可用/结果非法转人工。拒绝去重、冻结参数、批准后复查和副作用未知保护保留。
+
+默认 .harness-mcp 与旧 .harness 隔离，迁移内置配置/启用状态；旧服务未重启。新页面启动：sh scripts/web.sh --addr 127.0.0.1:8764。阅读 MCP/审批分别从 internal/harness/mcp.go、reviewer.go、runner.go 入手；接入文档见 outputs/PLUGIN_PROTOCOL.md。此轮仍未实现操作系统沙盒或远端 MCP HTTP。
+
+实测：三个 Go 包全量 race、vet、构建；53 个 Python 测试；Node 流式回归；真实 CLI 安装/动态扩展/审批/取消与进程清理；独立官方 SDK 服务器、嵌套参数和连接复用均通过。真实腾讯审核的合成读取允许、越权删表拒绝、窃取凭据拒绝通过。没有重跑主模型完整任务，不把审核测试冒充主 Agent 能力验收。未提交 Git。
+
+## 2026-11-07 审批简化（历史，已被 MCP 与模型审批替代）
+
+按用户要求删除 Policy/Rule、--policy 及规则样例；审批入口为 internal/harness/approval.go。read/write 自动执行，destructive/unknown 询问。拒绝仍按同 task 内工具名和完整参数去重，未知写入结果保护、冻结及执行前复查保留。旧 requires_confirmation=true 转 unknown 保留人工确认，false 转 read。已安装副本不改：本机 reports 仍为旧标记，需确认；新源插件 write 自动执行。未实现沙盒或 MCP 接入，不可信插件无法靠自报 effect 保证安全。动态插件流程、信任边界和后续建议已修订 DESIGN 与 README。
+
+本轮不提交、不重启已有服务。最终验证结果见 DESIGN 当前节。
+
+本轮实测：三个 Go 包全量 go test -race ./...、go vet、构建通过；Node 语法与流式页面回归通过。真实 CLI 插件集成验证普通 write 无审批写入、高风险拒绝不写入/批准写入、同名文件不覆盖、启停、动态安装扩展及取消父子进程回收通过。HTTP 测试验证 write 自动完成，destructive/unknown 等待且拒绝后无文件；旧标记转换、相同参数拒绝和写入结果未知保护均通过。未调用真实模型，本轮未重复未改动的 Python 插件测试，也未新增浏览器人工验收；已有服务、安装副本与用户配置不变。
+
+## 2026-11-07 第一阶段审批实现与长期目标更新
+
+用户已明确未来三天目标：通用编码 Agent 处理常见中型仓库的开发/调试/测试，并覆盖大部分日常办公。已写入本项目 AGENTS.md、现有 DESIGN 和用户要求的记忆更新笔记；不把目标描述为已完成。
+
+本轮审批改为宿主 Policy 的 allow/ask/deny 三态，CLI/Web 共用 --policy 文件。effect（read/write/unknown）独立描述副作用；默认 read 允许、其他询问。规则精确匹配工具、参数/配置子集与工作目录，deny > ask > allow。allow 规则须绑定绝对 workspace，详细样例和启动方式见 outputs/README.md。人工拒绝只缓存相同工具与完整参数；更改参数可以重新审批，纯 JSON 排版/同值数字不能绕过。效果未知的写工具继续阻止盲重试。
+
+清理：移除 --approve-writes 整批放行、运行时 RequiresConfirmation、Agent 整工具拒绝表、Web 中转 approval 缓存、前端闲置的事件标题表和 detail 函数。旧插件清单只在读取入口转换，新旧字段同时出现拒绝；不覆盖实际安装副本或用户配置。ApprovalRequest 直接传给审批回调，规则决定与人工批准都记录事件。无审核模型、无持久审批、无强制沙盒。未自动提交本轮代码。
+
+阅读顺序：internal/harness/policy.go → runner.go 的冻结/策略/审批分支 → internal/webapp/tasks.go 的 approve → internal/harness/agent.go 的效果未知保护。流式阅读：agent.go 的 CompleteStream → stream.go 的 readCompletionStream / textBatch → Agent.Run 的完整消息回填；游标不在本轮重复展开。
+
+实测（2026-11-07）：三个 Go 包的全量 race 测试、go vet、构建通过；Node 语法/流式页面测试通过；Python 插件 24 项、文件工具 29 项通过。新增规则测试覆盖默认策略、规则优先级及工作区/参数/配置范围、精确拒绝与改参重新审批、跨 task 清空拒绝、拒绝优先于规则放行、未声明效果默认询问和旧清单转换；CLI/Web 集成用真实插件验证自动允许会写入、拒绝/等待审批不会写入。真实 CLI 冒烟验证安装、配置、读写、审批、动态扩展及 SIGINT 回收父子进程通过。首次冒烟的取消夹具未声明 effect，按新默认值等待审批，补齐 write 声明和明确批准后通过，未放宽生产策略。流式协议与实际供应商本轮未新增联机验收；此前 OpenRouter 返回 401（User not found），不能当作真实模型通过。已有服务未重启，旧配置、安装副本与 MVP 基准未修改。
+
+运行：sh scripts/web.sh --addr 127.0.0.1:8764；不加 --policy 使用默认审批。要启用规则，按 examples/approval-policy.json 填写真实 workspace 后加 --policy /绝对路径/policy.json。源码和 outputs/harness 已更新，新进程使用新版本，现有进程不自动更新。
+
 ## 2026-11-07 审批学习开始
 
 已基于当前源码梳理触发条件、Web 等待/恢复执行、拒绝与配置变化、CLI 预授权，以及与 Codex Auto-review 的区别，记录于 outputs/DESIGN.md 顶部。此轮没有新增自动审批策略；现状仍是工具级布尔标记，命令行 --approve-writes 为整次运行预授权，网页逐次确认。审批定向 race 测试在三个 Go 包通过。当前源码作为仓库首份基线提交；运行数据、密钥、二进制与历史归档留在本地，不纳入版本库。

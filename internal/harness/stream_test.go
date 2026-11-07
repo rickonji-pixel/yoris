@@ -99,7 +99,7 @@ func TestStreamToolFragmentsAndPrivateReasoningReachNextStep(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body + "data: [DONE]\n\n"))}, nil
 	})}
 	var events []Event
-	answer, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Store: s, Emit: func(e Event) { events = append(events, e) }}}).Run(context.Background(), "test")
+	answer, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Reviewer: fixtureReview, Store: s, Emit: func(e Event) { events = append(events, e) }}}).Run(context.Background(), "test")
 	if err != nil || answer != "完成" || requests != 2 {
 		t.Fatalf("%q %v requests=%d", answer, err, requests)
 	}
@@ -131,7 +131,7 @@ func TestBrokenStreamNeverExecutesTool(t *testing.T) {
 	s, _ := fixture(t, successfulScript, false)
 	body := streamFrame(map[string]any{"role": "assistant", "content": "准备操作", "tool_calls": []any{map[string]any{"index": 0, "id": "call", "type": "function", "function": map[string]any{"name": "fixture__run", "arguments": "{\"text\":\"x\"}"}}}}, "tool_calls")
 	var events []Event
-	_, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: streamHTTP(body)}, Runner: &Runner{Store: s, Emit: func(e Event) { events = append(events, e) }}}).Run(context.Background(), "test")
+	_, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: streamHTTP(body)}, Runner: &Runner{Reviewer: fixtureReview, Store: s, Emit: func(e Event) { events = append(events, e) }}}).Run(context.Background(), "test")
 	if err == nil {
 		t.Fatal("accepted stream without DONE")
 	}

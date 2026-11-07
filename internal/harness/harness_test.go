@@ -22,13 +22,13 @@ func fixture(t *testing.T, script string, confirm bool) (*Store, Binding) {
 	}
 	no := false
 	schema := Schema{Type: "object", Properties: map[string]Property{"text": {Type: "string"}}, Required: []string{"text"}, AdditionalProperties: &no}
-	m := Manifest{ProtocolVersion: 1, ID: "fixture", Name: "Test plugin", Version: "1", Description: "Independent test process", Entry: []string{"python3", "main.py"}, Permissions: []string{}, ConfigSchema: Schema{Type: "object", Properties: map[string]Property{"root": {Type: "string"}}, Required: []string{"root"}, AdditionalProperties: &no}, DefaultConfig: map[string]any{"root": "."}, Tools: []Tool{{Name: "run", Description: "Run test tool", InputSchema: schema, RequiresConfirmation: confirm}}}
+	m := Manifest{ProtocolVersion: 1, Transport: "stdio", ID: "fixture", Name: "Test plugin", Version: "1", Description: "Independent test process", Entry: []string{"python3", "main.py"}, Permissions: []string{}, ConfigSchema: Schema{Type: "object", Properties: map[string]Property{"root": {Type: "string"}}, Required: []string{"root"}, AdditionalProperties: &no}, DefaultConfig: map[string]any{"root": "."}, Tools: []Tool{{Name: "run", Description: "Run test tool", InputSchema: toolSchema(schema), Effect: map[bool]Effect{false: EffectRead, true: EffectDestructive}[confirm]}}}
 	data, _ := json.Marshal(m)
 	if err := os.WriteFile(filepath.Join(source, "plugin.json"), data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	prefix := "import sys,json,os,time,subprocess\nr=json.load(sys.stdin)\n"
-	if err := os.WriteFile(filepath.Join(source, "main.py"), []byte(prefix+script), 0600); err != nil {
+	prefix := fixtureServerPrefix(script)
+	if err := os.WriteFile(filepath.Join(source, "main.py"), []byte(prefix), 0600); err != nil {
 		t.Fatal(err)
 	}
 	s, err := NewStore(root, filepath.Join(root, "state"))
@@ -84,16 +84,16 @@ func TestRegistryAndConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	tools, _ := s.Tools()
-	if len(tools) != 0 {
+	if _, exposed := tools["fixture__run"]; exposed {
 		t.Fatal("disabled tools exposed")
 	}
-	r := (&Runner{Store: s}).Call(context.Background(), b, map[string]any{"text": "hi"}, "x")
+	r := (&Runner{Reviewer: fixtureReview, Store: s}).Call(context.Background(), b, map[string]any{"text": "hi"}, "x")
 	requireCode(t, r, "PLUGIN_DISABLED")
 	if err = s.Enable("fixture", true); err != nil {
 		t.Fatal(err)
 	}
 	tools, _ = s.Tools()
-	if len(tools) != 1 {
+	if _, restored := tools["fixture__run"]; !restored {
 		t.Fatal("enable did not restore")
 	}
 }
@@ -142,15 +142,15 @@ func TestInstallRejectsSymlinksAndUnknownProtocol(t *testing.T) {
 func TestRunnerSuccessNoCredentialAndApproval(t *testing.T) {
 	t.Setenv("OPENROUTER_API_KEY", "test-secret-never-forward")
 	s, b := fixture(t, successfulScript, false)
-	r := (&Runner{Store: s}).Call(context.Background(), b, map[string]any{"text": "hello"}, "c1")
-	if !r.OK || !strings.Contains(string(r.Result), `"has_key": false`) {
+	r := (&Runner{Reviewer: fixtureReview, Store: s}).Call(context.Background(), b, map[string]any{"text": "hello"}, "c1")
+	if !r.OK || !strings.Contains(string(r.Result), `"has_key":false`) {
 		t.Fatalf("unexpected success: %+v", r)
 	}
 	s, b = fixture(t, successfulScript, true)
-	runner := &Runner{Store: s}
+	runner := &Runner{Reviewer: fixtureReview, Store: s}
 	r = runner.Call(context.Background(), b, map[string]any{"text": "x"}, "c2")
-	requireCode(t, r, "USER_DENIED")
-	runner.Approve = func(context.Context, Binding, map[string]any) bool { return true }
+	requireCode(t, r, "APPROVAL_REQUIRED")
+	runner.Approve = func(context.Context, ApprovalRequest) bool { return true }
 	if r = runner.Call(context.Background(), b, map[string]any{"text": "x"}, "c3"); !r.OK {
 		t.Fatal(r.Error)
 	}
@@ -171,7 +171,7 @@ func TestRunnerFailurePaths(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			s, b := fixture(t, c.script, false)
-			r := (&Runner{Store: s, Timeout: 2 * time.Second}).Call(context.Background(), b, map[string]any{"text": "x"}, "x")
+			r := (&Runner{Reviewer: fixtureReview, Store: s, Timeout: 2 * time.Second}).Call(context.Background(), b, map[string]any{"text": "x"}, "x")
 			requireCode(t, r, c.code)
 		})
 	}
@@ -181,7 +181,7 @@ func TestRunnerTimeoutKillsDescendant(t *testing.T) {
 	script := fmt.Sprintf("child=subprocess.Popen(['python3','-c','import time;time.sleep(60)'])\nopen(%q,'w').write(str(child.pid))\ntime.sleep(60)\n", pidfile)
 	s, b := fixture(t, script, false)
 	start := time.Now()
-	r := (&Runner{Store: s, Timeout: 500 * time.Millisecond}).Call(context.Background(), b, map[string]any{"text": "x"}, "x")
+	r := (&Runner{Reviewer: fixtureReview, Store: s, Timeout: 500 * time.Millisecond}).Call(context.Background(), b, map[string]any{"text": "x"}, "x")
 	requireCode(t, r, "TOOL_TIMEOUT")
 	if time.Since(start) > 3*time.Second {
 		t.Fatal("timeout cleanup too slow")

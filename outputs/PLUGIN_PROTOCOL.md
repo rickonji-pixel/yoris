@@ -1,126 +1,49 @@
-# 本地 Harness 插件协议 v1
+# MCP 插件接入
 
-插件是一个可复制的目录，至少包含 `plugin.json` 和入口脚本。宿主读取清单、安装整个目录，并通过 stdin/stdout JSON 调用入口。业务能力由插件提供，宿主不内置 workspace、reports 或 echo 的实现，也不按插件名分支。
+当前宿主使用官方 Go MCP SDK v1.6.0，只接入 **stdio**：宿主启动本机子进程，通过标准输入/输出交换 JSON-RPC 2.0 消息。没有实现远端 Streamable HTTP、resources、prompts 或 sampling；不要向服务声明尚未实现的能力。
 
-## 最短开发路径
+## 一次 task 的流程
 
-复制本题 `examples/echo-plugin/` 到一个新目录，修改清单的 id、工具说明和 Python 业务逻辑，再安装。无需改宿主源码、无需重编译。三个已有插件目录都独立，仅依赖 Python 标准库，不依赖安装目录外的公共代码。
+1. 原生内置工具由宿主注册（Auto 才免审核，默认 Review），保留 `builtin` 命名空间，MCP 不能注册同名服务。下述 MCP 工具全部进模型审核。读取启用的安装包，校验本地配置并启动对应 MCP Server。
+2. `initialize` 协商协议版本/能力，再发送 `notifications/initialized`。
+3. 调用 `tools/list` 获取实际工具名、说明、JSON Schema 与可选 annotations，处理分页。
+4. 将工具列表交给主模型；主模型提出调用，宿主校验参数并冻结操作快照。
+5. 审批模型返回 `allow`（允许）、`ask`（人工确认）或 `deny`（拒绝）。破坏性标记交模型结合授权、对象与影响范围综合判断，不额外强制人工。ask 或审核异常/未配置转人工；deny 不执行。
+6. 允许后调用 `tools/call`；将结果/错误送回主模型。task 内复用会话，结束时关闭进程。
 
-```sh
-cd /Users/rickon/learn/manus/3
-./outputs/harness install ./examples/echo-plugin --trust
-./outputs/harness config echo prefix '"[自定义] "'
-./outputs/harness enable echo
-./outputs/harness call echo echo '{"text":"插件协议已运行"}'
-```
+`tools/list`、`tools/call` 是 JSON-RPC 方法名，不是 HTTP URL。声明 tools 能力的服务器需要实现工具方法；只提供资源的 MCP Server 不必声明 tools。`notifications/tools/list_changed` 是可选能力，本项目固定 task 开始时的工具快照，新 task 重新发现。
 
-如果 echo 已安装，重复安装会失败；可以通过 `--home .work/my-developer-state` 使用新的注册表验证，不必删除其他状态。
+## 安装包与标准协议的分工
 
-## 清单
-
-`plugin.json` 是严格 JSON，未知字段/不支持的 schema 关键词会失败，协议版本目前只接受 1：
+`plugin.json` 是本项目的安装/启动配置，**不属于 MCP 标准**。保留 `protocol_version: 1` 作为安装包版本；线上的 MCP 版本另由 initialize 协商，内置 Python 服务为 `2025-06-18`。
 
 ```json
 {
   "protocol_version": 1,
-  "id": "echo",
-  "name": "Configurable Echo",
-  "version": "0.1.0",
-  "description": "Return input text with a configured prefix.",
+  "transport": "stdio",
+  "id": "my_server",
+  "name": "我的 MCP 服务",
+  "version": "1",
+  "description": "本地工具服务",
   "entry": ["python3", "main.py"],
   "permissions": [],
-  "config_schema": {
-    "type": "object",
-    "properties": {"prefix": {"type": "string"}},
-    "required": ["prefix"],
-    "additionalProperties": false
-  },
-  "default_config": {"prefix": "[echo] "},
-  "tools": [{
-    "name": "echo",
-    "description": "Echo text with a prefix.",
-    "requires_confirmation": false,
-    "input_schema": {
-      "type": "object",
-      "properties": {"text": {"type": "string"}},
-      "required": ["text"],
-      "additionalProperties": false
-    }
-  }]
+  "config_schema": {"type":"object","properties":{},"additionalProperties":false},
+  "default_config": {}
 }
 ```
 
-id 和工具名：以小写字母开头，只含小写字母、数字、下划线，不含双下划线；宿主合成模型函数名 `<id>__<tool>`，总长最多 64 字符。一个注册表中的 id 不可重复，插件内工具名不可重复。name/version/description 必须非空。
+当前入口格式限定为 `[解释器名, 包内相对脚本]`。接入现有 stdio 服务可提供启动包装脚本；不要求第三方服务采用私有请求格式。安装时确认信任，安装后默认禁用。包内 `tools` 可省略；内置 Python 服务用它生成 tools/list，宿主始终以服务实际返回为准。配置通过 `HARNESS_PLUGIN_CONFIG`、工作区通过 `HARNESS_WORKSPACE` 提供；第三方包装脚本可将配置转换为服务需要的环境或参数。主模型与审批模型密钥不传给子进程。
 
-entry 当前仅支持两个 argv：`[解释器名, 相对入口脚本]`，如 `python3 main.py`。不通过 shell 拼接运行。脚本必须是插件目录内的普通文件，不得越界。解释器从宿主 PATH 查找；缺失时工具返回 PROCESS_START。安装拒绝符号链接与特殊文件，限制最多 256 个文件、总计 4 MiB。
+工具 schema 支持嵌套对象/数组及本地引用；禁止网络加载 `$ref`。配置表单仍只支持扁平字段。模型侧工具名采用 `插件__工具`；不符合模型命名要求的名称使用稳定别名，调用 MCP 时仍使用原名。
 
-permissions 是告知用户的声明，不是 OS 权限执行器。安装需要人工确认可信代码或显式 `--trust`。工具的 requires_confirmation=true 会触发宿主审批；默认 false，开发者应诚实标记所有有副作用的工具。`--approve-writes` 是调用者对本次运行中已启用确认类工具的明确预授权，不是覆盖文件或提权授权；只对检查过的插件使用。
+## 审批与边界
 
-## 支持的 schema 子集
+annotations 是工具作者的可选声明，包括 `readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`。审批模型同时看声明、完整参数、用户目标、工作区与脱敏配置。声明不可信：只读标记与删除参数冲突时应按实际操作判断；缺失标记本身不等于需要拒绝。
 
-顶层只能为object，必须有properties和additionalProperties=false；required可省略。属性只支持string、integer、number、boolean，可带description和非空同类型enum。integer按原始精确数字判断，接受数学整数5、5.0、5e0并在传给插件前规范为整数5；不接受5.0000000000000001、超安全整数、字符串数字或bool。number保留原始数字且要求有限；数值表示最多128字符、十进制指数范围-308～308，拒绝超大指数避免资源消耗。已有程序内float64参数仍支持。
+审批服务未配置、超时、HTTP 错误或结果无法解析时回到人工；同 task 内已被用户拒绝的同一工具和完整参数不再重复询问，参数修改后重新审批。批准后再次检查插件启用/配置/清单与取消状态。审批回调不能修改最终冻结参数。
 
-不支持嵌套对象/数组、`$ref`、minimum、maxLength、default 或通用 JSON Schema。这些需要在插件业务中检查，不能把未知关键词放进清单让宿主忽略。宿主检查必填、类型、enum 和未知字段；插件再次检查业务语义，例如路径、字节数和搜索数量。
+**MCP 和模型审批均不是沙盒。** 发现工具必须先启动服务，恶意进程可能在 tools/call 之前就作恶；当前只运行用户信任的代码。目录边界由内置业务工具检查，外部进程尚未受操作系统文件/网络隔离，不能据此声称能安全运行任意插件。
 
-default_config 只能包含 schema 已知字段。安装允许必填配置尚未填写，插件默认禁用；禁用状态可逐项配置，启用时要求必填配置完整。已启用插件的配置更新要求完整有效。注册表整体含换行最多 1 MiB，候选状态写入前检查；无效或超限配置更新不替换旧文件，原值保持。
+发现握手最多 10 秒；每服务最多 256 工具、32 页；报文每行 1 MiB、会话 stdout 合计 16 MiB、stderr 合计 16 KiB。取消/超时关闭会话并回收进程组，不自动重连或重放调用。请求已发出而结果未知时保留副作用未知提示，写操作不能盲重试；杀进程不能回滚远端效果。
 
-宿主严格JSON要求有效UTF-8，拒绝各层重复成员、多个JSON值和超过128层嵌套；包括清单、模型工具参数、插件返回和HTTP输入。单个CLI配置值可为标量，工具arguments必须是object。校验成功后统一规范整数，审批与实际执行使用同一取值，不在解析前舍入。
-
-## 调用与返回
-
-每次调用启动一个新进程，cwd 为安装副本目录。宿主向 stdin 写一个 JSON 对象后关闭，插件读取到 EOF。相对 root 必须基于请求中的 workspace，不能基于安装目录。
-
-```json
-{
-  "protocol_version": 1,
-  "call_id": "example-1",
-  "tool": "echo",
-  "arguments": {"text": "hello"},
-  "config": {"prefix": "[custom] "},
-  "workspace": "/absolute/path/to/3"
-}
-```
-
-stdout 恰好一个 JSON 对象，末尾允许空白或换行。成功和业务失败都退出 0：
-
-```json
-{"protocol_version":1,"call_id":"example-1","ok":true,"result":{"text":"[custom] hello"}}
-```
-
-```json
-{"protocol_version":1,"call_id":"example-1","ok":false,"error":{"code":"INVALID_ARGUMENTS","message":"text must be a string"}}
-```
-
-成功必须有 result，不能有 error；result 可为任意 JSON，包括 null。失败必须有非空 error.code/error.message，不能有 result。call_id 必须原样回传，protocol_version 必须为 1，ok 必须存在且为布尔值。不允许将业务日志写入 stdout；诊断写 stderr。
-
-非零退出视为 PROCESS_EXIT，即使 stdout 看似有效也不视为业务成功。无结果、非法 JSON、多对象、日志混入、版本/call_id 不匹配和缺失字段，均为 PROTOCOL_ERROR。宿主将标准成功或错误对象反馈给模型；插件无需知道模型协议或调用 LLM。
-
-插件仍只返回上述v1字段。宿主交给模型/事件的响应另附source=host或plugin；source与effects_unknown只能由宿主生成，插件不可伪造。插件的业务USER_DENIED代码不会当成宿主用户拒绝；真正审批拒绝仍阻止同工具在当前Run重试。
-
-## 生命周期与运行边界
-
-每次调用是无状态进程，只保存明确约定的业务产物。配置随每次请求传入，修改后下一次生效。插件默认 10 秒限时，stdout 上限 1 MiB、stderr 16 KiB，宿主请求上限 512 KiB。超时、取消或输出超限会停止本次进程组并回收，返回 TOOL_TIMEOUT、CANCELLED 或 OUTPUT_LIMIT。不要 fork/daemonize 逃离进程组；恶意进程脱离组不在这个可信协议保证内。
-
-进程已启动后发生宿主退出/超时/协议错误，effects_unknown=true：错误不证明没有副作用。确认类工具出现该状态后，当前Run阻止该工具再次执行（包含改参数），返回RETRY_UNSAFE，允许只读核对并要求用户确认后另开任务；不自动重放或回滚。状态只在本次Run内，直接call仍由用户控制是否重发；未声明确认的第三方副作用不能被完整识别，仍依赖可信插件诚实声明。明确业务失败继续回传供模型修正，不一律中止。
-
-子进程不继承宿主完整环境，只接收 PATH、LANG、LC_ALL、TMPDIR 以及 Python 编码/禁字节码选项。OPENROUTER_API_KEY 不传入环境、请求或配置。插件不能依赖 HOME 或宿主其他环境变量；必要业务配置写入 config，但不在 config 存密钥。
-
-审批事件补 plugin_id/version、绝对 workspace 和本次配置上下文。仅通用公开目录字段 root 展示原值，其他第三方配置值默认 [REDACTED]；完整参数按工具合同展示。宿主不替未知插件计算目标业务路径。实际请求在审批前序列化冻结；执行和比较仍使用完整配置，不用脱敏值替换业务参数。
-
-启用状态既决定模型可见工具，也在执行前及审批后紧邻启动处重查。已禁用返回 PLUGIN_DISABLED，清单/配置与快照不同返回 PLUGIN_CHANGED，需重新发起而不悄悄改用新值。等待审批不算子进程已开始，不持锁等待输入；不承诺消除最后检查后的极短窗口，不中止已经启动的进程。Agent 工具列表是启动快照，新装/启用工具在下一次 run 出现。
-
-工具发现跳过注册表中的禁用项，不加载其损坏清单，健康工具仍可运行；启用中的损坏项明确报插件ID和disable隔离建议，不静默消失。管理list/网页插件列表暂仍完整校验，损坏时明确报错，不显示假健康状态。安装将初始与复制后清单比较，变化拒绝并清理；按实际复制字节实施4MiB总限额，但不是OS沙箱、代码签名或对恶意同用户文件修改的完整防护。
-
-## 两个主要插件的业务合同
-
-workspace.root 默认 `examples/workspace`。search(query,limit=5) 返回 matches，包含 path/line/text，以及 scanned_files/truncated；limit 范围 1～20。read(path) 返回 path/content/bytes。支持 UTF-8 `.md`/`.txt`，单文件最多 256 KiB、最多扫描 200 个文件。拒绝越界、隐藏路径、符号链接、非普通文件。truncated 表示限额导致提前停止，不保证一定还有更多匹配。
-
-reports.root 默认 `outputs/reports`。save(filename,content) 返回绝对 path 与 UTF-8 bytes。filename 必须为非隐藏、无目录分隔符或 `..` 的简单 `.md` 文件名。最多 128 KiB，排他创建不覆盖，拒绝符号链接（包括输出目录的祖先）。可捕获的写入/fsync 失败会清理本次未完成文件；硬杀或断电不能保证自动清理。
-
-echo.prefix 可配置，echo(text) 返回 prefix+text；它是协议模板，不计入两个主要实用插件。
-
-## 安全声明
-
-**本协议不是安全沙箱。** 信任提示、环境白名单、路径检查和审批降低误用风险，不能限制恶意插件以当前用户权限自行读文件或联网。权限声明不是 OS 授权。工具内容会经宿主发送到官方 OpenRouter，AI 运行不完全离线。只安装检查过的本地插件，只向模型提供可发送的资料。
-
-当前平台验证为 macOS arm64；宿主使用 POSIX flock/进程组，插件使用 dir_fd/O_NOFOLLOW，未承诺 Windows。没有远程商店、升级/卸载、后台服务或持久插件会话。
+标准参考：[工具](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)、[生命周期](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle)、[传输](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)。

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ const DefaultAddress = "127.0.0.1:8763"
 
 // Config 是 web 适配层的启动参数；Client 为 nil 表示模型不可用，但插件管理仍可工作。
 type Config struct {
+	Reviewer           harness.ReviewFunc
 	Store              *harness.Store
 	Client             *harness.ModelClient
 	ModelError         string
@@ -39,14 +41,15 @@ type Config struct {
 
 // Server 持有本地 HTTP 状态：token 每次启动随机生成，runs/previews 只在内存中。
 type Server struct {
-	config   Config
-	ctx      context.Context
-	token    string
-	mu       sync.Mutex
-	runs     map[string]*run
-	order    []string
-	active   *run
-	previews map[string]preview
+	config     Config
+	ctx        context.Context
+	token      string
+	mu         sync.Mutex
+	runs       map[string]*run
+	order      []string
+	active     *run
+	previews   map[string]preview
+	checkSlots chan struct{}
 }
 
 // randomID 生成 16 字节的 OS 随机 ID；随机源不可用时直接 panic，安全令牌不能降级。
@@ -86,7 +89,7 @@ func New(ctx context.Context, c Config) (*Server, error) {
 	if c.MaxTurns < 1 || c.MaxCalls < 1 || c.Timeout < 0 {
 		return nil, fmt.Errorf("positive budgets required")
 	}
-	return &Server{config: c, ctx: ctx, token: randomID(), runs: map[string]*run{}, previews: map[string]preview{}}, nil
+	return &Server{config: c, ctx: ctx, token: randomID(), runs: map[string]*run{}, previews: map[string]preview{}, checkSlots: make(chan struct{}, 3)}, nil
 }
 
 // Serve 启动监听直到 ctx 取消；关闭顺序是“先取消 run，再关闭 HTTP”，避免 handler 卡在审批上。
@@ -160,6 +163,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		switch r.URL.Path {
+		case "/api/mcp/servers":
+			s.listMCP(w, r)
+		case "/api/mcp/check":
+			s.checkMCP(w, r)
 		case "/api/plugins":
 			if !method(w, r, "GET") {
 				return
@@ -168,6 +175,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				apiError(w, 500, err.Error())
 				return
+			}
+			discovered, err := s.config.Store.Tools()
+			if err != nil {
+				apiError(w, 500, err.Error())
+				return
+			}
+			for i := range p {
+				if !p[i].Enabled {
+					continue
+				}
+				p[i].Manifest.Tools = []harness.Tool{}
+				for _, binding := range discovered {
+					if binding.PluginID == p[i].Manifest.ID {
+						p[i].Manifest.Tools = append(p[i].Manifest.Tools, binding.Tool)
+					}
+				}
+				sort.Slice(p[i].Manifest.Tools, func(a, b int) bool { return p[i].Manifest.Tools[a].Name < p[i].Manifest.Tools[b].Name })
 			}
 			reply(w, 200, p)
 		case "/api/plugins/config":
@@ -236,8 +260,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, map[string]any{"routes": []any{map[string]string{"path": "/", "title": "Local Plugin Agent Harness"}}})
 		return
 	}
-	if r.URL.Path == "/" {
-		b, err := assets.ReadFile("static/index.html")
+	if r.URL.Path == "/" || r.URL.Path == "/mcp" {
+		page := "static/index.html"
+		if r.URL.Path == "/mcp" {
+			page = "static/mcp.html"
+		}
+		b, err := assets.ReadFile(page)
 		if err != nil {
 			apiError(w, 500, "UI unavailable")
 			return

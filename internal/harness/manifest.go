@@ -1,7 +1,9 @@
 package harness
 
 import (
+	"encoding/json"
 	"fmt"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -9,8 +11,8 @@ import (
 	"strings"
 )
 
-// Schema deliberately supports only flat objects; unsupported keywords are rejected.
-// 这里刻意只支持扁平 object：复杂 JSON Schema 既难校验，也让插件契约难以推理。
+// Schema is the flat local configuration form. MCP tool inputs use ToolSchema.
+// 配置只支持扁平对象；MCP 工具参数单独使用完整 JSON Schema 校验。
 type Schema struct {
 	Type                 string              `json:"type"`
 	Properties           map[string]Property `json:"properties"`
@@ -23,15 +25,54 @@ type Property struct {
 	Enum        []any  `json:"enum,omitempty"`
 }
 type Tool struct {
-	Name                 string `json:"name"`
-	Description          string `json:"description"`
-	RequiresConfirmation bool   `json:"requires_confirmation,omitempty"`
-	InputSchema          Schema `json:"input_schema"`
+	Name         string               `json:"name"`
+	Description  string               `json:"description"`
+	Effect       Effect               `json:"effect"`
+	InputSchema  ToolSchema           `json:"input_schema"`
+	Annotations  *mcp.ToolAnnotations `json:"annotations,omitempty"`
+	OutputSchema ToolSchema           `json:"output_schema,omitempty"`
+}
+
+// UnmarshalJSON 将旧清单一次性转换；运行时和输出只使用 effect。
+func (t *Tool) UnmarshalJSON(data []byte) error {
+	type current Tool
+	var wire struct {
+		current
+		Legacy *bool `json:"requires_confirmation"`
+	}
+	if err := DecodeStrict(data, &wire); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	_, hasLegacy := fields["requires_confirmation"]
+	_, hasEffect := fields["effect"]
+	if hasLegacy && hasEffect {
+		return fmt.Errorf("tool cannot declare both effect and requires_confirmation")
+	}
+	*t = Tool(wire.current)
+	if wire.Legacy != nil {
+		if *wire.Legacy {
+			t.Effect = EffectUnknown // 旧布尔值只表示需审批，无法推导是否普通写入。
+		} else {
+			t.Effect = EffectRead
+		}
+	}
+	if t.Effect == "" {
+		t.Effect = EffectUnknown
+	}
+	if t.Effect != EffectRead && t.Effect != EffectWrite && t.Effect != EffectDestructive && t.Effect != EffectUnknown {
+		return fmt.Errorf("invalid tool effect %q", t.Effect)
+	}
+	return nil
 }
 
 // Manifest 插件清单，描述插件的基本信息、权限、配置模式、工具等。
 type Manifest struct {
 	ProtocolVersion int            `json:"protocol_version"`
+	Transport       string         `json:"transport,omitempty"`
 	ID              string         `json:"id"`
 	Name            string         `json:"name"`
 	Version         string         `json:"version"`
@@ -175,7 +216,7 @@ func ReadManifest(dir string) (Manifest, error) {
 	}
 
 	// 身份与协议版本是最基本的门槛：没有它们后续的目录名、工具命名都无从校验。
-	if m.ProtocolVersion != 1 || !validName(m.ID) || m.Name == "" || m.Version == "" || m.Description == "" {
+	if m.ProtocolVersion != 1 || !validName(m.ID) || m.ID == builtinID || m.Name == "" || m.Version == "" || m.Description == "" {
 		return m, fmt.Errorf("invalid plugin identity or unsupported protocol")
 	}
 
@@ -219,8 +260,8 @@ func ReadManifest(dir string) (Manifest, error) {
 		return m, fmt.Errorf("default config: %w", err)
 	}
 
-	if len(m.Tools) == 0 {
-		return m, fmt.Errorf("plugin must declare tools")
+	if m.Transport != "stdio" {
+		return m, fmt.Errorf("MCP stdio package required; migrate legacy plugins first")
 	}
 
 	// 工具名需全插件唯一，且 “插件__工具” 不超过 64 字符（模型侧函数名限制）。

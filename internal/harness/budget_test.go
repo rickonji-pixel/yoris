@@ -21,7 +21,7 @@ func TestDefaultBudgetAllowsFinalAnswerAfterSixToolTurns(t *testing.T) {
 		}
 		reviewFinal(w, "done after six tool rounds")
 	}))
-	answer, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Store: s}}).Run(context.Background(), "multi-step task")
+	answer, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Reviewer: fixtureReview, Store: s}}).Run(context.Background(), "multi-step task")
 	if err != nil || answer != "done after six tool rounds" || requests != 7 {
 		t.Fatalf("answer=%q err=%v requests=%d", answer, err, requests)
 	}
@@ -36,7 +36,7 @@ func TestExplicitTurnBudgetStopsAndKeepsCompletedFile(t *testing.T) {
 		reviewCalls(w, reviewCall("save", `{"text":"created"}`))
 	}))
 	var events []Event
-	answer, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Store: s, Emit: func(e Event) { events = append(events, e) }}, MaxTurns: 1}).Run(context.Background(), "write then finish")
+	answer, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Reviewer: fixtureReview, Store: s, Emit: func(e Event) { events = append(events, e) }}, MaxTurns: 1}).Run(context.Background(), "write then finish")
 	if answer != "" || requests != 1 || err == nil || !strings.Contains(err.Error(), "TURN_BUDGET") || !strings.Contains(err.Error(), "1 successful") || !strings.Contains(err.Error(), "retained") {
 		t.Fatalf("answer=%q err=%v requests=%d", answer, err, requests)
 	}

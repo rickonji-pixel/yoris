@@ -31,7 +31,7 @@
   }
   function actionName(name) {
     for (const plugin of state.plugins) for (const tool of plugin.manifest.tools || []) {
-      if (`${plugin.manifest.id}__${tool.name}` === name) return `${plugin.manifest.name} · ${tool.description.split('。')[0]}`;
+      if (`${plugin.manifest.id}__${tool.name}` === name) return `${plugin.manifest.name} · ${(tool.description || tool.name).split('。')[0]}`;
     }
     return name || '操作';
   }
@@ -42,7 +42,7 @@
   function errorText(error) {
     if (typeof error === 'string') return error;
     if (error && typeof error === 'object') {
-      const labels = {USER_DENIED:'你没有批准此操作',CANCELLED:'任务已取消',PLUGIN_CHANGED:'插件设置已变化，请重新核对后执行',PLUGIN_DISABLED:'插件已禁用',PATH_NOT_ALLOWED:'不能访问此路径',UNSAFE_PATH:'此路径不符合安全要求',FILE_EXISTS:'文件已存在，不会覆盖',INVALID_ARGUMENTS:'输入有误',RETRY_UNSAFE:'上次结果不确定，已停止再次执行'};
+      const labels = {USER_DENIED:'你没有批准此操作',REVIEW_DENIED:'审批未通过',APPROVAL_REQUIRED:'此操作需要人工确认',CANCELLED:'任务已取消',PLUGIN_CHANGED:'插件设置已变化，请重新核对后执行',PLUGIN_DISABLED:'插件已禁用',PATH_NOT_ALLOWED:'不能访问此路径',UNSAFE_PATH:'此路径不符合安全要求',FILE_EXISTS:'文件已存在，不会覆盖',INVALID_ARGUMENTS:'输入有误',RETRY_UNSAFE:'上次结果不确定，已停止再次执行'};
       const text = [labels[error.code],error.message].filter(Boolean).join('：') || '操作没有完成';
       return text + (error.effects_unknown ? ' 此操作可能已产生变更，请先核对结果，不要直接重复执行。' : '');
     }
@@ -204,20 +204,6 @@
     }
   }
 
-  const eventNames = {
-    model_request: '正在分析', assistant: '任务说明', tool_start: '开始操作',
-    approval_required: '等待你确认', approved: '已批准执行', tool_result: '操作结果',
-    tool_rejected: '操作未执行', final: '答复', aborted: '任务中止'
-  };
-  function detail(parent, title, value, open = false) {
-    const box = element('details');
-    box.open = open;
-    box.append(element('summary', '', title));
-    const pre = element('pre', '', readable(value));
-    pre.tabIndex = 0;
-    box.append(pre);
-    parent.append(box);
-  }
   function renderEvent(event, run) {
     if (event.type === 'model_request') {
       run.modelRequests++;
@@ -295,6 +281,7 @@
       state.approvalDecision = null;
       $('approval-meta').replaceChildren();
       metaRow($('approval-meta'), '操作', actionName(pending.tool));
+      metaRow($('approval-meta'), '确认原因', pending.reason || '此操作需要确认');
       const context = pending.context || {};
       metaRow($('approval-meta'), '执行目录', context.workspace || '—');
       $('approval-arguments').textContent = readable(pending.arguments);
@@ -456,6 +443,9 @@
       if (toolField) input.rows = 2;
       else input.type = 'text';
       if (current !== undefined) input.value = String(current);
+    } else if (!['number', 'integer'].includes(property.type)) {
+      input = element('textarea'); input.rows = 3; input.placeholder = '请输入 JSON';
+      if (current !== undefined) input.value = JSON.stringify(current);
     } else {
       input = element('input');
       input.type = 'number';
@@ -490,7 +480,9 @@
         if (!Number.isFinite(value) || (property.type === 'integer' && !Number.isSafeInteger(value))) {
           throw new Error(`${key}：请输入${property.type === 'integer' ? '安全范围内的整数' : '有限数字'}。`);
         }
-      } else throw new Error(`${key}：当前宿主不支持 schema 类型 ${property.type}。`);
+      } else {
+        try { value = JSON.parse(raw); } catch (_) { throw new Error(`${key}：请输入合法 JSON。`); }
+      }
       return { value };
     }
     return { wrapper, input, label, read };
@@ -585,14 +577,17 @@
     for (const tool of manifest.tools || []) {
       const box = element('section', 'tool-box');
       const heading = element('div', 'tool-heading');
-      heading.append(element('h4', '', tool.description.split('。')[0]));
-      if (tool.requires_confirmation) heading.append(element('span', 'badge warning', '执行前须批准'));
+      heading.append(element('h4', '', (tool.description || tool.name).split('。')[0]));
+      heading.append(element('span', 'badge', '执行前由模型审核'));
       box.append(heading, element('p', 'tool-description', tool.description));
       const form = element('form', 'tool-form');
       const fields = [];
       const toolSchema = tool.input_schema || {};
+      const rawMode = Object.keys(toolSchema).some((key) => !['type', 'properties', 'required', 'additionalProperties', 'description', '$schema'].includes(key)) || !toolSchema.properties;
+      const rawInput = element('textarea'); rawInput.rows = 4; rawInput.value = '{}';
+      if (rawMode) { form.append(element('label', 'field-label', '完整工具参数（JSON 对象）'), rawInput); }
       const needed = new Set(toolSchema.required || []);
-      for (const [key, property] of Object.entries(toolSchema.properties || {})) {
+      for (const [key, property] of Object.entries(rawMode ? {} : (toolSchema.properties || {}))) {
         const field = schemaField(key, property, needed.has(key), undefined, true);
         fields.push([key, field]);
         form.append(field.wrapper);
@@ -608,8 +603,9 @@
       form.addEventListener('submit', (event) => {
         event.preventDefault();
         if (!plugin.enabled || busy()) return;
-        const argumentsObject = Object.create(null);
+        let argumentsObject = Object.create(null);
         try {
+          if (rawMode) { argumentsObject = JSON.parse(rawInput.value); if (!argumentsObject || Array.isArray(argumentsObject) || typeof argumentsObject !== 'object') throw new Error('参数必须是 JSON 对象。'); }
           for (const [key, field] of fields) {
             const parsed = field.read(true);
             if (!parsed.omitted) argumentsObject[key] = parsed.value;
@@ -669,7 +665,7 @@
       metaRow($('preview-meta'), '版本', manifest.version);
       metaRow($('preview-meta'), '说明', manifest.description);
       permissionTags($('preview-permissions'), manifest.permissions);
-      $('preview-manifest').textContent = (manifest.tools || []).map(tool => `${tool.description}${tool.requires_confirmation ? '（执行前需要批准）' : ''}`).join('\n\n');
+      $('preview-manifest').textContent = (manifest.tools || []).map(tool => `${tool.description || tool.name}（执行前由模型审核）`).join('\n\n');
       $('preview').hidden = false;
     } catch (error) { message('import-error', `上传 / 校验失败：${error.message}`); }
     finally { state.uploading = false; syncControls(); }

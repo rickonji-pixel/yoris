@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>MCP 服务 · Harness</title><link rel="icon" href="/static/plug.svg"><link rel="stylesheet" href="/static/mcp.css"><script src="/static/mcp.js" defer></script></head>
+<body>
+<aside class="navigation"><a class="brand" href="/"><span class="mark">h</span> harness</a><nav><a href="/">← 返回对话</a><a class="selected" href="/mcp" aria-current="page">⊞ MCP 服务</a></nav><div class="nav-bottom"><span class="dot"></span> 本地工作区<small id="connection">连接中…</small></div></aside>
+<main>
+<header><div><p class="eyebrow">工具与连接</p><h1>MCP 服务</h1><p class="intro">把可用的工具接入 Agent，按你的需要配置和启用。</p></div><button id="add-service" class="primary" disabled>＋ 添加服务</button></header>
+<div class="stats"><div><strong id="total-count">—</strong><span>已安装服务</span></div><div><strong id="enabled-count">—</strong><span>已启用</span></div><div><strong id="checked-count">—</strong><span>本页检查通过</span></div></div>
+<div class="toolbar"><label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="搜索服务或工具" aria-label="搜索服务或工具"></label><select id="filter" aria-label="服务状态"><option value="all">全部状态</option><option value="enabled">已启用</option><option value="disabled">已禁用</option><option value="failed">需要处理</option></select><button id="refresh" disabled>刷新列表</button></div>
+<p id="notice" class="notice" role="status" hidden></p><p id="error" class="notice error" role="alert" hidden></p>
+<section id="servers" class="servers" aria-label="MCP 服务列表"><div class="empty">正在读取服务…</div></section>
+<p class="footnote">连接检查只获取工具列表，不执行工具；检查后连接会关闭。任务开始时重新建立连接，任务结束后关闭。</p>
+<details class="environment"><summary>工作区与接入方式</summary><p>当前支持 stdio 本地服务，通过标准输入／输出通信。添加服务使用包含启动配置的 ZIP 安装包。</p><dl><dt>工作目录</dt><dd id="workspace">—</dd></dl><a href="/static/example-plugin.zip" download="echo-mcp.zip">下载 echo 示例安装包 ↓</a></details>
+</main>
+<dialog id="add-dialog" aria-labelledby="add-title"><div class="dialog-header"><div><p class="eyebrow">扩展 Agent 能力</p><h2 id="add-title">添加 MCP 服务</h2></div><button id="close-add" class="icon" aria-label="关闭添加服务">×</button></div><p class="intro">上传本地服务安装包，确认内容后安装。新服务默认禁用。</p><form id="upload-form"><label for="package">服务 ZIP 包</label><input id="package" type="file" accept=".zip,application/zip" required><small>包含 plugin.json 和启动文件，解压后最多 4 MiB。</small><button id="preview-button" type="submit">预览安装包</button></form><p id="import-error" class="notice error" role="alert" hidden></p><section id="preview" hidden><h3 id="preview-title"></h3><p id="preview-description"></p><dl id="preview-meta"></dl><p class="notice">服务会在本机运行代码。仅安装你信任的来源。</p><label class="checkbox"><input id="trust" type="checkbox">我信任此服务的来源及本地代码</label><button id="install" class="primary" disabled>安装服务</button></section></dialog>
+</body></html>

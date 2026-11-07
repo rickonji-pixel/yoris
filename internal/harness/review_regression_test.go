@@ -46,7 +46,7 @@ func TestReviewDeniedHasExactlyOneResult(t *testing.T) {
 		reviewFinal(w, "Denied, nothing saved.")
 	}))
 	var events []Event
-	runner := &Runner{Store: s, Approve: func(context.Context, Binding, map[string]any) bool { approvals++; return false }, Emit: func(e Event) { events = append(events, e) }}
+	runner := &Runner{Reviewer: fixtureReview, Store: s, Approve: func(context.Context, ApprovalRequest) bool { approvals++; return false }, Emit: func(e Event) { events = append(events, e) }}
 	_, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: runner}).Run(context.Background(), "write")
 	if err != nil || requests != 2 || approvals != 1 {
 		t.Fatalf("err=%v requests=%d approvals=%d", err, requests, approvals)
@@ -71,7 +71,7 @@ func TestReviewBudgetAcrossBatchStopsWithoutNextModelRequest(t *testing.T) {
 		reviewFinal(w, "incorrect success")
 	}))
 	var events []Event
-	runner := &Runner{Store: s, Emit: func(e Event) { events = append(events, e) }}
+	runner := &Runner{Reviewer: fixtureReview, Store: s, Emit: func(e Event) { events = append(events, e) }}
 	answer, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: runner, MaxCalls: 1}).Run(context.Background(), "task")
 	if err == nil || !strings.Contains(err.Error(), "CALL_BUDGET") || answer != "" || requests != 1 {
 		t.Fatalf("answer=%q err=%v requests=%d", answer, err, requests)
@@ -110,7 +110,7 @@ func TestReviewExactlyUsedBudgetCanFinish(t *testing.T) {
 		}
 		reviewFinal(w, "done")
 	}))
-	answer, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Store: s}, MaxCalls: 1}).Run(context.Background(), "task")
+	answer, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Reviewer: fixtureReview, Store: s}, MaxCalls: 1}).Run(context.Background(), "task")
 	if err != nil || answer != "done" || requests != 2 {
 		t.Fatalf("answer=%q err=%v requests=%d", answer, err, requests)
 	}
@@ -135,11 +135,11 @@ func TestReviewApprovalShowsEffectiveRootAndRedactsUnknownConfig(t *testing.T) {
 			t.Fatal(err)
 		}
 		var approval *ApprovalContext
-		runner := &Runner{Store: s, Emit: func(e Event) {
+		runner := &Runner{Reviewer: fixtureReview, Store: s, Emit: func(e Event) {
 			if e.Type == "approval_required" {
 				approval = e.Approval
 			}
-		}, Approve: func(context.Context, Binding, map[string]any) bool { return true }}
+		}, Approve: func(context.Context, ApprovalRequest) bool { return true }}
 		resp := runner.Call(context.Background(), b, map[string]any{"text": "x"}, "context")
 		if !resp.OK || approval == nil {
 			t.Fatalf("resp=%+v approval=%+v", resp, approval)
@@ -167,7 +167,7 @@ func TestReviewApprovalChangesPreventProcessStart(t *testing.T) {
 			s, b := fixture(t, script, true)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			runner := &Runner{Store: s, Approve: func(context.Context, Binding, map[string]any) bool {
+			runner := &Runner{Reviewer: fixtureReview, Store: s, Approve: func(context.Context, ApprovalRequest) bool {
 				switch change {
 				case "disabled":
 					if err := s.Enable("fixture", false); err != nil {

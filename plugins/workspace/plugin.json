@@ -4,44 +4,70 @@
   "name": "Workspace Documents",
   "version": "0.1.0",
   "description": "只读搜索和读取配置目录内的 UTF-8 Markdown 与文本资料。",
-  "entry": ["python3", "main.py"],
-  "permissions": ["filesystem:read"],
+  "entry": [
+    "python3",
+    "main.py"
+  ],
+  "permissions": [
+    "filesystem:read"
+  ],
   "config_schema": {
     "type": "object",
     "properties": {
-      "root": {"type": "string", "description": "资料目录；相对路径基于请求 workspace。"}
+      "root": {
+        "type": "string",
+        "description": "资料目录；相对路径基于请求 workspace。"
+      }
     },
-    "required": ["root"],
+    "required": [
+      "root"
+    ],
     "additionalProperties": false
   },
-  "default_config": {"root": "examples/workspace"},
+  "default_config": {
+    "root": "examples/workspace"
+  },
   "tools": [
     {
       "name": "search",
       "description": "在实际 UTF-8 .md/.txt 文件中按关键词搜索，返回相对路径、行号与片段。最多扫描 200 个文件，忽略隐藏目录和符号链接；limit 默认 5，范围 1 到 20。",
-      "requires_confirmation": false,
       "input_schema": {
         "type": "object",
         "properties": {
-          "query": {"type": "string", "description": "非空关键词，不区分大小写。"},
-          "limit": {"type": "integer", "description": "最大匹配条数，默认 5，范围 1 到 20。"}
+          "query": {
+            "type": "string",
+            "description": "非空关键词，不区分大小写。"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "最大匹配条数，默认 5，范围 1 到 20。"
+          }
         },
-        "required": ["query"],
+        "required": [
+          "query"
+        ],
         "additionalProperties": false
-      }
+      },
+      "effect": "read"
     },
     {
       "name": "read",
       "description": "读取 root 内的一个真实 UTF-8 .md/.txt 文件，返回完整正文；最多 256 KiB，拒绝越界、隐藏路径和符号链接。",
-      "requires_confirmation": false,
       "input_schema": {
         "type": "object",
         "properties": {
-          "path": {"type": "string", "description": "搜索结果中的相对文件路径。"}
+          "path": {
+            "type": "string",
+            "description": "搜索结果中的相对文件路径。"
+          }
         },
-        "required": ["path"],
+        "required": [
+          "path"
+        ],
         "additionalProperties": false
-      }
+      },
+      "effect": "read"
     }
-  ]
+  ],
+  "transport": "stdio"
 }

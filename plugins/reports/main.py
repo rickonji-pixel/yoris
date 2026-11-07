@@ -143,23 +143,8 @@ def reject_constant(value):
 
 
 def main():
-    response = {"protocol_version": 1, "call_id": ""}
-    try:
-        request = json.loads(sys.stdin.buffer.read().decode("utf-8"), parse_constant=reject_constant)
-        if isinstance(request, dict) and isinstance(request.get("call_id"), str):
-            response["call_id"] = request["call_id"]
-        result = execute(request)
-        response.update(ok=True, result=result)
-    except PluginError as error:
-        response.update(ok=False, error={"code": error.code, "message": str(error)})
-    except (ValueError, UnicodeError) as error:
-        response.update(ok=False, error={"code": "INVALID_REQUEST", "message": str(error)})
-    except OSError as error:
-        response.update(ok=False, error={"code": "IO_ERROR", "message": str(error)})
-    except Exception as error:
-        print("reports: " + type(error).__name__, file=sys.stderr)
-        response.update(ok=False, error={"code": "INTERNAL_ERROR", "message": "Unexpected plugin failure"})
-    sys.stdout.write(json.dumps(response, ensure_ascii=False, allow_nan=False) + "\n")
+    from mcp_server import serve
+    serve(execute, PluginError, os.path.dirname(os.path.abspath(__file__)))
 
 
 if __name__ == "__main__":

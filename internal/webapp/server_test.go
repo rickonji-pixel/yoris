@@ -34,10 +34,17 @@ func fixture(t *testing.T) *Server {
 			t.Fatal(err)
 		}
 	}
+	setReportEffect(t, store, harness.EffectDestructive) // 审批生命周期测试夹具
 	sample := filepath.Join(workspace, "examples/workspace")
 	os.MkdirAll(sample, 0700)
 	os.WriteFile(filepath.Join(sample, "brief.md"), []byte("第三题要求：真实工具与审批"), 0600)
-	s, err := New(context.Background(), Config{Store: store, Timeout: 5 * time.Second})
+	s, err := New(context.Background(), Config{Reviewer: func(_ context.Context, in harness.ReviewInput) harness.Decision {
+		a := harness.Allow
+		if in.Effect == harness.EffectUnknown || in.Effect == harness.EffectDestructive {
+			a = harness.Ask
+		}
+		return harness.Decision{Action: a, Source: "test", Reason: "fixture"}
+	}, Store: store, Timeout: 5 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +224,7 @@ func echoFiles(t *testing.T) map[string][]byte {
 	t.Helper()
 	root, _ := filepath.Abs("../..")
 	files := map[string][]byte{}
-	for _, name := range []string{"plugin.json", "main.py"} {
+	for _, name := range []string{"plugin.json", "main.py", "mcp_server.py"} {
 		b, err := os.ReadFile(filepath.Join(root, "examples/echo-plugin", name))
 		if err != nil {
 			t.Fatal(err)
@@ -368,6 +375,22 @@ func TestWebAgentUsesModelAndScopeThenRealApproval(t *testing.T) {
 	}
 	content, err := os.ReadFile(filepath.Join(s.config.Store.Workspace, "outputs/reports/agent.md"))
 	if err != nil || string(content) != "actual agent output" {
+		t.Fatal(err)
+	}
+}
+
+func setReportEffect(t *testing.T, store *harness.Store, effect harness.Effect) {
+	t.Helper()
+	p, err := store.Get("reports")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Manifest.Tools[0].Effect = effect
+	data, err := json.Marshal(p.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(store.PluginDir("reports"), "plugin.json"), data, 0600); err != nil {
 		t.Fatal(err)
 	}
 }

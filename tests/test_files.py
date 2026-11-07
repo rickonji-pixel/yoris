@@ -61,17 +61,24 @@ class FilesTests(unittest.TestCase):
         process = subprocess.run(
             [sys.executable, str(PLUGIN)], input=raw, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, cwd=self.base, timeout=5,
-            env={"PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"},
+            env={"PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1",
+                 "HARNESS_WORKSPACE": str(self.base), "HARNESS_PLUGIN_CONFIG": json.dumps({"root":str(self.root)})},
         )
-        self.assertEqual(process.returncode, 0)
+        self.assertEqual(process.returncode, 0, process.stderr)
         self.assertEqual(process.stderr, b"")
-        text = process.stdout.decode("utf-8")
-        response, end = json.JSONDecoder().raw_decode(text)
-        self.assertEqual(text[end:], "\n")
-        self.assertEqual(response["protocol_version"], 1)
-        self.assertIs(type(response["ok"]), bool)
-        self.assertEqual(set(response), {"protocol_version", "call_id", "ok", "result" if response["ok"] else "error"})
-        return response
+        return [json.loads(line) for line in process.stdout.splitlines()]
+
+    def mcp_call(self, tool, arguments):
+        requests = [
+            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}},
+            {"jsonrpc":"2.0","method":"notifications/initialized"},
+            {"jsonrpc":"2.0","id":"测试-call","method":"tools/call","params":{"name":tool,"arguments":arguments}},
+        ]
+        results = self.protocol(('\n'.join(json.dumps(r) for r in requests)+'\n').encode())
+        self.assertEqual(len(results),2)
+        self.assertEqual(results[0]["result"]["capabilities"],{"tools":{}})
+        self.assertEqual(results[-1]["id"],"测试-call")
+        return results[-1]["result"]
 
     def test_manifest_no_default_authorization(self):
         manifest = json.loads((PLUGIN.parent / "plugin.json").read_text(encoding="utf-8"))
@@ -83,7 +90,7 @@ class FilesTests(unittest.TestCase):
         self.assertEqual(manifest["config_schema"]["required"], ["root"])
         self.assertEqual({tool["name"] for tool in manifest["tools"]}, {"scope", "list", "find", "read"})
         for tool in manifest["tools"]:
-            self.assertFalse(tool["requires_confirmation"])
+            self.assertEqual(tool["effect"], "read")
             self.assertFalse(tool["input_schema"]["additionalProperties"])
 
     def test_two_unrelated_trees_discover_then_find_then_real_read(self):
@@ -234,9 +241,9 @@ class FilesTests(unittest.TestCase):
 
     def test_fifo_directory_are_not_read_and_fifo_does_not_block(self):
         os.mkfifo(self.root / "pipe.txt")
-        response = self.protocol(json.dumps(self.request("read", {"path": "pipe.txt"})).encode())
-        self.assertFalse(response["ok"])
-        self.assertEqual(response["error"]["code"], "PATH_NOT_ALLOWED")
+        response = self.mcp_call("read", {"path": "pipe.txt"})
+        self.assertTrue(response["isError"])
+        self.assertEqual(response["structuredContent"]["error"]["code"], "PATH_NOT_ALLOWED")
         (self.root / "directory.md").mkdir()
         self.denied("read", {"path": "directory.md"}, "PATH_NOT_ALLOWED")
 
@@ -416,35 +423,23 @@ class FilesTests(unittest.TestCase):
             with self.assertRaises(files.PluginError):
                 files.execute(request)
 
-    def test_protocol_stdout_single_json_success_and_business_failure(self):
+    def test_mcp_success_and_business_failure(self):
         self.put("note.md", "真实正文\n")
         for tool, arguments in (("scope", {}), ("list", {}), ("find", {"query": "note"}), ("read", {"path": "note.md"})):
-            result = self.protocol(json.dumps(self.request(tool, arguments), ensure_ascii=False).encode("utf-8"))
-            self.assertTrue(result["ok"])
-            self.assertEqual(result["call_id"], "测试-call")
-        response = self.protocol(json.dumps(self.request("read", {"path": str(self.base / "outside.md")})).encode())
-        self.assertFalse(response["ok"])
-        self.assertEqual(response["error"]["code"], "OUTSIDE_ROOT")
-        self.assertEqual(response["call_id"], "测试-call")
+            result = self.mcp_call(tool, arguments)
+            self.assertFalse(result["isError"])
+            self.assertIn("structuredContent", result)
+        response = self.mcp_call("read", {"path": str(self.base / "outside.md")})
+        self.assertTrue(response["isError"])
+        self.assertEqual(response["structuredContent"]["error"]["code"], "OUTSIDE_ROOT")
 
-    def test_protocol_rejects_duplicate_keys_nan_infinity_multiple_values_utf8(self):
-        raw = json.dumps(self.request("scope"))
-        malformed = (
-            raw.replace('"protocol_version": 1', '"protocol_version": 1, "protocol_version": 1'),
-            raw.replace('"arguments": {}', '"arguments": {"x": 1, "x": 2}'),
-            raw.replace('"arguments": {}', '"arguments": {"x": NaN}'),
-            raw.replace('"arguments": {}', '"arguments": {"x": Infinity}'),
-            raw.replace('"arguments": {}', '"arguments": {"x": -Infinity}'),
-            raw.replace('"arguments": {}', '"arguments": {"x": 1e999}'),
-            raw + " {}", "[]", "", "{" * 1500,
-        )
-        for text in malformed:
-            with self.subTest(text=text[:70]):
-                response = self.protocol(text.encode("utf-8"))
-                self.assertFalse(response["ok"])
-                self.assertEqual(response["error"]["code"], "INVALID_REQUEST")
-        self.assertEqual(self.protocol(b"\xff")["error"]["code"], "INVALID_REQUEST")
-        self.assertEqual(self.protocol(b" " * (files.MAX_REQUEST_BYTES + 1))["error"]["code"], "INVALID_REQUEST")
+    def test_mcp_rejects_invalid_json_frames(self):
+        for raw in (b'{"id":1,"id":2}\n', b'{"x":NaN}\n', b'{"x":Infinity}\n', b'{"x":1e999}\n', b'{} {}\n', b'\xff\n', b'{'*1500+b'\n'):
+            result=self.protocol(raw)
+            self.assertEqual(result[0]["error"]["code"],-32700)
+        result=self.protocol(b'[]\n')
+        self.assertEqual(result[0]["error"]["code"],-32600)
+        self.assertEqual(self.protocol(b' '* (1024*1024+1)),[])
 
 
 if __name__ == "__main__":

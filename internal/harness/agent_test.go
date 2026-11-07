@@ -53,7 +53,7 @@ func TestAgentToolFeedbackAndReasoningPreserved(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": "done"}}}})
 	}))
 	var events []Event
-	runner := &Runner{Store: s, Emit: func(e Event) { events = append(events, e) }}
+	runner := &Runner{Reviewer: fixtureReview, Store: s, Emit: func(e Event) { events = append(events, e) }}
 	a := Agent{Client: &ModelClient{Key: "test-key", HTTP: client, Model: DefaultModel}, Runner: runner}
 	answer, err := a.Run(context.Background(), "do a task")
 	if err != nil || answer != "done" || requests != 2 {
@@ -98,7 +98,7 @@ func TestAgentDeniedToolCannotBeRetried(t *testing.T) {
 		}
 		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": "Denied, no action taken."}}}})
 	}))
-	runner := &Runner{Store: s, Approve: func(context.Context, Binding, map[string]any) bool { approvals++; return false }}
+	runner := &Runner{Reviewer: fixtureReview, Store: s, Approve: func(context.Context, ApprovalRequest) bool { approvals++; return false }}
 	_, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: runner}).Run(context.Background(), "write")
 	if err != nil || approvals != 1 || request != 3 {
 		t.Fatalf("err=%v approvals=%d requests=%d", err, approvals, request)

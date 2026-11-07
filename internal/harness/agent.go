@@ -37,7 +37,7 @@ const systemPrompt = `你是一个通用任务执行助手，帮助用户完成�
 
 正确处理失败：
 区分明确失败与执行结果未知。可能已经产生副作用的操作，先核实结果，不盲目重试。重复失败时调整方法；无法继续时，说明阻碍、已完成部分和所需信息。
-宿主返回 source=host 的 USER_DENIED 表示用户拒绝，不得重试或绕过；source=plugin 的错误是工具业务反馈，不等于宿主拒绝。effects_unknown=true 表示操作可能已经产生副作用，只能先用只读操作核实，不得假定没有发生变化。FILE_EXISTS 不代表可以擅自更换用户指定的文件名。
+宿主返回 source=host 的 USER_DENIED 表示用户拒绝本次具体调用，不得原样重试；可根据用户意图调整真实参数后重新提交审批，但不能只做无意义改动来绕过拒绝。source=host 的 REVIEW_DENIED 表示本次调用被审核拒绝，应解释原因或选择符合用户意图的方案，不得改写同一危险操作来绕过审核。source=plugin 的错误是工具业务反馈，不等于宿主拒绝。effects_unknown=true 表示操作可能已经产生副作用，只能先用只读操作核实，不得假定没有发生变化。FILE_EXISTS 不代表可以擅自更换用户指定的文件名。
 
 验证与交付：
 根据用户目标检查实际产物和执行结果。不能仅凭工具返回成功，就认定整个任务完成。使用用户的语言简洁沟通，说明结果、验证情况和必要限制；不输出内部思维过程。`
@@ -221,7 +221,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (string, error) {
 	}
 
 	// 本轮开始时固定工具清单；run 期间安装/启停插件只影响下一次 run。
-	bindings, err := a.Runner.Store.Tools()
+	a.Runner.Goal = goal
+	defer a.Runner.Close()
+	bindings, err := a.Runner.Discover(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -254,7 +256,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (string, error) {
 
 	calls := 0
 	successfulCalls := 0
-	denied := map[string]bool{}
+	a.Runner.denied = nil // 拒绝记录不跨 task 复用。
 	// uncertain 按工具名记录“上次执行效果未知”：即使换参数重试同一工具也要先拦住。
 	uncertain := map[string]bool{}
 
@@ -314,9 +316,6 @@ func (a *Agent) Run(ctx context.Context, goal string) (string, error) {
 			case decodeErr != nil:
 				// 参数必须是严格 JSON 且符合 schema；错误信息回灌给模型以便自我修正。
 				result = Failure(call.ID, "INVALID_ARGUMENTS", decodeErr.Error())
-			case denied[call.Function.Name]:
-				// 同一工具本轮已被用户拒绝：换参数重试等同于绕过审批，必须拒绝。
-				result = Failure(call.ID, "USER_DENIED", "this tool was denied earlier in this run; cannot retry")
 			case uncertain[call.Function.Name]:
 				// 上次执行可能已落地：重试可能重复写入，只能让用户核验后重新发起 run。
 				result = Failure(call.ID, "RETRY_UNSAFE", "this tool had an execution with unknown effects; verify results and ask the user before starting a new run, do not bypass with different arguments/tools")
@@ -331,10 +330,6 @@ func (a *Agent) Run(ctx context.Context, goal string) (string, error) {
 				successfulCalls++
 			}
 
-			// 只有 host 侧 USER_DENIED 才是审批拒绝；插件返回的业务拒绝不影响后续调用。
-			if result.Source == "host" && result.Error != nil && result.Error.Code == "USER_DENIED" {
-				denied[call.Function.Name] = true
-			}
 			if result.unsafeToRetry {
 				uncertain[call.Function.Name] = true
 			}

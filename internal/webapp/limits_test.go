@@ -42,7 +42,9 @@ func TestZIPPreservesExecutableScriptMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	tools, _ := store.Tools()
-	result := (&harness.Runner{Store: store}).Call(context.Background(), tools["echo__echo"], map[string]any{"text": "executable script metadata"}, "exec-script")
+	result := (&harness.Runner{Store: store, Reviewer: func(context.Context, harness.ReviewInput) harness.Decision {
+		return harness.Decision{Action: harness.Allow}
+	}}).Call(context.Background(), tools["echo__echo"], map[string]any{"text": "executable script metadata"}, "exec-script")
 	var output struct{ Text string }
 	data, _ := json.Marshal(result.Result)
 	if err := json.Unmarshal(data, &output); err != nil {

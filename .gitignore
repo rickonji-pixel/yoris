@@ -1,4 +1,5 @@
 .harness/
+.harness-mcp/
 .work/
 __pycache__/
 *.pyc

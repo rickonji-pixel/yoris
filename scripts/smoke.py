@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Real CLI/plugin integration, no LLM or API key required."""
 import hashlib
+import http.server
+import threading
+import shutil
 import json
 import os
 import pathlib
@@ -14,6 +17,20 @@ BINARY = ROOT / '.work' / 'harness'
 
 
 def main():
+    review_requests = []
+    class Reviewer(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            review_input = json.loads(request['messages'][1]['content'])
+            review_requests.append(review_input)
+            action = 'ask' if review_input.get('declared_effect') in ('destructive', 'unknown') else 'allow'
+            value={'choices':[{'finish_reason':'stop','message':{'content':json.dumps({'action':action,'reason':'fixture reviewer'})}}]}
+            body=json.dumps(value).encode();self.send_response(200);self.end_headers();self.wfile.write(body)
+    reviewer=http.server.HTTPServer(('127.0.0.1',0),Reviewer)
+    threading.Thread(target=reviewer.serve_forever,daemon=True).start()
+    os.environ['REVIEWER_API_KEY']='synthetic-test-key'
+    os.environ['REVIEWER_BASE_URL']=f'http://127.0.0.1:{reviewer.server_port}'
     results = []
     before = hashlib.sha256(BINARY.read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory(prefix='smoke-', dir=ROOT / '.work') as tmp:
@@ -30,19 +47,30 @@ def main():
         for plugin in ('workspace', 'reports'):
             call('install', str(ROOT / 'plugins' / plugin), '--trust')
             assert not data('show', plugin)['enabled']
-        assert data('tools') == []
+        assert len(data('tools')) == 6
+        native = data('call', 'builtin', 'current_time', '{}')
+        assert native['ok'] and native['result']['utc_time'] and not review_requests
         call('install', str(ROOT / 'plugins/workspace'), '--trust', ok=False)
         call('config', 'workspace', 'root', 'true', ok=False)
         assert data('show', 'workspace')['config']['root'] == 'examples/workspace'
         for plugin in ('workspace', 'reports'):
             call('enable', plugin)
-        assert len(data('tools')) == 3
+        assert len(data('tools')) == 9
         search = data('call', 'workspace', 'search', '{"query":"第三题","limit":3}')
         assert search['ok'] and search['result']['matches']
         text = data('call', 'workspace', 'read', '{"path":"project-plan.md"}')
         assert '第三题' in text['result']['content']
         call('call', 'workspace', 'read', '{"path":"../question.md"}', ok=False)
         call('config', 'reports', 'root', json.dumps(str(work / 'reports')))
+        # 普通 write 无需任何审批输入，仍执行真实保存。
+        auto = call('call', 'reports', 'save', '{"filename":"auto.md","content":"automatic write"}')
+        assert json.loads(auto.stdout)['ok'] and '[approval]' not in auto.stderr
+        assert (work / 'reports/auto.md').read_text() == 'automatic write'
+        # 后续审批生命周期用例只把隔离测试副本改为 destructive。
+        manifest_path = work / 'state/plugins/reports/plugin.json'
+        manifest = json.loads(manifest_path.read_text())
+        manifest['tools'][0]['effect'] = 'destructive'
+        manifest_path.write_text(json.dumps(manifest))
         denied = data('call', 'reports', 'save', '{"filename":"denied.md","content":"No"}', ok=False, stdin='n\n')
         assert denied['error']['code'] == 'USER_DENIED'
         assert not (work / 'reports/denied.md').exists()
@@ -72,47 +100,54 @@ def main():
             if waiting.poll() is None:
                 waiting.kill()
                 waiting.communicate()
-        repeated = data('call', 'reports', 'save', '{"filename":"real.md","content":"replace"}', '--approve-writes', ok=False)
+        repeated = data('call', 'reports', 'save', '{"filename":"real.md","content":"replace"}', stdin='y\n', ok=False)
         assert repeated['error']['code'] == 'FILE_EXISTS'
         call('disable', 'reports')
-        assert len(data('tools')) == 2
-        call('call', 'reports', 'save', '{"filename":"disabled.md","content":"x"}', '--approve-writes', ok=False)
+        assert len(data('tools')) == 8
+        call('call', 'reports', 'save', '{"filename":"disabled.md","content":"x"}', stdin='y\n', ok=False)
         assert not (work / 'reports/disabled.md').exists()
         call('enable', 'reports')
-        assert len(data('tools')) == 3
+        assert len(data('tools')) == 9
         # This plugin is installed only after the host was already compiled.
         call('install', str(ROOT / 'examples/echo-plugin'), '--trust')
         call('config', 'echo', 'prefix', '"[third-party] "')
         call('enable', 'echo')
         echoed = data('call', 'echo', 'echo', '{"text":"new capability"}')
         assert echoed['result']['text'] == '[third-party] new capability'
-        assert len(data('tools')) == 4
+        assert len(data('tools')) == 10
         after = hashlib.sha256(BINARY.read_bytes()).hexdigest()
         assert before == after
         # SIGINT enters the same path as Ctrl+C, with actual parent/child processes.
         slow = work / 'slow-plugin'
         slow.mkdir()
         empty_schema = {'type': 'object', 'properties': {}, 'additionalProperties': False}
-        manifest = {'protocol_version': 1, 'id': 'slow', 'name': 'Cancellation fixture',
+        manifest = {'protocol_version': 1, 'transport':'stdio', 'id': 'slow', 'name': 'Cancellation fixture',
                     'version': '1', 'description': 'Temporary process lifecycle test',
                     'entry': ['python3', 'main.py'], 'permissions': [],
                     'config_schema': empty_schema, 'default_config': {},
-                    'tools': [{'name': 'wait', 'description': 'Wait for cancellation',
+                    'tools': [{'name': 'wait', 'description': 'Wait for cancellation', 'effect': 'destructive',
                                'input_schema': empty_schema}]}
         (slow / 'plugin.json').write_text(json.dumps(manifest))
         pid_file = work / 'own-processes.json'
+        shutil.copyfile(ROOT/'plugins/files/mcp_server.py',slow/'mcp_server.py')
         (slow / 'main.py').write_text(
-            'import json,os,sys,subprocess,time\njson.load(sys.stdin)\n'
-            "child=subprocess.Popen(['python3','-c','import time;time.sleep(60)'])\n"
-            f'open({str(pid_file)!r},"w").write(json.dumps([os.getpid(),child.pid]))\n'
-            'time.sleep(60)\n')
+            'import json,os,subprocess,time\nfrom mcp_server import serve\n'
+            'class Error(Exception): pass\n'
+            'def execute(r):\n'
+            " child=subprocess.Popen(['python3','-c','import time;time.sleep(60)'])\n"
+            f' open({str(pid_file)!r},"w").write(json.dumps([os.getpid(),child.pid]))\n'
+            ' time.sleep(60)\n'
+            'serve(execute,Error,os.path.dirname(__file__))\n')
         call('install', str(slow), '--trust')
         call('enable', 'slow')
         proc = subprocess.Popen([str(BINARY), '--home', str(work / 'state'),
                                  '--workspace', str(ROOT), 'call', 'slow', 'wait', '{}'],
-                                cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                cwd=ROOT, text=True, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         own_pids = []
         try:
+            proc.stdin.write('y\n')
+            proc.stdin.flush()
             deadline = time.monotonic() + 3
             while not pid_file.exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
@@ -142,7 +177,7 @@ def main():
         results = ['actual directory installation/default-disabled',
                    'config validation/persistence/failed update rollback',
                    'real search/read + traversal rejection',
-                   'approval denial does not write + approved actual write',
+                   'native auto skips model + MCP model review + human fallback',
                    'existing file never overwritten',
                    'disable hides and blocks tool + re-enable restores',
                    'third-party tool without host edit or binary rebuild']

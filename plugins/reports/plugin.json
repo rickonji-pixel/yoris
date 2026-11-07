@@ -4,31 +4,53 @@
   "name": "Markdown Reports",
   "version": "0.1.0",
   "description": "经宿主批准后，在配置目录内创建新的 Markdown 报告，绝不覆盖。",
-  "entry": ["python3", "main.py"],
-  "permissions": ["filesystem:write"],
+  "entry": [
+    "python3",
+    "main.py"
+  ],
+  "permissions": [
+    "filesystem:write"
+  ],
   "config_schema": {
     "type": "object",
     "properties": {
-      "root": {"type": "string", "description": "报告目录；相对路径基于请求 workspace。"}
+      "root": {
+        "type": "string",
+        "description": "报告目录；相对路径基于请求 workspace。"
+      }
     },
-    "required": ["root"],
+    "required": [
+      "root"
+    ],
     "additionalProperties": false
   },
-  "default_config": {"root": "outputs/reports"},
+  "default_config": {
+    "root": "outputs/reports"
+  },
   "tools": [
     {
       "name": "save",
-      "description": "创建新的 .md 文件并返回绝对路径和 UTF-8 字节数。filename 必须为简单文件名，拒绝路径穿越、符号链接和覆盖；content 最多 128 KiB。调用前由宿主展示全文并审批。",
-      "requires_confirmation": true,
+      "description": "创建新的 .md 文件并返回绝对路径和 UTF-8 字节数。filename 必须为简单文件名，拒绝路径穿越、符号链接和覆盖；content 最多 128 KiB。宿主会在执行前进行审批判断。",
       "input_schema": {
         "type": "object",
         "properties": {
-          "filename": {"type": "string", "description": "新的 .md 文件名，不含目录分隔符或 ..。"},
-          "content": {"type": "string", "description": "待保存的 Markdown 正文，UTF-8 编码最多 128 KiB。"}
+          "filename": {
+            "type": "string",
+            "description": "新的 .md 文件名，不含目录分隔符或 ..。"
+          },
+          "content": {
+            "type": "string",
+            "description": "待保存的 Markdown 正文，UTF-8 编码最多 128 KiB。"
+          }
         },
-        "required": ["filename", "content"],
+        "required": [
+          "filename",
+          "content"
+        ],
         "additionalProperties": false
-      }
+      },
+      "effect": "write"
     }
-  ]
+  ],
+  "transport": "stdio"
 }

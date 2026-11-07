@@ -106,7 +106,7 @@ func TestAgentInvalidArgumentsRecoverWithoutExecution(t *testing.T) {
 		}
 		reviewFinal(w, "fixed")
 	}))
-	answer, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Store: s}}).Run(context.Background(), "fix tool args")
+	answer, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Reviewer: fixtureReview, Store: s}}).Run(context.Background(), "fix tool args")
 	b, _ := os.ReadFile(marker)
 	if err != nil || answer != "fixed" || string(b) != "x" {
 		t.Fatalf("answer=%q err=%v effects=%q", answer, err, b)
@@ -125,7 +125,7 @@ func TestPluginErrorCodeDoesNotForgeHostDenial(t *testing.T) {
 		reviewFinal(w, "business error")
 	}))
 	var events []Event
-	_, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Store: s, Emit: func(e Event) { events = append(events, e) }}}).Run(context.Background(), "try business action")
+	_, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Reviewer: fixtureReview, Store: s, Emit: func(e Event) { events = append(events, e) }}}).Run(context.Background(), "try business action")
 	starts := 0
 	for _, e := range events {
 		if e.Type == "tool_start" {
@@ -161,7 +161,7 @@ func TestUnknownEffectsPreventRiskyToolReplayInOneRun(t *testing.T) {
 		reviewFinal(w, "effects uncertain, verify first")
 	}))
 	var events []Event
-	runner := &Runner{Store: s, Approve: func(context.Context, Binding, map[string]any) bool { approvals++; return true }, Emit: func(e Event) { events = append(events, e) }}
+	runner := &Runner{Reviewer: fixtureReview, Store: s, Approve: func(context.Context, ApprovalRequest) bool { approvals++; return true }, Emit: func(e Event) { events = append(events, e) }}
 	_, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: runner}).Run(context.Background(), "write once")
 	b, _ := os.ReadFile(marker)
 	if err != nil || approvals != 1 || string(b) != "x" {
@@ -195,7 +195,7 @@ func TestReadOnlyProtocolErrorStillAllowsRecovery(t *testing.T) {
 		}
 		reviewFinal(w, "failed honestly")
 	}))
-	_, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Store: s, Emit: func(e Event) {
+	_, err := (&Agent{Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Reviewer: fixtureReview, Store: s, Emit: func(e Event) {
 		if e.Type == "tool_start" {
 			starts++
 		}
@@ -232,10 +232,10 @@ func TestDisabledBrokenPluginDoesNotBlockHealthyDiscovery(t *testing.T) {
 	}
 	os.WriteFile(filepath.Join(s.PluginDir("fixture"), "plugin.json"), []byte("broken"), 0600)
 	tools, err := s.Tools()
-	if err != nil || len(tools) != 1 {
+	if err != nil || len(tools) != 7 {
 		t.Fatal("disabled corrupt plugin blocked discovery", err)
 	}
-	result := (&Runner{Store: s}).Call(context.Background(), tools["healthy__run"], map[string]any{"text": "works"}, "healthy")
+	result := (&Runner{Reviewer: fixtureReview, Store: s}).Call(context.Background(), tools["healthy__run"], map[string]any{"text": "works"}, "healthy")
 	if !result.OK {
 		t.Fatal(result)
 	}
@@ -270,9 +270,9 @@ func TestNumericConfigurationApprovalSnapshotStable(t *testing.T) {
 	if err = s.Configure("fixture", "n", json.Number("5e0")); err != nil {
 		t.Fatal(err)
 	}
-	runner := &Runner{Store: s, Approve: func(context.Context, Binding, map[string]any) bool { return true }}
+	runner := &Runner{Reviewer: fixtureReview, Store: s, Approve: func(context.Context, ApprovalRequest) bool { return true }}
 	resp := runner.Call(context.Background(), b, map[string]any{"text": "x"}, "numeric")
-	if !resp.OK || !strings.Contains(string(resp.Result), `"integer": true`) {
+	if !resp.OK || !strings.Contains(string(resp.Result), `"integer":true`) {
 		t.Fatalf("numeric config misclassified as changed or noninteger: %+v", resp)
 	}
 	if err = s.Configure("fixture", "n", json.Number("5.0000000000000001")); err == nil {
@@ -287,7 +287,7 @@ func TestNumericConfigurationApprovalSnapshotStable(t *testing.T) {
 func TestDuplicatePluginReplyRejectedAsUnknownEffects(t *testing.T) {
 	script := `print('{"protocol_version":1,"call_id":'+json.dumps(r['call_id'])+',"ok":false,"ok":true,"result":null}')`
 	s, b := fixture(t, script, false)
-	resp := (&Runner{Store: s}).Call(context.Background(), b, map[string]any{"text": "x"}, "duplicate")
+	resp := (&Runner{Reviewer: fixtureReview, Store: s}).Call(context.Background(), b, map[string]any{"text": "x"}, "duplicate")
 	requireCode(t, resp, "PROTOCOL_ERROR")
 	if !resp.EffectsUnknown || resp.Source != "host" {
 		t.Fatal("unknown effects not marked", resp)

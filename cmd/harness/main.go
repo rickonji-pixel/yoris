@@ -28,8 +28,8 @@ Usage (run from the project directory):
   harness config <plugin-id> <key> <json-value>
   harness enable|disable <plugin-id>
   harness tools
-  harness call <plugin-id> <tool-name> <json-object> [--approve-writes]
-  harness run '<natural-language goal>' [--approve-writes] [--trace <jsonl-file>]
+  harness call <plugin-id> <tool-name> <json-object>
+  harness run '<natural-language goal>' [--trace <jsonl-file>]
   harness serve [--addr 127.0.0.1:8763]
   harness help
 Options may appear before or after positional arguments.
@@ -45,7 +45,7 @@ Plugins run trusted local code, NOT a security sandbox. Agent sends tool data to
 
 // options 汇总所有子命令共享的全局参数；未显式指定时由 parseOptions 或下游补默认值。
 type options struct {
-	trust, approve               bool
+	trust                        bool
 	home, workspace, trace, addr string
 	maxTurns, maxCalls           int
 	timeout                      time.Duration
@@ -61,8 +61,8 @@ func parseOptions(args []string) (options, []string, error) {
 		switch args[i] {
 		case "--trust":
 			o.trust = true
-		case "--approve-writes":
-			o.approve = true
+		case "--approve-writes", "--policy":
+			return o, nil, fmt.Errorf("%s was removed; host-registered Auto tools bypass review; other tools use model review with human fallback", args[i])
 		case "--home", "--workspace", "--trace", "--max-turns", "--max-calls", "--timeout", "--addr":
 			key := args[i]
 			i++
@@ -195,7 +195,7 @@ func execute(ctx context.Context, args []string) error {
 		if modelErr != nil {
 			message = modelErr.Error()
 		}
-		return webapp.Serve(ctx, webapp.Config{Store: store, Client: client, ModelError: message, Address: o.addr, MaxTurns: o.maxTurns, MaxCalls: o.maxCalls, Timeout: o.timeout})
+		return webapp.Serve(ctx, webapp.Config{Store: store, Reviewer: harness.ReviewerFromEnv(), Client: client, ModelError: message, Address: o.addr, MaxTurns: o.maxTurns, MaxCalls: o.maxCalls, Timeout: o.timeout})
 	case "install":
 		if err = expect(2); err != nil {
 			return err
@@ -294,7 +294,7 @@ func execute(ctx context.Context, args []string) error {
 		result := []any{}
 		for _, name := range names {
 			b := tools[name]
-			result = append(result, map[string]any{"name": name, "description": b.Tool.Description, "requires_confirmation": b.Tool.RequiresConfirmation, "input_schema": b.Tool.InputSchema})
+			result = append(result, map[string]any{"name": name, "description": b.Tool.Description, "effect": b.Tool.Effect, "input_schema": b.Tool.InputSchema})
 		}
 		return printJSON(result)
 	case "call", "run":
@@ -358,6 +358,8 @@ func execute(ctx context.Context, args []string) error {
 			// 审批必须展示完整参数：用户要据此决定是否真的执行。
 			fmt.Fprintf(os.Stderr, "[approval context] %s\n", jsonText(e.Approval))
 			fmt.Fprintf(os.Stderr, "[approval] %s full arguments:\n%s\n", e.Tool, jsonText(e.Arguments))
+		case "approval_decision":
+			fmt.Fprintf(os.Stderr, "[approval decision] %s %s\n", e.Tool, jsonText(e.Decision))
 		case "approved":
 			fmt.Fprintln(os.Stderr, "[approved]", e.Tool)
 		case "tool_result", "tool_rejected":
@@ -369,15 +371,11 @@ func execute(ctx context.Context, args []string) error {
 		}
 	}
 
-	runner := &harness.Runner{Store: store, Emit: emit, Approve: func(ctx context.Context, b harness.Binding, a map[string]any) bool {
-		// --approve-writes 表示本次运行已预先授权所有需要确认的操作。
-		if o.approve {
-			fmt.Fprintln(os.Stderr, "Explicit --approve-writes authorization for this run.")
-			return true
-		}
+	runner := &harness.Runner{Store: store, Reviewer: harness.ReviewerFromEnv(), Goal: strings.Join(args[1:], " "), Emit: emit, Approve: func(ctx context.Context, request harness.ApprovalRequest) bool {
 		return confirm(ctx, reader, "Approve this operation?")
 	}}
 
+	defer runner.Close()
 	if args[0] == "call" {
 		// 直接调用没有模型侧 id，固定用 "direct-1"，以便与回包 call_id 对照。
 		var input map[string]any
@@ -385,11 +383,11 @@ func execute(ctx context.Context, args []string) error {
 			return err
 		}
 
-		tools, err := store.Tools()
+		tools, err := runner.Discover(ctx)
 		if err != nil {
 			return err
 		}
-		binding, ok := tools[args[1]+"__"+args[2]]
+		binding, ok := tools[harness.ModelToolName(args[1], args[2])]
 		if !ok {
 			return fmt.Errorf("tool unavailable (missing or disabled): %s__%s", args[1], args[2])
 		}
