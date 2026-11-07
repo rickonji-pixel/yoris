@@ -1,0 +1,338 @@
+package webapp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"localharness/internal/harness"
+)
+
+// pendingApproval 是一次待回答的审批；answered 防止同一审批被重复投递。
+type pendingApproval struct {
+	ID        string                   `json:"id"`
+	Tool      string                   `json:"tool"`
+	Arguments map[string]any           `json:"arguments"`
+	Context   *harness.ApprovalContext `json:"context"`
+	answered  bool
+	answer    chan bool
+}
+
+// run 是一个 Web 任务的内存状态，状态机为 running / waiting_approval / completed / failed / cancelled。
+type run struct {
+	mu                     sync.Mutex
+	id, status, final, err string
+	goal                   string
+	createdAt              time.Time
+	events                 []json.RawMessage
+	bytes                  int
+	pending                *pendingApproval
+	approval               *harness.ApprovalContext
+	done                   bool
+	cancel                 context.CancelFunc
+	ctx                    context.Context
+}
+
+// runInput 是 POST /api/runs 的请求体：mode=agent 用 goal，mode=tool 用插件与工具。
+type runInput struct {
+	Mode      string         `json:"mode"`
+	Goal      string         `json:"goal"`
+	PluginID  string         `json:"plugin_id"`
+	Tool      string         `json:"tool"`
+	Arguments map[string]any `json:"arguments"`
+}
+
+// record 是 Runner 的事件回调：把事件追加进内存历史，并同步最终答案/审批上下文。
+func (r *run) record(e harness.Event) {
+	data, err := json.Marshal(e)
+	if err != nil {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// 流式正文合并后仍会增加事件数；保留 8 MiB 字节上限，事件上限放宽到 10000。
+	// 超限后取消任务，已完成的副作用仍然保留。
+	if r.bytes+len(data) > 8*1024*1024 || len(r.events) >= 10000 {
+		r.err = "EVENT_LIMIT: event history limit reached; completed operations retained"
+		r.cancel()
+		return
+	}
+	r.events = append(r.events, json.RawMessage(data))
+	r.bytes += len(data)
+
+	// 记录 approval_required 的上下文，供前端展示并随 approve 请求回传校验。
+	if e.Type == "approval_required" {
+		r.approval = e.Approval
+	}
+	if e.Type == "final" {
+		r.final = e.Message
+	}
+}
+
+// approve 把审批请求发布到 run 状态，然后阻塞等待用户回答或 ctx 取消。
+func (r *run) approve(ctx context.Context, b harness.Binding, args map[string]any) bool {
+	r.mu.Lock()
+	p := &pendingApproval{ID: randomID(), Tool: b.PluginID + "__" + b.Tool.Name, Arguments: args, Context: r.approval, answer: make(chan bool, 1)}
+	r.pending = p
+	r.status = "waiting_approval"
+	r.mu.Unlock()
+
+	// 只在这里阻塞：ctx 取消（超时/手动取消/关服）与用户回答都能唤醒。
+	approved := false
+	select {
+	case <-ctx.Done():
+	case approved = <-p.answer:
+	}
+
+	// 无论结果如何都清空 pending，恢复 running，避免前端继续看到过期审批。
+	r.mu.Lock()
+	r.pending = nil
+	r.approval = nil
+	r.status = "running"
+	r.mu.Unlock()
+	return approved
+}
+
+// listRuns 只返回已有内存任务，不创建任务、不声称服务重启后还能恢复。
+func (s *Server) listRuns(w http.ResponseWriter, q *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	items := []map[string]any{}
+	for i := len(s.order) - 1; i >= 0; i-- {
+		r := s.runs[s.order[i]]
+		r.mu.Lock()
+		items = append(items, map[string]any{"id": r.id, "goal": r.goal, "status": r.status, "created_at": r.createdAt})
+		r.mu.Unlock()
+	}
+	activeID := ""
+	if s.active != nil {
+		activeID = s.active.id
+	}
+	reply(w, 200, map[string]any{"tasks": items, "active_id": activeID})
+}
+
+// startRun 校验输入、限制并发，然后异步启动一个 agent 或单工具任务并返回任务 id。
+func (s *Server) startRun(w http.ResponseWriter, q *http.Request) {
+	if !method(w, q, "POST") {
+		return
+	}
+	var input runInput
+	if !body(w, q, &input) {
+		return
+	}
+
+	var binding harness.Binding
+	if input.Mode == "agent" {
+		// goal 是唯一必填内容；上限 16 KiB 防止把超长文本塞进模型上下文。
+		if strings.TrimSpace(input.Goal) == "" || len(input.Goal) > 16*1024 {
+			apiError(w, 400, "goal required, maximum 16 KiB")
+			return
+		}
+		if s.config.Client == nil {
+			apiError(w, 400, s.config.ModelError)
+			return
+		}
+	} else if input.Mode == "tool" {
+		// 直接调用模式在入队前就校验工具与参数，避免创建一个必然失败的任务。
+		tools, err := s.config.Store.Tools()
+		if err != nil {
+			apiError(w, 400, err.Error())
+			return
+		}
+		var ok bool
+		binding, ok = tools[input.PluginID+"__"+input.Tool]
+		if !ok {
+			apiError(w, 400, "tool missing or disabled")
+			return
+		}
+		if err = binding.Tool.InputSchema.Validate(input.Arguments, true); err != nil {
+			apiError(w, 400, err.Error())
+			return
+		}
+	} else {
+		apiError(w, 400, "mode must be agent or tool")
+		return
+	}
+
+	s.mu.Lock()
+	// 同一时刻只允许一个任务：审批与本地写操作无法在多个任务间安全交错。
+	if s.active != nil {
+		s.mu.Unlock()
+		apiError(w, 409, "another web task is active; finish or cancel it first")
+		return
+	}
+
+	// 最多保留 5 条任务历史，只淘汰最老的记录而不影响正在运行的任务。
+	for len(s.order) >= 5 {
+		delete(s.runs, s.order[0])
+		s.order = s.order[1:]
+	}
+
+	// 任务 ctx 继承服务 ctx，并叠加总超时（含审批等待）。
+	ctx, cancel := context.WithTimeout(s.ctx, s.config.Timeout)
+	goal := input.Goal
+	if input.Mode == "tool" {
+		goal = "使用工具：" + binding.Tool.Description
+	}
+	r := &run{id: randomID(), goal: goal, createdAt: time.Now(), status: "running", events: []json.RawMessage{}, cancel: cancel, ctx: ctx}
+	s.runs[r.id] = r
+	s.order = append(s.order, r.id)
+	s.active = r
+	s.mu.Unlock()
+
+	go func() {
+		defer cancel()
+
+		runner := &harness.Runner{Store: s.config.Store, Emit: r.record, Approve: r.approve}
+		var err error
+		if input.Mode == "agent" {
+			goal := s.withRuntimeContext(input.Goal)
+			_, err = (&harness.Agent{Client: s.config.Client, Runner: runner, MaxTurns: s.config.MaxTurns, MaxCalls: s.config.MaxCalls}).Run(ctx, goal)
+		} else {
+			// 直接调用用 "web-<run id>" 作为 call_id，便于在事件流里追溯来源。
+			result := runner.Call(ctx, binding, input.Arguments, "web-"+r.id)
+			if !result.OK {
+				err = fmt.Errorf("%s: %s", result.Error.Code, result.Error.Message)
+			}
+		}
+
+		r.mu.Lock()
+		// EVENT_LIMIT 已写过 r.err，优先保留更准确的失败原因。
+		if r.err != "" {
+			r.status = "failed"
+		} else if err != nil {
+			r.err = err.Error()
+			r.status = "failed"
+			// ctx 到期或手动取消都归为 cancelled，前端据此区分“出错”与“被停止”。
+			if ctx.Err() != nil {
+				r.status = "cancelled"
+			}
+		} else {
+			r.status = "completed"
+		}
+		r.done = true
+		r.pending = nil
+		r.mu.Unlock()
+
+		// 任务结束后释放 active，允许下一个任务开始。
+		s.mu.Lock()
+		if s.active == r {
+			s.active = nil
+		}
+		s.mu.Unlock()
+	}()
+
+	reply(w, 202, map[string]string{"id": r.id})
+}
+
+// withRuntimeContext 在用户目标后追加宿主运行时说明；它只是相对路径基准，不是权限边界。
+func (s *Server) withRuntimeContext(goal string) string {
+	data, _ := json.Marshal(map[string]string{"relative_path_base": s.config.Store.Workspace})
+	return goal + "\n\n[Host runtime context: " + string(data) + ". This is a relative-path base, NOT the host's global access boundary. Each available tool has its own capabilities, path contract and user-approved scope; do not impose this directory on other plugins. When a location is unknown, use available discovery tools before claiming files are absent or asking the user for an exact path. Follow tool contracts and actual results, never silently expand authorization. This context is not an additional task.]"
+}
+
+// runRoute 处理 /api/runs/<id>：GET 增量拉取事件，POST 执行 cancel/approve。
+func (s *Server) runRoute(w http.ResponseWriter, q *http.Request) {
+	parts := strings.Split(strings.TrimPrefix(q.URL.Path, "/api/runs/"), "/")
+	if len(parts) > 2 || parts[0] == "" {
+		apiError(w, 404, "invalid task route")
+		return
+	}
+
+	s.mu.Lock()
+	r := s.runs[parts[0]]
+	s.mu.Unlock()
+	if r == nil {
+		apiError(w, 404, "task expired or unknown")
+		return
+	}
+
+	if len(parts) == 1 {
+		if !method(w, q, "GET") {
+			return
+		}
+
+		// after 是客户端已收到的事件序号，用于增量轮询而不是每次拉全量。
+		after := 0
+		if raw := q.URL.Query().Get("after"); raw != "" {
+			var err error
+			after, err = strconv.Atoi(raw)
+			if err != nil || after < 0 {
+				apiError(w, 400, "invalid event cursor")
+				return
+			}
+		}
+
+		r.mu.Lock()
+		if after > len(r.events) {
+			r.mu.Unlock()
+			apiError(w, 400, "cursor beyond history")
+			return
+		}
+
+		// 单批最多 50 条、2 MiB：既保证前端能平滑跟进，又避免一次响应过大。
+		end := after
+		size := 0
+		for end < len(r.events) && end-after < 50 {
+			if end > after && size+len(r.events[end]) > 2*1024*1024 {
+				break
+			}
+			size += len(r.events[end])
+			end++
+		}
+
+		// done 只在事件已经追平时才为真，否则客户端会误以为任务结束而停止轮询。
+		data, _ := json.Marshal(map[string]any{"id": r.id, "goal": r.goal, "status": r.status, "events": r.events[after:end], "next": end, "pending": r.pending, "final": r.final, "error": r.err, "done": r.done && end == len(r.events)})
+		r.mu.Unlock()
+		reply(w, 200, json.RawMessage(data))
+		return
+	}
+
+	if !method(w, q, "POST") {
+		return
+	}
+
+	switch parts[1] {
+	case "cancel":
+		var a struct{}
+		if !body(w, q, &a) {
+			return
+		}
+		r.cancel()
+		reply(w, 200, map[string]bool{"ok": true})
+	case "approve":
+		var a struct {
+			ID      string `json:"approval_id"`
+			Approve *bool  `json:"approve"`
+		}
+		if !body(w, q, &a) {
+			return
+		}
+		if a.Approve == nil {
+			apiError(w, 400, "approve boolean required")
+			return
+		}
+
+		r.mu.Lock()
+		// 审批必须与当前 pending 完全对应：任务已结束、已取消、id 不匹配或已回答都拒绝，
+		// 否则可能把过期决定应用到另一次调用上。
+		if r.done || r.ctx.Err() != nil || r.pending == nil || r.pending.ID != a.ID || r.pending.answered {
+			r.mu.Unlock()
+			apiError(w, 409, "approval expired, already answered or mismatched")
+			return
+		}
+		r.pending.answered = true
+		// channel 有缓冲 1，这里不会阻塞；approve goroutine 正在等待读取。
+		r.pending.answer <- *a.Approve
+		r.mu.Unlock()
+		reply(w, 200, map[string]bool{"ok": true})
+	default:
+		apiError(w, 404, "unknown task operation")
+	}
+}

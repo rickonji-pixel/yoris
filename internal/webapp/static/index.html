@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light">
+  <title>Harness · Agent</title>
+  <link rel="icon" href="/static/plug.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css">
+  <script src="/static/chat-render.js" defer></script><script src="/static/app.js" defer></script>
+</head>
+<body>
+<div class="app-shell">
+  <aside id="sidebar" class="sidebar" aria-label="任务导航">
+    <div class="sidebar-brand"><span class="brand-mark" aria-hidden="true">h</span><strong>harness</strong><button id="close-sidebar" class="icon-button mobile-only" aria-label="关闭导航">×</button></div>
+    <button id="new-task" class="new-task-button" type="button"><span aria-hidden="true">＋</span> 新任务</button>
+    <div class="history-label">最近任务</div>
+    <nav id="task-list" class="task-list" aria-label="最近任务"></nav>
+    <p id="history-empty" class="history-empty">开始一个任务，<br>这里会留下它的进展。</p>
+    <p id="history-error" class="small muted" role="status" hidden></p>
+    <div class="sidebar-bottom"><button id="open-settings" class="nav-button" type="button"><span aria-hidden="true">⚙</span> 能力与设置 <span id="plugin-count" class="count">—</span></button><div class="local-profile"><span class="profile-icon" aria-hidden="true">R</span><div><strong>我的工作区</strong><span>本地运行</span></div><span id="connection" class="connection">连接中</span></div></div>
+  </aside>
+  <button id="sidebar-backdrop" class="sidebar-backdrop" aria-label="关闭任务导航" hidden></button>
+  <main class="chat-main">
+    <header class="chat-header"><div class="header-left"><button id="open-sidebar" class="icon-button mobile-only" aria-label="打开任务导航">☰</button><span class="header-name">Harness <span>Agent</span></span></div><div class="header-right"><span id="run-status" class="badge">就绪</span><button id="header-settings" class="icon-button" aria-label="打开能力与设置">⚙</button></div></header>
+    <div id="chat-scroll" class="chat-scroll">
+      <section id="welcome" class="welcome"><div class="welcome-mark" aria-hidden="true">h</div><p class="welcome-kicker">从一个想法，到一件做成的事。</p><h1>今天想完成什么？</h1><p class="welcome-description">告诉我目标，我会调用可用能力，一步步完成。</p><div class="suggestions"><button type="button" data-prompt="帮我查找已授权资料中的项目说明，整理关键要求和待办。"><span aria-hidden="true">⌕</span><strong>查找与整理</strong><small>从资料中提取重点</small></button><button type="button" data-prompt="帮我梳理一个开发任务的实现方案，先确认目标和约束。"><span aria-hidden="true">⌘</span><strong>一起写代码</strong><small>理清需求，推进实现</small></button><button type="button" data-prompt="根据已授权资料生成一份结构清晰的总结，保存前让我确认。"><span aria-hidden="true">▤</span><strong>生成文档</strong><small>让信息成为可用的结果</small></button></div></section>
+      <section id="conversation" class="conversation" aria-label="任务对话" hidden>
+        <div id="user-message" class="user-message" hidden><div id="user-text" class="user-bubble"></div></div>
+        <p id="run-id" class="sr-only">尚未开始任务</p>
+        <div id="poll-error" class="notice danger" role="alert" hidden><p id="poll-error-text"></p><button id="retry-poll" class="button small-button" type="button">重新同步任务</button></div>
+        <div id="timeline-empty" class="sr-only">正在等待任务进展</div>
+        <ol id="timeline" class="timeline" aria-label="助手回复与操作"></ol>
+        <section id="approval" class="approval" aria-labelledby="approval-heading" hidden><div class="approval-top"><span class="approval-symbol" aria-hidden="true">!</span><div><h3 id="approval-heading">需要你的确认</h3><p class="small muted">批准后才会执行这项操作。</p></div></div><dl id="approval-meta" class="approval-meta"></dl><h4>操作内容</h4><pre id="approval-arguments" tabindex="0"></pre><details class="approval-settings"><summary>查看执行设置</summary><pre id="approval-context" tabindex="0"></pre></details><p class="field-help">等待确认会计入任务时限；停止任务不会撤销此前完成的操作。</p><div class="approval-actions"><button id="reject" class="button" type="button">拒绝</button><button id="approve" class="button primary" type="button">允许执行</button><span id="approval-feedback" class="small" role="status"></span></div></section>
+        <div id="activity" class="activity" role="status" hidden><span class="activity-dot"></span><span id="activity-text">正在思考…</span></div>
+        <section id="outcome" class="outcome" hidden><h3 id="outcome-heading"></h3><p id="outcome-note" class="small muted"></p><pre id="final-text" hidden></pre><details id="error-details" hidden><summary>查看错误详情</summary><pre id="run-error" class="error-text"></pre></details></section>
+      </section>
+    </div>
+    <div class="composer-dock"><div id="global-error" class="notice danger" role="alert" hidden></div><p id="model-note" class="notice" hidden></p><form id="agent-form" class="composer"><label for="goal" class="sr-only">描述你的任务</label><textarea id="goal" name="goal" rows="2" required placeholder="描述你的任务…" disabled></textarea><div class="composer-bottom"><button id="composer-settings" class="composer-tools" type="button"><span aria-hidden="true">⊕</span> 可用能力</button><div class="composer-actions"><span class="key-hint">Shift + Enter 换行</span><button id="ask" class="send-button" type="submit" aria-label="发送任务" disabled>↑</button><button id="cancel" class="send-button stop-button" type="button" aria-label="停止任务" hidden disabled>■</button></div></div></form><p class="composer-note">每次发送开启独立任务。读取的资料会交给模型分析，重要结果请核对。</p></div>
+  </main>
+</div>
+<dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-heading"><div class="settings-header"><div><p class="eyebrow">你的工作方式</p><h2 id="settings-heading">能力与设置</h2></div><button id="close-settings" class="icon-button" aria-label="关闭设置">×</button></div><div class="settings-body"><details class="runtime-settings"><summary>运行信息与任务限制</summary><dl class="environment"><dt>模型</dt><dd id="model">读取中</dd><dt>任务限制</dt><dd id="budget">读取中</dd><dt>工作目录</dt><dd id="workspace">读取中</dd></dl><p class="field-help">最近任务保留在本次服务运行期间。服务重启后，旧记录暂时无法恢复。</p></details>
+    <aside class="plugins-column" aria-labelledby="plugins-heading">
+      <div class="section-heading"><div><span class="eyebrow">可用能力</span><h2 id="plugins-heading">已安装插件 <span id="plugin-count" class="count">—</span></h2></div><button id="refresh-plugins" class="button ghost" type="button" disabled>刷新插件</button></div>
+      <p class="section-intro">启用插件即可使用相应能力。读取资料的插件应先设置你愿意开放的目录。</p>
+      <div id="plugin-error" class="notice danger" role="alert" hidden></div>
+      <div id="plugins" class="plugin-list"><div class="panel loading-message">正在读取已安装插件…</div></div>
+      <section class="panel import-panel" aria-labelledby="import-heading">
+        <div class="import-title"><img src="/static/plug.svg" alt="" width="19" height="19"><h3 id="import-heading">添加新的能力</h3></div>
+        <p class="small muted">选择插件 ZIP 包，预览并确认来源后再安装。最多 256 个条目，展开后不超过 4 MiB。</p>
+        <form id="upload-form"><label for="plugin-zip" class="field-label">插件 ZIP 包</label><input id="plugin-zip" name="file" type="file" accept=".zip,application/zip" required disabled><button id="preview-button" class="button" type="submit" disabled>上传并预览</button></form>
+        <div id="import-error" class="notice danger" role="alert" hidden></div>
+        <div id="import-status" class="notice" role="status" hidden></div>
+        <section id="preview" class="plugin-preview" aria-label="插件安装预览" hidden><h4>已校验，尚未安装</h4><dl id="preview-meta" class="preview-meta"></dl><h4>需要的权限</h4><div id="preview-permissions" class="permissions"></div><h4>提供的能力</h4><pre id="preview-manifest" tabindex="0"></pre><p class="notice warning-note">插件是运行在本机的代码，可以使用当前用户的权限。页面所列权限并非系统隔离；仅安装你信任的来源，不要安装不明代码。</p><label class="trust-label" for="trust"><input id="trust" type="checkbox">我已检查插件来源，并信任此本地代码</label><button id="install" class="button primary" type="button" disabled>信任并安装（默认禁用）</button></section>
+        <a class="example-link" href="/static/example-plugin.zip" download="echo-plugin.zip">下载示例插件 <span aria-hidden="true">↓</span></a>
+      </section>
+      <p class="column-footnote">安装后先检查设置，再显式启用。你可以随时禁用不需要的能力。</p>
+    </aside>
+</div></dialog>
+</body></html>

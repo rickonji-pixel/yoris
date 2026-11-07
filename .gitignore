@@ -1,0 +1,21 @@
+.harness/
+.work/
+__pycache__/
+*.pyc
+outputs/harness
+outputs/harness-source.zip
+
+# Local credentials and editor files
+.env
+.env.*
+!.env.example
+.secrets/
+.DS_Store
+
+# Generated binaries, archives, reports, and screenshots remain local
+/outputs/harness-tool-runtime
+/outputs/harness-tool-runtime-source.zip*
+/outputs/mvp-baselines/
+/outputs/plugins/
+/outputs/reports/
+/outputs/*.jpg

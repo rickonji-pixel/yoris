@@ -1,0 +1,33 @@
+{
+  "protocol_version": 1,
+  "id": "echo",
+  "name": "Echo Example",
+  "version": "0.1.0",
+  "description": "第三方插件最小模板：使用可配置前缀回显文本，无需修改或重新编译宿主。",
+  "entry": ["python3", "main.py"],
+  "permissions": [],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "prefix": {"type": "string", "description": "回显前缀。"}
+    },
+    "required": ["prefix"],
+    "additionalProperties": false
+  },
+  "default_config": {"prefix": "[echo]"},
+  "tools": [
+    {
+      "name": "echo",
+      "description": "返回配置前缀和输入文本，用于验证第三方插件动态扩展。",
+      "requires_confirmation": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "text": {"type": "string", "description": "要回显的文本。"}
+        },
+        "required": ["text"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

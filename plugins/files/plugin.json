@@ -1,0 +1,66 @@
+{
+  "protocol_version": 1,
+  "id": "files",
+  "name": "本机资料发现",
+  "version": "0.1.0",
+  "description": "在明确授权的本机目录内发现资料名称，并只读获取普通 UTF-8 文本。",
+  "entry": ["python3", "main.py"],
+  "permissions": ["filesystem:read"],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "root": {"type": "string", "description": "用户明确授权的只读目录；相对配置基于请求 workspace。"}
+    },
+    "required": ["root"],
+    "additionalProperties": false
+  },
+  "default_config": {},
+  "tools": [
+    {
+      "name": "scope",
+      "description": "确认当前实际授权目录、路径约定和读取/发现限制；不知道资料位置时，先确认范围，再用 list 发现目录、find 找名称、read 读取资料。",
+      "requires_confirmation": false,
+      "input_schema": {"type": "object", "properties": {}, "additionalProperties": false}
+    },
+    {
+      "name": "list",
+      "description": "列出一个授权目录的直属非隐藏、非符号链接普通文件与目录。没有准确路径时先 list 发现目录，再 find 查名称、read 读取。path 默认 '.'，只表示授权 root；支持 root 内绝对路径。limit 默认 30，范围 1–50；truncated 表示结果不完整，不代表其他资料不存在。",
+      "requires_confirmation": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "授权 root 内的目录，默认 '.'；相对路径均基于 root。"},
+          "limit": {"type": "integer", "description": "最多返回 1–50 项，默认 30。"}
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "find",
+      "description": "在授权子树按文件或目录名称查找，不读正文；名称不区分大小写，默认子串匹配，有 *、?、[ 时按 glob（如 *.md）匹配。没有路径线索时先 list 发现目录，再 find、read。path 默认 '.'，kind 默认 any，limit 默认 20、范围 1–50。每次最多访问 5000 条目、深度 8；truncated 时不能断言未返回资料不存在。",
+      "requires_confirmation": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": {"type": "string", "description": "非空名称子串或明确名称 glob，例如 *.md；不是正文关键词或路径。"},
+          "path": {"type": "string", "description": "查找起点目录，默认 '.'；root 内相对或绝对路径。"},
+          "kind": {"type": "string", "enum": ["any", "file", "directory"], "description": "匹配类型，默认 any。"},
+          "limit": {"type": "integer", "description": "最多返回 1–50 项，默认 20。"}
+        },
+        "required": ["query"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "read",
+      "description": "读取发现的授权范围内普通 UTF-8 文本文件，最多 256 KiB；没有准确路径时先 list 和 find。path 支持 root 内相对或绝对路径；拒绝越界、隐藏分量、凭据文件、符号链接、特殊文件、二进制及非法 UTF-8。返回正文、相对路径与字节数。",
+      "requires_confirmation": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {"path": {"type": "string", "description": "list/find 返回的文件路径，或授权 root 内绝对文件路径。"}},
+        "required": ["path"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}
