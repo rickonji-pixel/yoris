@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"localharness/internal/approval"
 )
 
 func TestBuiltinAutomaticRouteAndHardChecks(t *testing.T) {
@@ -37,7 +39,7 @@ func TestBuiltinAutomaticRouteAndHardChecks(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	requireCode(t, runner.Call(ctx, b, map[string]any{}, "cancel"), "CANCELLED")
-	runner.denied = map[string]bool{invocationKey("builtin__current_time", map[string]any{}): true}
+	runner.denied = map[string]bool{approval.InvocationKey("builtin__current_time", map[string]any{}): true}
 	requireCode(t, runner.Call(context.Background(), b, map[string]any{}, "denied"), "USER_DENIED")
 }
 
@@ -59,7 +61,7 @@ func TestBuiltinReviewDefaultAndFrozenArguments(t *testing.T) {
 		runner.Reviewer = func(_ context.Context, in ReviewInput) Decision {
 			reviews++
 			in.Arguments["text"] = "model mutation"
-			return Decision{Ask, "model", "请确认"}
+			return Decision{Action: Ask, Source: "model", Reason: "请确认"}
 		}
 		runner.Approve = func(_ context.Context, in ApprovalRequest) bool {
 			humans++
@@ -109,7 +111,7 @@ func TestMCPReviewRoutingIncludingDestructive(t *testing.T) {
 				if in.Effect != tc.effect || in.Goal == "" {
 					t.Error(in)
 				}
-				return Decision{tc.action, "model", "test decision"}
+				return Decision{Action: tc.action, Source: "model", Reason: "test decision"}
 			}, Approve: func(context.Context, ApprovalRequest) bool { humans++; return tc.human }}
 			// MCP identity/approval cannot be changed by a forged model-side snapshot.
 			b.Tool.Effect = EffectRead

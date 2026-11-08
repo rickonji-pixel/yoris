@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"localharness/internal/harness"
+	"localharness/internal/modelconfig"
 )
 
 //go:embed static
@@ -47,7 +48,8 @@ type Server struct {
 	mu         sync.Mutex
 	runs       map[string]*run
 	order      []string
-	active     *run
+	closed     bool
+	workers    sync.WaitGroup
 	previews   map[string]preview
 	checkSlots chan struct{}
 }
@@ -99,6 +101,35 @@ func Serve(ctx context.Context, c Config) error {
 		return err
 	}
 
+	defer app.Close()
+	archiveCtx, stopArchive := context.WithCancel(ctx)
+	archiveDone := make(chan struct{})
+	go func() {
+		defer close(archiveDone)
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-archiveCtx.Done():
+				return
+			case <-ticker.C:
+				if e := harness.RetryArchives(archiveCtx, c.Store); e != nil && archiveCtx.Err() == nil {
+					fmt.Fprintln(os.Stderr, "Archive retry:", e)
+				}
+			}
+		}
+	}()
+	defer func() { stopArchive(); <-archiveDone }()
+
+	if os.Getenv("HARNESS_EXECUTOR_URL") != "" {
+		runner := &harness.Runner{Store: c.Store}
+		bindings, discoveryErr := runner.Discover(ctx)
+		runner.Close()
+		if discoveryErr != nil {
+			return fmt.Errorf("startup tool discovery: %w", discoveryErr)
+		}
+		fmt.Fprintf(os.Stderr, "Startup tool discovery: %d tools ready; task MCP sessions remain independent\n", len(bindings))
+	}
 	listener, err := net.Listen("tcp", app.config.Address)
 	if err != nil {
 		return fmt.Errorf("local web listener: %w", err)
@@ -107,8 +138,6 @@ func Serve(ctx context.Context, c Config) error {
 	app.config.Address = listener.Addr().String()
 	// 各项超时限制慢速请求；MaxHeaderBytes 防止超大头部耗尽内存。
 	server := &http.Server{Handler: app, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
-	defer app.Close()
-
 	go func() {
 		<-ctx.Done()
 		app.cancelAll()
@@ -119,7 +148,7 @@ func Serve(ctx context.Context, c Config) error {
 		_ = server.Shutdown(stop)
 	}()
 
-	fmt.Fprintf(os.Stderr, "Local web: http://%s\nModel: %s (configured=%t); plugins run trusted local code, NOT a sandbox.\n", app.config.Address, harness.DefaultModel, c.Client != nil)
+	fmt.Fprintf(os.Stderr, "Local web: http://%s\nModel: %s (configured=%t); execution mode follows configured executor; see executor startup log.\n", app.config.Address, harness.DefaultModel, c.Client != nil)
 	err = server.Serve(listener)
 	if err == http.ErrServerClosed {
 		return nil
@@ -236,6 +265,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.previewZIP(w, r)
 		case "/api/plugins/install":
 			s.installPreview(w, r)
+		case "/api/task-controls":
+			s.taskControls(w, r)
+		case "/api/sessions":
+			s.sessions(w, r)
+		case "/api/drain":
+			s.drain(w, r)
+		case "/api/tasks":
+			s.savedTasks(w, r)
 		case "/api/runs":
 			if r.Method == http.MethodGet {
 				s.listRuns(w, r)
@@ -335,7 +372,11 @@ func (s *Server) cancelAll() {
 
 // Close 取消所有 run 并清理尚未安装的预览目录，进程退出时不留下临时文件。
 func (s *Server) Close() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
 	s.cancelAll()
+	s.workers.Wait()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -345,31 +386,11 @@ func (s *Server) Close() {
 	s.previews = map[string]preview{}
 }
 
-// Keep the same explicit model constraints as the CLI; never expose the key to HTTP.
-// 与 CLI 保持同一套约束：模型与 base URL 不允许静默回退，key 只在进程内使用。
+// ModelFromEnv uses the same provider configuration as CLI and approval.
 func ModelFromEnv() (*harness.ModelClient, error) {
-	key := os.Getenv("OPENROUTER_API_KEY")
-	if key == "" {
-		return nil, fmt.Errorf("OPENROUTER_API_KEY missing; load private env then restart serve")
+	c, err := modelconfig.Load()
+	if err != nil {
+		return nil, err
 	}
-
-	model := os.Getenv("OPENROUTER_MODEL")
-	if model == "" {
-		model = harness.DefaultModel
-	}
-	if model != harness.DefaultModel {
-		return nil, fmt.Errorf("configured model differs from required exam model; no fallback")
-	}
-
-	base := os.Getenv("OPENROUTER_BASE_URL")
-	if base == "" {
-		base = "https://openrouter.ai/api/v1"
-	}
-	if strings.TrimRight(base, "/") != "https://openrouter.ai/api/v1" {
-		return nil, fmt.Errorf("official OpenRouter API base URL required")
-	}
-	if v := os.Getenv("OPENROUTER_REASONING_ENABLED"); v != "" && v != "true" && v != "1" {
-		return nil, fmt.Errorf("reasoning must be enabled")
-	}
-	return &harness.ModelClient{Key: key, Model: model, BaseURL: base}, nil
+	return &harness.ModelClient{Key: c.Key, Model: c.Model, BaseURL: c.BaseURL}, nil
 }

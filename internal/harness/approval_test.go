@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"localharness/internal/approval"
 )
 
 // 只修改临时测试安装副本，不修改真实插件配置。
@@ -71,10 +73,10 @@ func TestArgumentIdentityPreservesTypesButIgnoresJSONFormatting(t *testing.T) {
 	DecodeStrict([]byte(`{"n":1,"text":"x"}`), &a)
 	DecodeStrict([]byte(`{ "text" : "x", "n":1.0 }`), &b)
 	DecodeStrict([]byte(`{"n":"1","text":"x"}`), &c)
-	if invocationKey("p__t", a) != invocationKey("p__t", b) {
+	if approval.InvocationKey("p__t", a) != approval.InvocationKey("p__t", b) {
 		t.Fatal("format changed identity")
 	}
-	if invocationKey("p__t", a) == invocationKey("p__t", c) {
+	if approval.InvocationKey("p__t", a) == approval.InvocationKey("p__t", c) {
 		t.Fatal("different types share identity")
 	}
 }
@@ -141,7 +143,7 @@ func TestAutomaticAllowDoesNotMakeWritesSafeToRetry(t *testing.T) {
 	setFixtureEffect(t, s, EffectWrite)
 	runner := &Runner{Reviewer: fixtureReview, Store: s}
 	r := runner.Call(context.Background(), b, map[string]any{"text": "x"}, "auto")
-	if !r.EffectsUnknown || !r.unsafeToRetry {
+	if !r.EffectsUnknown || !r.UnsafeToRetry {
 		t.Fatalf("write failure lost retry protection: %+v", r)
 	}
 }

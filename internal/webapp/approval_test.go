@@ -3,11 +3,12 @@ package webapp
 import (
 	"context"
 	"encoding/json"
-	"localharness/internal/harness"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"localharness/internal/harness"
 )
 
 func TestWebBuiltinAutoWithoutReviewer(t *testing.T) {

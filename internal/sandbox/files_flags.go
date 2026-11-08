@@ -1,5 +1,7 @@
-package harness
+package sandbox
 
-import "syscall"
+import (
+	"syscall"
+)
 
 const sysNoFollow = syscall.O_NOFOLLOW | syscall.O_NONBLOCK

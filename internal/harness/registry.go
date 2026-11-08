@@ -12,6 +12,8 @@ import (
 	"sort"
 	"syscall"
 	"time"
+
+	toolspec "localharness/internal/tool"
 )
 
 // maxRegistryBytes 同时约束读取与写入：超过它的 registry 会被拒绝而不是截断解析。
@@ -28,11 +30,6 @@ type Registry struct {
 
 // Store 把 workspace（相对路径基准）与 home（registry 与插件安装位置）都保存为绝对路径。
 type Store struct{ Workspace, Home string }
-type Plugin struct {
-	Manifest Manifest       `json:"manifest"`
-	Enabled  bool           `json:"enabled"`
-	Config   map[string]any `json:"config"`
-}
 
 // Binding 是模型侧工具名（命名空间__工具）解析后的绑定；不承载可信审批权限。
 type Binding struct {
@@ -56,7 +53,7 @@ func NewStore(workspace, home string) (*Store, error) {
 	return &Store{Workspace: w, Home: h}, nil
 }
 
-// PluginDir 返回插件的安装目录；id 已由调用方用 validName 校验，避免路径穿越。
+// PluginDir 返回插件的安装目录；id 已由调用方用 toolspec.ValidName 校验，避免路径穿越。
 func (s *Store) PluginDir(id string) string { return filepath.Join(s.Home, "plugins", id) }
 
 // load 读取 registry.json；文件不存在视为空注册表，损坏则整体失败而不静默丢弃插件。
@@ -84,7 +81,7 @@ func (s *Store) load() (Registry, error) {
 
 	// id 会拼进 plugins/<id> 路径，非法字符必须在这里拦下，防止目录穿越。
 	for id := range r.Plugins {
-		if !validName(id) {
+		if !toolspec.ValidName(id) {
 			return r, fmt.Errorf("corrupt registry: invalid id")
 		}
 	}
@@ -168,7 +165,7 @@ func (s *Store) Install(source string) (string, error) {
 	// Installing an ancestor of our state would recursively copy the staging area.
 	// Rel 不转义说明 Home 位于 source 之内，复制会把安装目录自己套进去，必须拒绝。
 	rel, _ := filepath.Rel(source, s.Home)
-	if !escapes(rel) {
+	if !toolspec.Escapes(rel) {
 		return "", fmt.Errorf("plugin source must not contain harness state")
 	}
 
@@ -238,7 +235,7 @@ func copyPlugin(src, dst string) error {
 		}
 
 		rel, err := filepath.Rel(src, path)
-		if err != nil || escapes(rel) {
+		if err != nil || toolspec.Escapes(rel) {
 			return fmt.Errorf("invalid plugin path")
 		}
 		target := filepath.Join(dst, rel)
@@ -278,7 +275,7 @@ func copyPlugin(src, dst string) error {
 
 // Get 组装插件运行时视图：registry 提供 enabled/config，manifest 每次都从磁盘重读。
 func (s *Store) Get(id string) (Plugin, error) {
-	if !validName(id) {
+	if !toolspec.ValidName(id) {
 		return Plugin{}, fmt.Errorf("invalid plugin id")
 	}
 

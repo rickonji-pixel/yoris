@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	toolspec "localharness/internal/tool"
 )
 
 func fixture(t *testing.T, script string, confirm bool) (*Store, Binding) {
@@ -22,7 +24,7 @@ func fixture(t *testing.T, script string, confirm bool) (*Store, Binding) {
 	}
 	no := false
 	schema := Schema{Type: "object", Properties: map[string]Property{"text": {Type: "string"}}, Required: []string{"text"}, AdditionalProperties: &no}
-	m := Manifest{ProtocolVersion: 1, Transport: "stdio", ID: "fixture", Name: "Test plugin", Version: "1", Description: "Independent test process", Entry: []string{"python3", "main.py"}, Permissions: []string{}, ConfigSchema: Schema{Type: "object", Properties: map[string]Property{"root": {Type: "string"}}, Required: []string{"root"}, AdditionalProperties: &no}, DefaultConfig: map[string]any{"root": "."}, Tools: []Tool{{Name: "run", Description: "Run test tool", InputSchema: toolSchema(schema), Effect: map[bool]Effect{false: EffectRead, true: EffectDestructive}[confirm]}}}
+	m := Manifest{ProtocolVersion: 1, Transport: "stdio", ID: "fixture", Name: "Test plugin", Version: "1", Description: "Independent test process", Entry: []string{"python3", "main.py"}, Permissions: []string{}, ConfigSchema: Schema{Type: "object", Properties: map[string]Property{"root": {Type: "string"}}, Required: []string{"root"}, AdditionalProperties: &no}, DefaultConfig: map[string]any{"root": "."}, Tools: []Tool{{Name: "run", Description: "Run test tool", InputSchema: toolspec.SchemaOf(schema), Effect: map[bool]Effect{false: EffectRead, true: EffectDestructive}[confirm]}}}
 	data, _ := json.Marshal(m)
 	if err := os.WriteFile(filepath.Join(source, "plugin.json"), data, 0600); err != nil {
 		t.Fatal(err)

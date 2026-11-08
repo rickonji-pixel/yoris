@@ -1,19 +1,11 @@
-package harness
+package approval
 
 import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-)
 
-// Effect 是可信插件对操作影响的声明，不代表操作系统权限。
-type Effect string
-
-const (
-	EffectRead        Effect = "read"
-	EffectWrite       Effect = "write"
-	EffectDestructive Effect = "destructive"
-	EffectUnknown     Effect = "unknown"
+	toolspec "localharness/internal/tool"
 )
 
 type Action string
@@ -30,12 +22,12 @@ type Decision struct {
 	Reason string `json:"reason"`
 }
 
-// invocationKey 不含 call_id；字段顺序、JSON 空白、1 与 1.0 不会改变同一请求身份。
+// InvocationKey 不含 call_id；字段顺序、JSON 空白、1 与 1.0 不会改变同一请求身份。
 // 递归处理嵌套参数，数字单独标注类型，避免与字符串发生碰撞。
-func invocationKey(tool string, args map[string]any) string {
+func InvocationKey(tool string, args map[string]any) string {
 	var normalize func(any) any
 	normalize = func(v any) any {
-		if number, ok := numericValue(v); ok {
+		if number, ok := toolspec.NumericValue(v); ok {
 			return []any{"number", number.RatString()}
 		}
 		switch x := v.(type) {
@@ -62,9 +54,20 @@ func invocationKey(tool string, args map[string]any) string {
 
 // ApprovalRequest 直接交给终端或 Web，不再从展示事件中反向取审批上下文。
 type ApprovalRequest struct {
+	Step      int              `json:"step_no,omitempty"`
+	RequestID string           `json:"request_id,omitempty"`
 	CallID    string           `json:"call_id"`
 	Tool      string           `json:"tool"`
 	Arguments map[string]any   `json:"arguments"`
 	Context   *ApprovalContext `json:"context"`
 	Reason    string           `json:"reason"`
+}
+
+// ApprovalContext 是展示给审批人的元数据；Config 已脱敏，不含密钥。
+type ApprovalContext struct {
+	Execution map[string]any `json:"execution,omitempty"`
+	PluginID  string         `json:"plugin_id"`
+	Version   string         `json:"version"`
+	Workspace string         `json:"workspace"`
+	Config    map[string]any `json:"config"`
 }

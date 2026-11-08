@@ -10,9 +10,14 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"localharness/internal/modelconfig"
+	"localharness/internal/taskstate"
+	toolspec "localharness/internal/tool"
+	"net/url"
 )
 
-const DefaultModel = "deepseek/deepseek-v4.1-flash-1017"
+const DefaultModel = modelconfig.DefaultModel
 const DefaultMaxTurns = 12
 const DefaultMaxCalls = 24
 
@@ -43,27 +48,9 @@ const systemPrompt = `你是一个通用任务执行助手，帮助用户完成�
 根据用户目标检查实际产物和执行结果。不能仅凭工具返回成功，就认定整个任务完成。使用用户的语言简洁沟通，说明结果、验证情况和必要限制；不输出内部思维过程。`
 
 // FunctionCall 是 OpenAI 兼容协议里的函数名与“未解析的 JSON 参数字符串”。
-type FunctionCall struct {
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"`
-}
-
-// ToolCall 的 ID 是本轮工具调用、Invocation 与 tool 消息之间唯一的关联键。
-type ToolCall struct {
-	ID       string       `json:"id"`
-	Type     string       `json:"type"`
-	Function FunctionCall `json:"function"`
-}
-
-// Message 同时用于请求与响应：assistant 消息要连同 tool_calls 原样回传上下文。
-type Message struct {
-	Role             string          `json:"role"`
-	Content          *string         `json:"content"`
-	ToolCalls        []ToolCall      `json:"tool_calls,omitempty"`
-	ToolCallID       string          `json:"tool_call_id,omitempty"`
-	Reasoning        string          `json:"reasoning,omitempty"`
-	ReasoningDetails json.RawMessage `json:"reasoning_details,omitempty"`
-}
+type FunctionCall = taskstate.FunctionCall
+type ToolCall = taskstate.ToolCall
+type Message = taskstate.Message
 
 // textMessage 构造纯文本消息；Content 用指针区分“null”（工具调用轮）与空串。
 func textMessage(role, text string) Message { return Message{Role: role, Content: &text} }
@@ -93,7 +80,7 @@ func (c *ModelClient) Complete(ctx context.Context, messages []Message, tools []
 // onText 是展示回调，不能把收到部分正文等同于模型本轮已经完成。
 func (c *ModelClient) CompleteStream(ctx context.Context, messages []Message, tools []any, onText func(string)) (Message, error) {
 	if c.Key == "" {
-		return Message{}, fmt.Errorf("OPENROUTER_API_KEY is missing; load the private env file in this terminal")
+		return Message{}, fmt.Errorf("HARNESS_MODEL_API_KEY is missing; load the local model configuration")
 	}
 
 	model := c.Model
@@ -102,10 +89,13 @@ func (c *ModelClient) CompleteStream(ctx context.Context, messages []Message, to
 	}
 	base := c.BaseURL
 	if base == "" {
-		base = "https://openrouter.ai/api/v1"
+		base = modelconfig.DefaultBaseURL
 	}
 
-	body := map[string]any{"model": model, "messages": messages, "reasoning": map[string]bool{"enabled": true}, "max_tokens": 4096, "stream": true}
+	body := map[string]any{"model": model, "messages": messages, "max_tokens": 4096, "stream": true}
+	if endpoint, err := url.Parse(base); err == nil && endpoint.Hostname() == "openrouter.ai" {
+		body["reasoning"] = map[string]bool{"enabled": true}
+	}
 	// tool_choice=auto 让模型自行决定是否调用；parallel_tool_calls=false 只是请求模型
 	// 一轮尽量只发一个调用。宿主仍会顺序执行返回的所有 tool_calls，不会并行执行。
 	if len(tools) > 0 {
@@ -165,7 +155,7 @@ func (c *ModelClient) CompleteStream(ctx context.Context, messages []Message, to
 
 	// 错误正文可能回显 Authorization，写进错误前先把 key 替换掉。
 	if res.StatusCode != http.StatusOK {
-		return Message{}, fmt.Errorf("OpenRouter HTTP %d: %s", res.StatusCode, preview(strings.ReplaceAll(string(response), c.Key, "[REDACTED]"), 500))
+		return Message{}, fmt.Errorf("Model API HTTP %d: %s", res.StatusCode, toolspec.Preview(strings.ReplaceAll(string(response), c.Key, "[REDACTED]"), 500))
 	}
 
 	var completion Completion
@@ -173,7 +163,7 @@ func (c *ModelClient) CompleteStream(ctx context.Context, messages []Message, to
 		return Message{}, fmt.Errorf("invalid model response: %w", err)
 	}
 	if completion.Error != nil {
-		return Message{}, fmt.Errorf("OpenRouter: %s", preview(strings.ReplaceAll(completion.Error.Message, c.Key, "[REDACTED]"), 500))
+		return Message{}, fmt.Errorf("Model API: %s", toolspec.Preview(strings.ReplaceAll(completion.Error.Message, c.Key, "[REDACTED]"), 500))
 	}
 	if len(completion.Choices) == 0 {
 		return Message{}, fmt.Errorf("model returned no choices")
@@ -209,19 +199,109 @@ func validateModelMessage(m Message, finishReason string) (Message, error) {
 
 // Agent 是单次 run 的循环控制器：预算、工具快照以及“被拒绝/效果未知”的抑制状态都在这里。
 type Agent struct {
+	TaskID             string
+	SessionID          string
+	Recover            bool
+	Resume             bool
 	Client             *ModelClient
 	Runner             *Runner
 	MaxTurns, MaxCalls int
 }
 
 // Run 反复请求模型直到给出最终答案或预算耗尽；工具错误一律作为 tool 消息回灌给模型。
-func (a *Agent) Run(ctx context.Context, goal string) (string, error) {
+func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr error) {
+	var disk *TaskStore
+	checkpointStarted := false
+	if a.TaskID != "" {
+		var err error
+		disk, err = OpenTask(a.Runner.Store, a.TaskID, a.Resume, a.SessionID, goal)
+		if err != nil {
+			return "", err
+		}
+		defer disk.Close()
+		childCtx, stop := context.WithCancel(ctx)
+		ctx = childCtx
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			tick := time.NewTicker(250 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-childCtx.Done():
+					return
+				case <-tick.C:
+					yes, e := disk.DB.Cancelled(disk.State.ID)
+					if e == nil && yes {
+						stop()
+						return
+					}
+				}
+			}
+		}()
+		defer func() { stop(); <-stopped }()
+
+		a.Runner.checkpoint = disk
+		defer func() { a.Runner.checkpoint = nil }()
+		if a.Resume {
+			if e := disk.State.ValidateResume(); e != nil {
+				return "", e
+			}
+			goal = disk.State.Goal
+
+		}
+		disk.State.Goal = goal
+
+		if !a.Resume {
+			if strings.TrimSpace(goal) == "" {
+				return "", fmt.Errorf("goal is empty")
+			}
+			if e := disk.Save(); e != nil {
+				return "", e
+			}
+			checkpointStarted = true
+		}
+		defer func() {
+			if !checkpointStarted {
+				return
+			}
+			if runErr != nil {
+				disk.State.Status = "paused"
+				disk.State.PauseReason = "interrupted"
+				if yes, _ := disk.DB.Cancelled(disk.State.ID); yes {
+					disk.State.Status = "cancelled"
+				}
+				if strings.Contains(runErr.Error(), "BUDGET") {
+					disk.State.Status = "failed"
+				}
+				if disk.State.Blocked() {
+					disk.State.PauseReason = "recovery_required"
+				}
+				disk.State.Error = runErr.Error()
+			} else {
+				disk.State.Status = "completed"
+				disk.State.Error = ""
+			}
+			if e := disk.Save(); e != nil {
+				runErr = fmt.Errorf("checkpoint final save: %w", e)
+				return
+			}
+			archiveCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			if e := disk.ArchiveNow(archiveCtx); e != nil {
+				a.Runner.event(Event{Type: "archive_error", Message: e.Error()})
+			}
+
+		}()
+	}
+
 	if strings.TrimSpace(goal) == "" {
 		return "", fmt.Errorf("goal is empty")
 	}
 
 	// 本轮开始时固定工具清单；run 期间安装/启停插件只影响下一次 run。
 	a.Runner.Goal = goal
+	a.Runner.cleanupCommands = true
 	defer a.Runner.Close()
 	bindings, err := a.Runner.Discover(ctx)
 	if err != nil {
@@ -240,7 +320,18 @@ func (a *Agent) Run(ctx context.Context, goal string) (string, error) {
 		tools = append(tools, map[string]any{"type": "function", "function": map[string]any{"name": name, "description": b.Tool.Description, "parameters": b.Tool.InputSchema}})
 	}
 
-	messages := []Message{textMessage("system", systemPrompt), textMessage("user", goal)}
+	prompt := systemPrompt
+	if a.Runner.executor != nil {
+		info := a.Runner.executor.info
+		prompt += "\nWorkspace tools execute on independent executor " + info.ID + ". Host workspace identity: " + info.Workspace + "."
+		if info.Backend == "docker" {
+			prompt += " Commands run inside a Linux container with the workspace mounted at /workspace; the default command working directory is /workspace. Use workspace-relative paths for file tools and commands. The host workspace path is not a path inside the container: do not cd to it. Local MCP tools also run in isolated containers. Network is disabled unless explicitly granted."
+		} else {
+			prompt += " Commands run in the executor's host workspace."
+		}
+		prompt += " Commands may run in the background; poll their job_id and inspect exit_code before claiming tests passed. Stop unneeded jobs before finishing. Edit using exact old_text; do not blindly overwrite files."
+	}
+	messages := []Message{textMessage("system", prompt), textMessage("user", goal)}
 	// 0 表示未配置，回落到默认预算；显式负值属于配置错误。
 	turns := a.MaxTurns
 	if turns == 0 {
@@ -254,13 +345,76 @@ func (a *Agent) Run(ctx context.Context, goal string) (string, error) {
 		return "", fmt.Errorf("run budgets must be positive")
 	}
 
+	if disk != nil {
+		plugins, e := a.Runner.Store.List()
+		if e != nil {
+			return "", e
+		}
+		sig := signature([]any{a.Runner.Store.Workspace, a.Runner.recoveryBinding(), a.Client.Model, a.Client.BaseURL, turns, maxCalls, tools, plugins})
+		if disk.State.Signature != "" && disk.State.Signature != sig {
+			return "", fmt.Errorf("task environment/model/tools/budgets changed; cannot resume")
+		}
+		disk.State.Signature = sig
+		if len(disk.State.Messages) > 0 {
+			messages = disk.State.Messages
+		}
+		if disk.State.Status == "completed" {
+			last := messages[len(messages)-1]
+			if last.Content != nil {
+				a.Runner.event(Event{Type: "final", Message: *last.Content})
+				return *last.Content, nil
+			}
+		}
+		if e := disk.CheckControl(); e != nil {
+			checkpointStarted = true
+			return "", e
+		}
+		a.Runner.denied = disk.State.Denied
+		if a.Resume && disk.State.Blocked() {
+			checkpointStarted = true
+			if !a.Recover {
+				return "", disk.Blocked()
+			}
+			if e := a.recoverCalls(ctx, disk, bindings); e != nil {
+				return "", e
+			}
+			messages = disk.State.Messages
+		}
+		checkpointStarted = true
+		disk.State.Status = "running"
+		disk.State.PauseReason = ""
+		disk.State.Error = ""
+		disk.State.Messages = messages
+		if e := disk.Save(); e != nil {
+			return "", e
+		}
+	}
 	calls := 0
 	successfulCalls := 0
 	a.Runner.denied = nil // 拒绝记录不跨 task 复用。
 	// uncertain 按工具名记录“上次执行效果未知”：即使换参数重试同一工具也要先拦住。
 	uncertain := map[string]bool{}
 
-	for turn := 0; turn < turns; turn++ {
+	firstStep := 0
+	if disk != nil {
+		calls = disk.State.Calls
+		successfulCalls = disk.State.Successful
+		a.Runner.denied = disk.State.Denied
+		uncertain = disk.State.Uncertain
+		firstStep = disk.State.CompletedSteps
+	}
+	save := func() error {
+		if disk == nil {
+			return nil
+		}
+		disk.State.Messages = messages
+		disk.State.Calls = calls
+		disk.State.Successful = successfulCalls
+		disk.State.Denied = a.Runner.denied
+		disk.State.Uncertain = uncertain
+		return disk.Save()
+	}
+	for turn := firstStep; turn < turns; turn++ {
 		if err = ctx.Err(); err != nil {
 			return "", err
 		}
@@ -273,7 +427,27 @@ func (a *Agent) Run(ctx context.Context, goal string) (string, error) {
 			a.Runner.event(Event{Type: "assistant_delta", StepID: turn + 1, MessageID: messageID, Message: text})
 			streamed = true
 		}}
-		m, err := a.Client.CompleteStream(ctx, messages, tools, batch.Add)
+		var m Message
+		var err error
+		recovering := disk != nil && disk.State.CurrentStep != nil && disk.State.CurrentStep.Phase == "tools"
+		if recovering {
+			m = disk.State.Messages[disk.State.CurrentStep.AssistantIndex]
+		} else {
+			if disk != nil {
+				if disk.State.ModelCalls >= turns {
+					return "", fmt.Errorf("MODEL_BUDGET: model request budget exhausted across resumptions")
+				}
+				if e := disk.CheckControl(); e != nil {
+					return "", e
+				}
+				disk.State.CurrentStep = &taskstate.Step{Number: turn + 1, Phase: "model", AssistantIndex: -1}
+				disk.State.ModelCalls++
+				if err = save(); err != nil {
+					return "", err
+				}
+			}
+			m, err = a.Client.CompleteStream(ctx, messages, tools, batch.Add)
+		}
 		// Close 串行完成最后一次发送，之后不会再有 timer 向前一 step 发事件。
 		batch.Close()
 		if err == nil {
@@ -287,10 +461,41 @@ func (a *Agent) Run(ctx context.Context, goal string) (string, error) {
 		}
 
 		// assistant 消息必须原样入上下文（含 reasoning 与 tool_calls），下一轮 tool 消息才能与之对齐。
-		messages = append(messages, m) // Preserve reasoning privately; never print or trace it.
+		if !recovering {
+			seen := map[string]bool{}
+			for _, tc := range m.ToolCalls {
+				if seen[tc.ID] {
+					return "", fmt.Errorf("model repeated a tool call ID within one step")
+				}
+				seen[tc.ID] = true
+			}
+			messages = append(messages, m)
+			if disk != nil {
+				disk.State.CurrentStep = &taskstate.Step{Number: turn + 1, Phase: "tools", AssistantIndex: len(messages) - 1}
+				for _, tc := range m.ToolCalls {
+					raw := json.RawMessage(tc.Function.Arguments)
+					if !json.Valid(raw) {
+						raw = json.RawMessage(`null`)
+					}
+					disk.State.CurrentStep.Calls = append(disk.State.CurrentStep.Calls, taskstate.Call{ID: tc.ID, Tool: tc.Function.Name, Arguments: raw, Status: "pending"})
+				}
+				if err = save(); err != nil {
+					return "", err
+				}
+			}
+		}
 
 		// 没有 tool_calls 即视为终局；空内容已在 Complete 里拒绝。
 		if len(m.ToolCalls) == 0 {
+			if disk != nil {
+				disk.State.CurrentStep = nil
+				disk.State.CompletedSteps = turn + 1
+				disk.State.Status = "completed"
+				disk.State.PauseReason = ""
+				if e := save(); e != nil {
+					return "", e
+				}
+			}
 			a.Runner.event(Event{Type: "final", MessageID: messageID, Message: *m.Content})
 			return *m.Content, nil
 		}
@@ -300,6 +505,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (string, error) {
 
 		budgetExceeded := false
 		for _, call := range m.ToolCalls {
+			if disk != nil && disk.State.Call(call.ID) != nil && disk.State.Call(call.ID).Status == "done" {
+				continue
+			}
 			b, ok := bindings[call.Function.Name]
 			var result Response
 			runnerCalled := false
@@ -324,27 +532,50 @@ func (a *Agent) Run(ctx context.Context, goal string) (string, error) {
 				result = a.Runner.Call(ctx, b, args, call.ID)
 			}
 
-			// 被拒绝的调用也计入预算，避免模型用无效调用无限消耗轮次。
-			calls++
-			if result.OK {
-				successfulCalls++
+			if result.Error != nil && (result.Error.Code == "PERSISTENCE_ERROR" || result.Error.Code == "RECOVERY_REQUIRED") {
+				return "", fmt.Errorf("%s: %s", result.Error.Code, result.Error.Message)
 			}
-
-			if result.unsafeToRetry {
+			// Shutdown while awaiting approval is not a rejected/completed call.
+			// Leave pending/inflight exactly as saved; the DB distinguishes user cancellation.
+			if disk != nil && ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			if disk != nil {
+				if e := disk.Blocked(); e != nil {
+					return "", e
+				}
+			}
+			if result.UnsafeToRetry {
 				uncertain[call.Function.Name] = true
 			}
-
-			// Runner already emits exactly one terminal event, including approval denial.
-			// 未进入 Runner 的分支才需要补发 tool_rejected，避免同一个调用出现两个终态事件。
 			if !runnerCalled {
 				a.Runner.event(Event{Type: "tool_rejected", Tool: call.Function.Name, Response: &result})
 			}
-
-			encoded, _ := json.Marshal(result)
-			reply := textMessage("tool", string(encoded))
-			// tool 消息必须带 tool_call_id，否则协议无法把它与上一条 assistant 的调用配对。
-			reply.ToolCallID = call.ID
-			messages = append(messages, reply)
+			if disk != nil {
+				disk.CompleteCall(call.ID, result)
+				messages = disk.State.Messages
+				calls = disk.State.Calls
+				successfulCalls = disk.State.Successful
+				if e := save(); e != nil {
+					return "", e
+				}
+			} else {
+				calls++
+				if result.OK {
+					successfulCalls++
+				}
+				encoded, _ := json.Marshal(result)
+				reply := textMessage("tool", string(encoded))
+				reply.ToolCallID = call.ID
+				messages = append(messages, reply)
+			}
+		}
+		if disk != nil {
+			disk.State.CurrentStep = nil
+			disk.State.CompletedSteps = turn + 1
+			if e := save(); e != nil {
+				return "", e
+			}
 		}
 
 		// 预算耗尽后立即中止整轮 run，而不是继续把拒绝结果当作正常反馈循环下去。

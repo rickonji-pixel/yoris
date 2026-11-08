@@ -1,4 +1,4 @@
-package harness
+package mcpclient
 
 import (
 	"bufio"
@@ -6,36 +6,39 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"io"
 	"log/slog"
 	"os/exec"
-	"reflect"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	toolspec "localharness/internal/tool"
 )
 
 // A peer belongs to one task. No reconnect/replay after a failed tools/call.
-type mcpPeer struct {
-	plugin  Plugin
-	session *mcp.ClientSession
-	tools   map[string]Tool
-	cmd     *exec.Cmd
-	input   io.WriteCloser
-	output  io.ReadCloser
-	cancel  context.CancelFunc
-	done    chan struct{}
-	once    sync.Once
-	mu      sync.Mutex
-	failure error
-	exitErr error
+type Peer struct {
+	closeHook func() error
+	closeErr  error
+	plugin    toolspec.Plugin
+	session   *mcp.ClientSession
+	tools     map[string]toolspec.Tool
+	cmd       *exec.Cmd
+	input     io.WriteCloser
+	output    io.ReadCloser
+	cancel    context.CancelFunc
+	done      chan struct{}
+	once      sync.Once
+	mu        sync.Mutex
+	failure   error
+	exitErr   error
 }
 
-func (p *mcpPeer) fail(err error) {
+func (p *Peer) fail(err error) {
 	p.mu.Lock()
 	if p.failure == nil {
 		p.failure = err
@@ -43,9 +46,16 @@ func (p *mcpPeer) fail(err error) {
 	p.mu.Unlock()
 	p.cancel()
 }
-func (p *mcpPeer) error() error { p.mu.Lock(); defer p.mu.Unlock(); return p.failure }
-func (p *mcpPeer) Close() {
+func (p *Peer) error() error { p.mu.Lock(); defer p.mu.Unlock(); return p.failure }
+func (p *Peer) Close() {
+
 	p.once.Do(func() {
+		if p.closeHook != nil {
+			err := p.closeHook()
+			p.mu.Lock()
+			p.closeErr = err
+			p.mu.Unlock()
+		}
 		if p.input != nil {
 			_ = p.input.Close()
 		}
@@ -96,7 +106,7 @@ func (r *mcpReader) Read(b []byte) (int, error) {
 			return 0, err
 		}
 		var v map[string]any
-		if err := DecodeStrict(line, &v); err != nil || v == nil {
+		if err := toolspec.DecodeStrict(line, &v); err != nil || v == nil {
 			err = fmt.Errorf("invalid MCP JSON-RPC frame")
 			r.fail(err)
 			return 0, err
@@ -126,43 +136,55 @@ func (l *mcpLog) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func effectFromAnnotations(a *mcp.ToolAnnotations) Effect {
+func EffectFromAnnotations(a *mcp.ToolAnnotations) toolspec.Effect {
 	if a == nil {
-		return EffectUnknown
+		return toolspec.EffectUnknown
 	}
 	if a.DestructiveHint != nil && *a.DestructiveHint {
-		return EffectDestructive
+		return toolspec.EffectDestructive
 	}
 	if a.ReadOnlyHint {
-		return EffectRead
+		return toolspec.EffectRead
 	}
 	if a.DestructiveHint == nil {
-		return EffectUnknown
+		return toolspec.EffectUnknown
 	}
 	if *a.DestructiveHint {
-		return EffectDestructive
+		return toolspec.EffectDestructive
 	}
-	return EffectWrite
+	return toolspec.EffectWrite
 }
-func startMCP(ctx context.Context, store *Store, plugin Plugin) (p *mcpPeer, err error) {
+
+func Start(ctx context.Context, plugin toolspec.Plugin, directory, workspace string, override *exec.Cmd) (p *Peer, err error) {
 	if plugin.Manifest.Transport != "stdio" {
 		return nil, fmt.Errorf("plugin is not MCP stdio")
 	}
 	processCtx, cancel := context.WithCancel(ctx)
-	p = &mcpPeer{plugin: plugin, cancel: cancel, done: make(chan struct{}), tools: map[string]Tool{}}
+	p = &Peer{plugin: plugin, cancel: cancel, done: make(chan struct{}), tools: map[string]toolspec.Tool{}}
 	cmd := exec.CommandContext(processCtx, plugin.Manifest.Entry[0], plugin.Manifest.Entry[1:]...)
+	if override != nil {
+		cmd = override
+	}
 	p.cmd = cmd
-	cmd.Dir = store.PluginDir(plugin.Manifest.ID)
+	if override == nil {
+		cmd.Dir = directory
+	}
 	config, _ := json.Marshal(plugin.Config)
-	cmd.Env = append(pluginEnv(), "HARNESS_WORKSPACE="+store.Workspace, "HARNESS_PLUGIN_CONFIG="+string(config))
+	if override == nil {
+		cmd.Env = append(ProcessEnv(), "HARNESS_WORKSPACE="+workspace, "HARNESS_PLUGIN_CONFIG="+string(config))
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 300 * time.Millisecond
-	cmd.Cancel = func() error {
+	cancelProcess := func() error {
 		if cmd.Process == nil {
 			return nil
 		}
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
+	if cmd.Cancel != nil {
+		cmd.Cancel = cancelProcess
+	}
+	p.cancel = func() { cancel(); _ = cancelProcess() }
 	cmd.Stderr = &mcpLog{fail: p.fail}
 	p.input, err = cmd.StdinPipe()
 	if err != nil {
@@ -221,13 +243,13 @@ func startMCP(ctx context.Context, store *Store, plugin Plugin) (p *mcpPeer, err
 			if len(p.tools) >= 256 {
 				return nil, fmt.Errorf("MCP server exceeds 256 tools")
 			}
-			schema := toolSchema(tool.InputSchema)
+			schema := toolspec.SchemaOf(tool.InputSchema)
 			if e = schema.Check(); e != nil {
 				return nil, fmt.Errorf("MCP tool schema %s: %w", tool.Name, e)
 			}
-			definition := Tool{Name: tool.Name, Description: tool.Description, InputSchema: schema, Effect: effectFromAnnotations(tool.Annotations), Annotations: tool.Annotations}
+			definition := toolspec.Tool{Name: tool.Name, Description: tool.Description, InputSchema: schema, Effect: EffectFromAnnotations(tool.Annotations), Annotations: tool.Annotations}
 			if tool.OutputSchema != nil {
-				definition.OutputSchema = toolSchema(tool.OutputSchema)
+				definition.OutputSchema = toolspec.SchemaOf(tool.OutputSchema)
 				if e = definition.OutputSchema.Check(); e != nil {
 					return nil, fmt.Errorf("MCP output schema %s: %w", tool.Name, e)
 				}
@@ -246,70 +268,8 @@ func startMCP(ctx context.Context, store *Store, plugin Plugin) (p *mcpPeer, err
 	return p, nil
 }
 
-func (r *Runner) Discover(ctx context.Context) (map[string]Binding, error) {
-	if r.peers != nil {
-		return nil, fmt.Errorf("runner already has a discovery session")
-	}
-	r.peers = map[string]*mcpPeer{}
-	bindings := map[string]Binding{}
-	for _, native := range r.builtinRegistry() {
-		bindings[ModelToolName(builtinID, native.Tool.Name)] = Binding{PluginID: builtinID, Tool: native.Tool}
-	}
-	reg, err := r.Store.load()
-	if err != nil {
-		return nil, err
-	}
-	ids := []string{}
-	for id, p := range reg.Plugins {
-		if p.Enabled {
-			ids = append(ids, id)
-		}
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		p, e := r.Store.Get(id)
-		if e != nil {
-			r.Close()
-			return nil, fmt.Errorf("MCP %s: %w", id, e)
-		}
-		if e = p.Manifest.ConfigSchema.Validate(p.Config, true); e != nil {
-			r.Close()
-			return nil, e
-		}
-		peer, e := startMCP(ctx, r.Store, p)
-		if e != nil {
-			r.Close()
-			return nil, fmt.Errorf("MCP %s: %w", id, e)
-		}
-		r.peers[id] = peer
-		for _, tool := range peer.tools {
-			name := ModelToolName(id, tool.Name)
-			if _, exists := bindings[name]; exists {
-				r.Close()
-				return nil, fmt.Errorf("MCP model tool name collision: %s", name)
-			}
-			bindings[name] = Binding{PluginID: id, Tool: tool}
-		}
-	}
-	return bindings, nil
-}
-func (r *Runner) Close() {
-	for _, p := range r.peers {
-		p.Close()
-	}
-	r.peers = nil
-}
-func (r *Runner) peer(ctx context.Context, p Plugin) (*mcpPeer, bool, error) {
-	if peer := r.peers[p.Manifest.ID]; peer != nil {
-		if !reflect.DeepEqual(peer.plugin, p) {
-			return nil, false, fmt.Errorf("MCP server configuration changed; start a new task")
-		}
-		return peer, false, nil
-	}
-	peer, err := startMCP(ctx, r.Store, p)
-	return peer, true, err
-}
-func (p *mcpPeer) call(ctx context.Context, name string, args map[string]any, id string) Response {
+func (p *Peer) Call(ctx context.Context, name string, args map[string]any, id string) toolspec.Response {
+
 	result, err := p.session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
 		code := "PROTOCOL_ERROR"
@@ -335,25 +295,25 @@ func (p *mcpPeer) call(ctx context.Context, name string, args map[string]any, id
 			code = "PROCESS_EXIT"
 		}
 		p.Close()
-		return Failure(id, code, preview(err.Error(), 500))
+		return toolspec.Failure(id, code, toolspec.Preview(err.Error(), 500))
 	}
 	data, err := json.Marshal(result.StructuredContent)
 	if result.StructuredContent == nil {
 		data, err = json.Marshal(map[string]any{"content": result.Content})
 	}
 	if err != nil {
-		return Failure(id, "PROTOCOL_ERROR", "invalid MCP result")
+		return toolspec.Failure(id, "PROTOCOL_ERROR", "invalid MCP result")
 	}
 	if !result.IsError && len(p.tools[name].OutputSchema) > 0 {
 		var object map[string]any
-		if result.StructuredContent == nil || DecodeStrict(data, &object) != nil || p.tools[name].OutputSchema.Validate(object, true) != nil {
-			return Failure(id, "PROTOCOL_ERROR", "MCP structured result does not match output schema")
+		if result.StructuredContent == nil || toolspec.DecodeStrict(data, &object) != nil || p.tools[name].OutputSchema.Validate(object, true) != nil {
+			return toolspec.Failure(id, "PROTOCOL_ERROR", "MCP structured result does not match output schema")
 		}
 	}
 	if result.IsError {
-		toolErr := ToolError{Code: "TOOL_ERROR", Message: "MCP tool reported an error"}
+		toolErr := toolspec.ToolError{Code: "TOOL_ERROR", Message: "MCP tool reported an error"}
 		var object struct {
-			Error *ToolError `json:"error"`
+			Error *toolspec.ToolError `json:"error"`
 		}
 		_ = json.Unmarshal(data, &object)
 		if object.Error != nil && object.Error.Code != "" && object.Error.Message != "" {
@@ -361,12 +321,12 @@ func (p *mcpPeer) call(ctx context.Context, name string, args map[string]any, id
 		} else {
 			for _, c := range result.Content {
 				if t, ok := c.(*mcp.TextContent); ok {
-					toolErr.Message = preview(t.Text, 500)
+					toolErr.Message = toolspec.Preview(t.Text, 500)
 					break
 				}
 			}
 		}
-		return Response{ProtocolVersion: 1, CallID: id, Error: &toolErr, Source: "plugin"}
+		return toolspec.Response{ProtocolVersion: 1, CallID: id, Error: &toolErr, Source: "plugin"}
 	}
 	if result.StructuredContent != nil {
 		for _, content := range result.Content {
@@ -376,15 +336,15 @@ func (p *mcpPeer) call(ctx context.Context, name string, args map[string]any, id
 			}
 		}
 	}
-	return Response{ProtocolVersion: 1, CallID: id, OK: true, Result: data, Source: "plugin"}
+	return toolspec.Response{ProtocolVersion: 1, CallID: id, OK: true, Result: data, Source: "plugin"}
 }
 
 // Keep provider function names valid without changing the server's tool name.
-var providerToolName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+var ProviderToolName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 func ModelToolName(plugin, tool string) string {
 	name := plugin + "__" + tool
-	if providerToolName.MatchString(name) {
+	if ProviderToolName.MatchString(name) {
 		return name
 	}
 	sum := sha256.Sum256([]byte(name))
@@ -393,3 +353,8 @@ func ModelToolName(plugin, tool string) string {
 	}
 	return fmt.Sprintf("%s__mcp_%x", plugin, sum[:16])
 }
+
+func (p *Peer) Tools() map[string]toolspec.Tool { return p.tools }
+func (p *Peer) ProtocolVersion() string         { return p.session.InitializeResult().ProtocolVersion }
+func (p *Peer) SetCloseHook(fn func() error)    { p.closeHook = fn }
+func (p *Peer) CloseError() error               { p.mu.Lock(); defer p.mu.Unlock(); return p.closeErr }

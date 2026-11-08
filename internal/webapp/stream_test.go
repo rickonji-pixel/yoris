@@ -45,6 +45,9 @@ func TestHTTPPollingReadsLiveStreamAndResumesCursor(t *testing.T) {
 			if listing["active_id"] != id || len(tasks) != 1 || tasks[0].(map[string]any)["goal"] != "test stream" {
 				t.Fatal("task list lost active task or exposed appended runtime context", listing)
 			}
+			if w := request(s, "POST", "/api/runs", map[string]any{"mode": "agent", "resume_id": id}); w.Code != 409 {
+				t.Fatal("same task resumed concurrently", w.Body.String())
+			}
 			cursor := int(first["next"].(float64))
 			empty := object(t, request(s, "GET", "/api/runs/"+id+"?after="+strconv.Itoa(cursor), nil))
 			if len(empty["events"].([]any)) != 0 || int(empty["next"].(float64)) != cursor {

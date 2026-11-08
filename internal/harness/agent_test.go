@@ -13,7 +13,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// An in-memory HTTP boundary is sufficient for unit tests. Real OpenRouter
+// An in-memory HTTP boundary is sufficient for unit tests. Real provider
 // integration is checked separately; these tests must not bind local ports.
 func testHTTP(handler http.Handler) *http.Client {
 	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -32,7 +32,7 @@ func TestAgentToolFeedbackAndReasoningPreserved(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
 		}
-		if string(body["reasoning"]) != `{"enabled":true}` || string(body["tool_choice"]) != `"auto"` {
+		if len(body["reasoning"]) != 0 || string(body["tool_choice"]) != `"auto"` {
 			t.Error("wrong model config")
 		}
 		if !strings.Contains(string(body["tools"]), "fixture__run") {

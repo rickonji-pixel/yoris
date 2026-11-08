@@ -22,7 +22,7 @@ def main():
     files += [ROOT / 'review' / 'runtime-tools-20261104-1533.md']
     files += list((ROOT / 'outputs' / 'reports').glob('*.md'))
     files += list((ROOT / 'outputs' / 'plugins').glob('*.zip'))
-    secrets = [os.environ.get(name, '').encode() for name in ('OPENROUTER_API_KEY','REVIEWER_API_KEY')]
+    secrets = [os.environ.get(name, '').encode() for name in ('HARNESS_MODEL_API_KEY','OPENROUTER_API_KEY','REVIEWER_API_KEY')]
     for path in files:
         if path.is_symlink() or not path.is_file():
             raise RuntimeError(f'Expected a regular deliverable: {path.relative_to(ROOT)}')

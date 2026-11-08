@@ -13,7 +13,7 @@
     <button id="new-task" class="new-task-button" type="button"><span aria-hidden="true">＋</span> 新任务</button>
     <div class="history-label">最近任务</div>
     <nav id="task-list" class="task-list" aria-label="最近任务"></nav>
-    <p id="history-empty" class="history-empty">开始一个任务，<br>这里会留下它的进展。</p>
+    <details><summary>已保存的任务</summary><button id="refresh-saved" type="button">刷新</button><div id="saved-tasks"></div></details><p id="history-empty" class="history-empty">开始一个任务，<br>这里会留下它的进展。</p>
     <p id="history-error" class="small muted" role="status" hidden></p>
     <div class="sidebar-bottom"><a class="nav-button" href="/mcp" target="_blank" rel="noopener"><span aria-hidden="true">⊞</span> MCP 服务 <span class="count">↗</span></a><button id="open-settings" class="nav-button" type="button"><span aria-hidden="true">⚙</span> 能力与设置 <span id="plugin-count" class="count">—</span></button><div class="local-profile"><span class="profile-icon" aria-hidden="true">R</span><div><strong>我的工作区</strong><span>本地运行</span></div><span id="connection" class="connection">连接中</span></div></div>
   </aside>
@@ -36,7 +36,7 @@
     <div class="composer-dock"><div id="global-error" class="notice danger" role="alert" hidden></div><p id="model-note" class="notice" hidden></p><form id="agent-form" class="composer"><label for="goal" class="sr-only">描述你的任务</label><textarea id="goal" name="goal" rows="2" required placeholder="描述你的任务…" disabled></textarea><div class="composer-bottom"><button id="composer-settings" class="composer-tools" type="button"><span aria-hidden="true">⊕</span> 可用能力</button><div class="composer-actions"><span class="key-hint">Shift + Enter 换行</span><button id="ask" class="send-button" type="submit" aria-label="发送任务" disabled>↑</button><button id="cancel" class="send-button stop-button" type="button" aria-label="停止任务" hidden disabled>■</button></div></div></form><p class="composer-note">每次发送开启独立任务。读取的资料会交给模型分析，重要结果请核对。</p></div>
   </main>
 </div>
-<dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-heading"><div class="settings-header"><div><p class="eyebrow">你的工作方式</p><h2 id="settings-heading">能力与设置</h2></div><button id="close-settings" class="icon-button" aria-label="关闭设置">×</button></div><div class="settings-body"><details class="runtime-settings"><summary>运行信息与任务限制</summary><dl class="environment"><dt>模型</dt><dd id="model">读取中</dd><dt>任务限制</dt><dd id="budget">读取中</dd><dt>工作目录</dt><dd id="workspace">读取中</dd></dl><p class="field-help">最近任务保留在本次服务运行期间。服务重启后，旧记录暂时无法恢复。</p></details>
+<dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-heading"><div class="settings-header"><div><p class="eyebrow">你的工作方式</p><h2 id="settings-heading">能力与设置</h2></div><button id="close-settings" class="icon-button" aria-label="关闭设置">×</button></div><div class="settings-body"><details class="runtime-settings"><summary>运行信息与任务限制</summary><dl class="environment"><dt>模型</dt><dd id="model">读取中</dd><dt>任务限制</dt><dd id="budget">读取中</dd><dt>工作目录</dt><dd id="workspace">读取中</dd></dl><p class="field-help">当前操作流保留在本次运行期间。Agent 的检查点保存在本机，可在侧栏“已保存的任务”查看结果或继续。</p></details>
     <aside class="plugins-column" aria-labelledby="plugins-heading">
       <div class="section-heading"><div><span class="eyebrow">可用能力</span><h2 id="plugins-heading">已安装 MCP 服务</h2></div><button id="refresh-plugins" class="button ghost" type="button" disabled>刷新插件</button></div>
       <p class="section-intro"><a href="/mcp" target="_blank" rel="noopener">打开 MCP 管理页 ↗</a>，检查连接、配置服务和查看工具。</p>

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	toolspec "localharness/internal/tool"
 )
 
 const maxModelResponseBytes = 4 * 1024 * 1024
@@ -18,6 +20,7 @@ type streamDelta struct {
 	Role             string            `json:"role"`
 	Content          *string           `json:"content"`
 	Reasoning        string            `json:"reasoning"`
+	ReasoningContent string            `json:"reasoning_content"`
 	ReasoningDetails []json.RawMessage `json:"reasoning_details"`
 	ToolCalls        []struct {
 		Index    *int         `json:"index"`
@@ -43,7 +46,7 @@ func readCompletionStream(body io.Reader, onText func(string)) (Message, error) 
 	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 4096), maxModelResponseBytes+1)
 	var message Message
-	var content, reasoning strings.Builder
+	var content, reasoning, reasoningContent strings.Builder
 	var details []json.RawMessage
 	calls := map[int]*ToolCall{}
 	finish := ""
@@ -76,6 +79,7 @@ func readCompletionStream(body io.Reader, onText func(string)) (Message, error) 
 		data = nil
 		if payload == "[DONE]" {
 			message.Reasoning = reasoning.String()
+			message.ReasoningContent = reasoningContent.String()
 			if hasContent {
 				text := content.String()
 				message.Content = &text
@@ -101,7 +105,7 @@ func readCompletionStream(body io.Reader, onText func(string)) (Message, error) 
 			return Message{}, fmt.Errorf("invalid stream JSON")
 		}
 		if chunk.Error != nil {
-			return Message{}, fmt.Errorf("OpenRouter: %s", preview(chunk.Error.Message, 500))
+			return Message{}, fmt.Errorf("OpenRouter: %s", toolspec.Preview(chunk.Error.Message, 500))
 		}
 		// usage 统计帧可以没有 choices；OpenRouter 也可能重复发送同一 finish_reason。
 		for _, choice := range chunk.Choices {
@@ -109,7 +113,7 @@ func readCompletionStream(body io.Reader, onText func(string)) (Message, error) 
 				return Message{}, fmt.Errorf("unexpected streamed choice index")
 			}
 			d := choice.Delta
-			if finish != "" && ((d.Content != nil && *d.Content != "") || d.Reasoning != "" || len(d.ReasoningDetails) > 0 || len(d.ToolCalls) > 0) {
+			if finish != "" && ((d.Content != nil && *d.Content != "") || d.Reasoning != "" || d.ReasoningContent != "" || len(d.ReasoningDetails) > 0 || len(d.ToolCalls) > 0) {
 				return Message{}, fmt.Errorf("model sent content after finish")
 			}
 			if d.Role != "" {
@@ -126,6 +130,7 @@ func readCompletionStream(body io.Reader, onText func(string)) (Message, error) 
 				}
 			}
 			reasoning.WriteString(d.Reasoning)
+			reasoningContent.WriteString(d.ReasoningContent)
 			// 保留推理块原始顺序与不透明字段，既不展示，也不自行摘要或改写。
 			details = append(details, d.ReasoningDetails...)
 			for _, delta := range d.ToolCalls {

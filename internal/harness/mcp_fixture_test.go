@@ -11,7 +11,7 @@ func fixtureReview(_ context.Context, in ReviewInput) Decision {
 	if in.Effect == EffectDestructive {
 		action = Ask
 	}
-	return Decision{action, "model", "fixture reviewer"}
+	return Decision{Action: action, Source: "model", Reason: "fixture reviewer"}
 }
 
 // Test-only shim lets existing business/fault snippets exercise a real MCP connection.

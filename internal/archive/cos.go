@@ -1,0 +1,59 @@
+// Package archive stores one frozen task snapshot per object, outside the execution hot path.
+package archive
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	cos "github.com/tencentyun/cos-go-sdk-v5"
+	"io"
+	"localharness/internal/serviceconfig"
+	"localharness/internal/taskstate"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+type Store interface {
+	Put(context.Context, string, []byte) error
+	Get(context.Context, string) ([]byte, error)
+}
+type COS struct{ client *cos.Client }
+
+func New(c serviceconfig.COS) (*COS, error) {
+	if c.Bucket == "" {
+		return nil, nil
+	}
+	if c.Region == "" || c.SecretID == "" || c.SecretKey == "" || c.Prefix == "" {
+		return nil, fmt.Errorf("incomplete COS configuration")
+	}
+	u, e := url.Parse("https://" + c.Bucket + ".cos." + c.Region + ".myqcloud.com")
+	if e != nil {
+		return nil, e
+	}
+	client := cos.NewClient(&cos.BaseURL{BucketURL: u}, &http.Client{Timeout: 60 * time.Second, Transport: &cos.AuthorizationTransport{SecretID: c.SecretID, SecretKey: c.SecretKey}, CheckRedirect: func(*http.Request, []*http.Request) error { return fmt.Errorf("archive redirects disabled") }})
+	return &COS{client}, nil
+}
+func (c *COS) Put(ctx context.Context, key string, b []byte) error {
+	_, e := c.client.Object.Put(ctx, key, bytes.NewReader(b), nil)
+	if e != nil {
+		return fmt.Errorf("COS upload failed: %w", e)
+	}
+	return nil
+}
+func (c *COS) Get(ctx context.Context, key string) ([]byte, error) {
+	r, e := c.client.Object.Get(ctx, key, nil)
+	if e != nil {
+		return nil, fmt.Errorf("COS download failed: %w", e)
+	}
+	defer r.Body.Close()
+	b, e := io.ReadAll(io.LimitReader(r.Body, taskstate.MaxBytes+1))
+	if len(b) > taskstate.MaxBytes {
+		return nil, fmt.Errorf("archive too large")
+	}
+	return b, e
+}
+func Key(prefix, home, task string) string {
+	return strings.Trim(prefix, "/") + "/" + taskstate.Hash([]byte(home))[:16] + "/tasks/" + task + "/state.json"
+}

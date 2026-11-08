@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"localharness/internal/harness"
 	"net"
 	"net/http"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"localharness/internal/harness"
 )
 
 // Only explicit local browser validation starts a listener. No provider or private data is used.

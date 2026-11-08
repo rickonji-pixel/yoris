@@ -11,6 +11,9 @@ import (
 )
 
 func TestAutomaticWriteCLIAndRemovedFlags(t *testing.T) {
+	for _, key := range []string{"HARNESS_MODEL_API_KEY", "OPENROUTER_API_KEY"} {
+		t.Setenv(key, "")
+	}
 	for _, flag := range []string{"--approve-writes", "--policy"} {
 		if _, _, err := parseOptions([]string{"run", "goal", flag}); err == nil {
 			t.Fatal("removed option accepted", flag)

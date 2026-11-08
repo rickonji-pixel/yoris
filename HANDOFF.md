@@ -1,3 +1,83 @@
+## 2026-11-08 最终 review 与提交验收
+
+用户已授权 review、修复、commit，并要求简短笔记及约十个面试追问。重点复核审批决定与恢复衔接、state/DB/COS 的保存顺序、执行器与沙盒边界。修复执行器重启换临时端口导致恢复签名不匹配，以及实例变化使已保存审批失联的问题：恢复/审批绑定稳定目标，单次派发仍绑定当前实例。新回归先复现失败，再验证已存结果不重跑、批准/拒绝/待审批保留、真实目标变化仍拦截。
+
+最终验证：.work/review-full.log（Go race/vet、53 Python、Node、CLI及独立执行器）；review-restart-before.log / review-restart-after.log（故障复现及修复）；review-sandbox.log（真实容器文件/权限、网络、取消、MCP、到期清理、任务恢复、共享容器进程清理）。最终二进制与Docker镜像已重建，镜像543efac220a6；未重启现有8764服务，未在本轮重复真实模型/COS付费验证。此前实测记录见下文。简短笔记含10问答：outputs/HARNESS_KEY_POINTS.md；README和RECOVERY已同步。
+
+## 2026-11-08 SQLite、COS与模型辅助恢复（当前源码与交付）
+
+本轮已接入既有沙盒链路，新增taskstate/taskdb/archive/recovery/serviceconfig模块；harness只负责接线与编排。DB三表、单task一个state文件、pending/inflight/done调用状态、逐边界原子保存、结束/暂停归档到固定COS key已实现。events.jsonl不再持久化。审批归属到step中的具体call，用户批准/拒绝/恢复选择先存SQLite，恢复后仍有效；服务关闭时待审批保留pending，不当成拒绝。
+
+未知结果恢复先处理DB选择；可信no_effect可重新读取；其它交同一个TokenHub模型提出只读核对。当前确定性核对适配仅覆盖write_file全文匹配，并检查权限编号一致；其它操作证据不足转用户承担重复风险重试或跳过，不把模型建议当执行事实。只读核对仍走原审批和沙盒。协议保留reasoning、reasoning_content、reasoning_details，不进入公开展示事件。
+
+本服务配置按用户授权写在config/service.local.json（已忽略，不打印/打包），HARNESS_CONFIG可覆盖；主模型/审批/恢复共用ep-itcfepxk。COS使用独立manus-project3-runtime/v1前缀；实测只上传合成内容。新API有/api/tasks、/api/sessions、/api/task-controls、/api/drain；drain先停止接新任务、触发收尾，再轮询ready，未归档或还有执行归属均不能报告就绪。SQLite与工作区仍须另行保留。
+
+核心阅读：internal/taskstate/state.go → taskdb/db.go → harness/checkpoint.go → agent.go/runner.go → harness/recovery.go。完整运行与边界见outputs/RECOVERY.md，10步任务例子见outputs/RECOVERY_TUTORIAL.md。CLI新增tasks/controls/decide/cancel/archive，保留resume/resolve。
+
+验收：runtime-final.log记录全量Go race/vet、53 Python、Node、CLI/执行器通过；runtime-release-tests.log记录最终恢复模块回归；runtime-protocol-tests.log记录思考字段完整回传/不泄露；runtime-sandbox.log其余容器组通过，新增容器恢复测试修正夹具后单独通过（runtime-sandbox-recovery.log）；runtime-ui.log真实Chrome批准/取消与恢复选择入SQLite通过；runtime-live.log真实主模型流式工具循环、审批、恢复读文件、COS覆盖/下载/摘要版本校验通过。均未发送用户项目内容。
+
+此阶段完成时尚未commit；随后用户授权最终review与提交，见本文顶部记录。已保留此前代码和另一个沙盒任务的修改。outputs/harness与Docker镜像重新构建，现有8764服务未在本轮重启，因此旧进程尚不具有这轮恢复能力。上一个任务的8764部署记录见下节，勿混淆。
+
+边界：单机SQLite+文件锁，不是跨Pod数据库/租约；执行中连盘丢失可能损失未归档进度；云端只归档state，不备份工作区和SQLite。session_id用于分组，未自动继承前task消息。旧job/permission会话不保证恢复；无任意外部副作用恰好一次保证。旧v1检查点拒绝自动转换且保留原文件。直接工具调试模式不等于可恢复Agent task。尚未验证容量、跨机部署或旧格式迁移。
+
+## 2026-11-08 本机部署就绪与统一模型（最新状态）
+
+8764 已切换为 `com.localharness.manus3` 用户后台服务，登录自动启动；脚本自动拉起专用 Colima 虚拟机、独立执行器、常驻基础沙盒并发现 13 个工具。已完成虚拟机关闭后的后台冷启动，未整机重启。实际机器8核/24GB，VM4核/6GiB/30GiB，容器4核/4GiB。Docker CLI与镜像已安装；不需用户手动配置Docker。命令 `sh scripts/service.sh status|restart|stop`，配置/日志在 `~/Library/Application Support/LocalHarness/manus-3`。
+
+用户最新要求覆盖旧OpenRouter默认：主模型与审批模型统一腾讯TokenHub `https://tokenhub.tencentmaas.com/v1`、`ep-itcfepxk`。凭据已保存到工作区外 `/Users/rickon/learn/manus/.secrets/model.env`（0600），旧文件仅转发；共享偏好文档和个人记忆已更新。不要再要求提供OpenRouter凭据，也不要输出密钥。`internal/modelconfig/config.go`共用配置；TokenHub不发送OpenRouter专有reasoning参数。Runtime活动目录已移出工作区，`.harness-mcp`兼容链接；审批配置链接也指向外部控制目录，沙盒内不可读。
+
+完整回归与最终真实容器测试通过；真实TokenHub主模型与审批在8764完成合成Python修复和测试闭环。模型首次超限参数被拒绝后自行修正，无人工代批；具体测试退出码说明见SANDBOX.md。系统提示已明确命令在容器`/workspace`执行，避免把宿主路径用于cd。日志在`.work/ready`，运行说明见outputs/SANDBOX.md。现有未提交修改未提交/清理，Runtime恢复代码保持原有职责。
+
+以下旧记录描述当时状态，“8764未重启”“主模型未验收”等已被本节替代。
+
+## 2026-11-08 常驻共享沙盒与多任务（最新，已实现）
+
+用户明确批准开发。执行器启动即创建一个基础容器，普通文件/命令跨task复用；任务结束清理自己的调用/权限/MCP但保留基础容器，执行器正常关闭删除它。额外授权和第三方MCP继续独立容器，MCP不共用有状态连接或凭据。Web移除单活动任务限制，保留所有活动任务；审批/输出/取消按run分开，相同持久任务重复恢复仍拒绝。任务持久化/恢复/预算/排队仍由原Runtime负责，未另建系统。
+
+新增统一入口 `harness start` / `sh scripts/start.sh`，自动生成私密管理令牌，通过管道等待同机独立执行器就绪，Web监听前在沙盒中发现MCP工具，探测实例随后关闭。主模型/审批密钥不传执行器。Mac的执行器暂存默认/tmp，可用HARNESS_SANDBOX_TMPDIR覆盖；--home必须在workspace之外。原serve/web.sh保留连接已有执行器/旧兼容模式，不自动改现有配置。统一入口默认4核/4GiB可用--sandbox-cpus/--sandbox-memory调整；独立executor默认2核/4GiB可用--cpus/--memory调整。
+
+普通命令和文件工具各有worker，Linux subreaper收养脱离进程组的后代，Unix控制通道取消，核对原子完成标记后报告停止；绝不删除共用容器。进程控制文件仅临时保存并回收，不是持久账本。共享同UID任务不能互为恶意代码安全边界，worker遭恶意终止或无法清理会报告未确认，不能宣称强隔离；文件/Git修改仍共享。保留4并行命令/容器资源上限，移除8会话限制；64条结果满时淘汰已结束的旧结果，不阻断后续新命令。
+
+入口：cmd/harness/start.go；internal/sandbox/manager.go、supervisor.go、reaper_linux.go；internal/webapp/tasks.go和static/app.js。运行/验收命令在outputs/SANDBOX.md，主设计同步修订outputs/DESIGN.md。已有8764服务未重启、业务MCP配置未变、未提交。全量回归与真实容器、浏览器证据以本次shared-*.log为准，后续下方旧记录为当时版本。
+
+本轮验收事实：Go race/vet、53项Python、前端渲染与CLI/独立执行器回归通过（.work/shared-full.log）；最终镜像5组真实容器集成与1组权限/出口规则测试通过（.work/shared-sandbox.log），含12个逻辑会话共用基础容器、A关闭/B继续、setsid超时与取消、双重fork正常退出清理、权限/网络/MCP原有边界。7项任务同时等待审批且决定/取消互不串任务、同一持久任务重复恢复拒绝、70条已结束命令不会被64条结果上限阻断，均有测试。统一应用真实进程验收通过（.work/shared-app-smoke.log）：Web监听前完成MCP发现、独立执行器、并发人工审批、取消A/完成B、任务后基础容器不变、应用退出无容器残留。真实Chrome多任务切换与审批/取消验收通过（.work/shared-ui.log），无前端异常。未调用付费模型，未做容量/满负载压测。交付二进制和镜像已重建，原8764未切换。
+
+## 2026-11-08 目录拆分与执行器边界
+
+用户要求整理harness并说明MCP发现/授权；后续明确追问tool与进程关系。本轮已拆为internal/harness（编排/Runtime/注册/HTTP客户端）、sandbox（执行器与容器、文件/命令实现）、approval（独立审批模型）、mcp（协议通信和子进程环境）、tool（共享定义/契约/校验）。tool没有文件操作实现、没有执行回调；harness/builtin.go只把内置工具绑定到HTTP转发。沙盒内worker使用sandbox/files.go。安装清单读取位于harness/plugin_manifest.go。旧公开类型在harness/api.go用别名/薄转发兼容；底层包不反向依赖harness。
+
+当前进程关系仍是Agent/Runner进程→鉴权HTTP→独立执行器进程→容器worker/MCP进程；代码包共用不代表进程合并。读取安装配置在管理侧，MCP initialize/tools/list在容器内完成，取得工具定义后才首次请求模型。request_permissions先经过Runner冻结/独立审核/必要时人工，再交沙盒管理端实际docker create/start；返回同会话permission_id，后续调用引用，readonly挂载和出口代理负责强制，没有chmod宿主或自动重放失败调用。
+
+现有边界已明确写入文档：若MCP握手阶段就需要额外目录/网络，发现会失败，目前没有先申请再补发现的启动流程；本次没有暗改放行或恢复逻辑。兼容的无执行器模式仍可运行可信本地MCP，不能套用Docker隔离结论。
+
+阅读入口：internal/README.md（目录/进程/调用链），outputs/DESIGN.md最新节，outputs/SANDBOX.md（具体授权命令）。测试脚本test-sandbox.sh已同时覆盖harness集成与sandbox出口单测。测试从读取私有状态改为检查真实执行器收到的授权请求数（拒绝/待人工必须为0），跨任务权限使用真实第二会话验证。全量Go race/vet、53Python、Node/CLI回归通过，日志.work/refactor-full.log；4组实际容器集成与1组出口规则测试通过，日志.work/refactor-sandbox.log。outputs/harness与localharness-sandbox:dev重新构建；未重启8764、未提交、未修改用户Runtime恢复语义。
+
+## 2026-11-08 工具执行与沙盒（本轮最新）
+
+用户确认：只做沙盒，不新增Runtime持久化/恢复/业务记账。先修订outputs/DESIGN.md，再实现Docker后端、request_permissions、受控联网、全部内置工具与动态本地MCP的沙盒执行。默认当前真实目录读写（含隐藏文件），默认断网；权限工具沿用模型allow/deny/ask，批准后实际建环境，返回permission_id，不改宿主chmod。命令仍需审核。每条命令/每个MCP独立容器，取消/超时清理含setsid的后台进程，MCP到期也强制停止。审批上下文包含执行后端和已落实授权；服务只挂自身只读插件包。
+
+代码入口：internal/sandbox/manager.go（挂载/环境/权限/资源/销毁）、sandbox_worker.go（工具）、sandbox_proxy.go（强制出口）、sandbox_mcp.go（MCP）、commands.go（命令）、runner.go（原审批接入）。12个内置工具和启动说明见outputs/EXECUTOR.md、outputs/SANDBOX.md。新增sandbox/Dockerfile、scripts/build-sandbox.sh、scripts/test-sandbox.sh。默认docker；trusted-host必须显式选择。未配置执行器的旧本地MCP仍无沙盒，不混淆。
+
+实际环境：Homebrew安装Docker/Colima，专用profile harness-sandbox，未切换全局context；socket ~/.colima/harness-sandbox/docker.sock，空客户端配置.work/docker-config，镜像localharness-sandbox:dev。虚拟机因UDP DNS不通，临时harness-test-dns.service经已有宿主8118代理做HTTPS DNS，Docker daemon拉镜像同用该代理；具体边界见SANDBOX。不把代理地址/账号凭据传给工作容器。
+
+验收：真实容器测试含文件读写/只读附加目录、拒绝/人工兜底、单次/跨任务/到期授权、批准公网/阻断绕行、内核cgroup配置、后台进程取消与超时、MCP初始化隔离及长调用到期终止；日志.work/sandbox-real.log。全量Go race/vet、53Python、Node、CLI和独立执行器流程通过，.work/sandbox-full.log；未调用真实模型。最终4组真实容器测试及1组权限/出口规则测试全部通过，另实测Python失败测试→rg定位→审批修改→通过、Go编译/运行、Node/Git可用；Go临时目录已明确exec/nosuid/nodev，缓存写/tmp。插件挂载收紧后已复验。
+
+本轮没有提交、没有重启现有8764服务或修改已安装业务配置；outputs/harness重新构建。任务目录内的秘密仍在授权范围；Runtime home必须移出工作区。每容器2核/4GiB/256进程，跨容器任务总资源预算及真实目录磁盘配额尚不支持；不声称已验证裸机Linux/其他架构/Windows、OOM压测、真实模型端到端或恢复。后续运行按SANDBOX.md启动新端口，不把旧网页误认为已切到新后端。
+
+## 2026-11-08 独立执行器与核心编码工具（本轮完成）
+
+原有未提交恢复修改全部保留，本轮未 commit、未重启既有 8764 服务、未改已安装业务 MCP 配置。新增 harness executor 独立进程；通过鉴权 HTTP/JSON 连接，固定目录/身份，Server 无本地回退。list/find/grep/read_file/write_file 迁移，grep 实用 rg；新增 edit_file/mkdir/exec_command/poll_command/stop_command，current_time 控制侧。命令默认关闭、--allow-commands 显式启用，审核仍在 Server；不宣称 OS 沙盒。
+
+入口：internal/sandbox/server.go（通信/身份）、executor_serve.go（进程启动）、files_builtin.go（受限文件与rg）、commands.go（命令会话/进程组）、runner.go（审批/检查点/路由）。启动与11工具清单：outputs/EXECUTOR.md。构建产物 outputs/harness，验收 python3 scripts/executor_smoke.py。独立进程两个目录实证失败测试→审批修改→测试成功、拒绝不改、断线无回退。完整 Go race/vet、53Python、Node及MCP/CLI回归通过，.work/executor-full.log；追加执行目标恢复、参数边界与取消清理测试见 .work/executor-final-targeted.log。可控模型完成工具链，没有调用真实模型或上传仓库。旧任务因工具定义变化不能直接续跑；同版本仅Server重启且执行器实例不变可恢复，执行器重启保守拒绝旧任务。远程TLS/隧道接法已支持配置但未跨机实测；无自动反向穿透、交互终端和操作系统沙盒。
+
+## 2026-11-08 原生工具与持久恢复
+
+第一阶段已提交 9c6ecbb（包含此前 MCP/审批改动及本轮通用工具）。原生 list/find/grep/read_file/write_file 均限 workspace；新建不覆盖。当前 files/workspace MCP 已禁用，reports 保留。后续恢复实现仍在工作区，未另行提交。
+
+恢复入口：CLI run --task-id / resume / resolve；Web 侧栏已保存任务（刷新后选择继续），GET /api/tasks、POST /api/runs 的 resume_id。checkpoint.go 原子检查点及文件锁，agent.go 保存完整上下文/预算/批次位置，runner.go 先持久 intent 再执行并落结果。未知结果阻断，人工核对后 resolve；旧批准不跨进程复用。完整解释和限制在 outputs/RECOVERY.md，当前读 checkpoint 上限64MiB。UI事件单独JSONL，执行以检查点为准。
+
+已通过实际子进程崩溃的两种窗口、人工核对登记后恢复、Web Server 重建和私有推理字段隔离测试；Go race/vet、53Python、CLI/Node及Chrome管理页回归通过。日志 .work/recovery-full.log、recovery-final-targeted.log、recovery-browser.log。8764 服务已重启到本轮恢复实现；无真实模型或付费工具测试。
+
 # 第三题交接
 
 ## 2026-11-08 MCP 管理页与审批方案
@@ -10,13 +90,13 @@
 
 已用官方 Go SDK v1.6.0 迁移到 MCP stdio，任务内复用服务进程，工具以 tools/list 为准。独立审核使用腾讯 TokenHub ep-itcfepxk；凭据在被忽略的 .secrets/reviewer.env，web.sh 加载，不能输出或打包。annotations 完整交模型参考，不可信；破坏性声明交模型综合判断，模型不可用/结果非法转人工。拒绝去重、冻结参数、批准后复查和副作用未知保护保留。
 
-默认 .harness-mcp 与旧 .harness 隔离，迁移内置配置/启用状态；旧服务未重启。新页面启动：sh scripts/web.sh --addr 127.0.0.1:8764。阅读 MCP/审批分别从 internal/harness/mcp.go、reviewer.go、runner.go 入手；接入文档见 outputs/PLUGIN_PROTOCOL.md。此轮仍未实现操作系统沙盒或远端 MCP HTTP。
+默认 .harness-mcp 与旧 .harness 隔离，迁移内置配置/启用状态；旧服务未重启。新页面启动：sh scripts/web.sh --addr 127.0.0.1:8764。阅读 MCP/审批分别从 internal/mcp/client.go、reviewer.go、runner.go 入手；接入文档见 outputs/PLUGIN_PROTOCOL.md。此轮仍未实现操作系统沙盒或远端 MCP HTTP。
 
 实测：三个 Go 包全量 race、vet、构建；53 个 Python 测试；Node 流式回归；真实 CLI 安装/动态扩展/审批/取消与进程清理；独立官方 SDK 服务器、嵌套参数和连接复用均通过。真实腾讯审核的合成读取允许、越权删表拒绝、窃取凭据拒绝通过。没有重跑主模型完整任务，不把审核测试冒充主 Agent 能力验收。未提交 Git。
 
 ## 2026-11-07 审批简化（历史，已被 MCP 与模型审批替代）
 
-按用户要求删除 Policy/Rule、--policy 及规则样例；审批入口为 internal/harness/approval.go。read/write 自动执行，destructive/unknown 询问。拒绝仍按同 task 内工具名和完整参数去重，未知写入结果保护、冻结及执行前复查保留。旧 requires_confirmation=true 转 unknown 保留人工确认，false 转 read。已安装副本不改：本机 reports 仍为旧标记，需确认；新源插件 write 自动执行。未实现沙盒或 MCP 接入，不可信插件无法靠自报 effect 保证安全。动态插件流程、信任边界和后续建议已修订 DESIGN 与 README。
+按用户要求删除 Policy/Rule、--policy 及规则样例；审批入口为 internal/approval/decision.go。read/write 自动执行，destructive/unknown 询问。拒绝仍按同 task 内工具名和完整参数去重，未知写入结果保护、冻结及执行前复查保留。旧 requires_confirmation=true 转 unknown 保留人工确认，false 转 read。已安装副本不改：本机 reports 仍为旧标记，需确认；新源插件 write 自动执行。未实现沙盒或 MCP 接入，不可信插件无法靠自报 effect 保证安全。动态插件流程、信任边界和后续建议已修订 DESIGN 与 README。
 
 本轮不提交、不重启已有服务。最终验证结果见 DESIGN 当前节。
 
@@ -99,7 +179,7 @@ Go标准库宿主，CLI/Web共享Store/Agent/Runner；通用清单与独立进�
 2. `internal/harness/agent.go`：动态 tools→模型→Runner→反馈→继续；runnerCalled 消除重复事件；budgetExceeded 明确中止。
 3. `internal/harness/runner.go`：冻结 Invocation、脱敏 ApprovalContext、启动前重新检查、独立进程组与限额/回收。
 4. `internal/harness/registry.go`：安装副本、原子配置、maxRegistryBytes、短锁、启停。
-5. `internal/harness/manifest.go`：严格清单和平面 schema。
+5. `internal/tool/manifest.go`：严格清单和平面 schema。
 6. `plugins/workspace/main.py`、`plugins/reports/main.py` 和 `examples/echo-plugin/`：独立业务。插件源码/安装副本本轮未改。
 7. 新测试：`cmd/harness/main_test.go`、`internal/harness/review_regression_test.go`、`registry_review_test.go`；CLI 实测 `scripts/smoke.py`。
 

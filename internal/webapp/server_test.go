@@ -151,8 +151,8 @@ func TestWebApprovalReloadWrongIDAndExactlyOnce(t *testing.T) {
 	if w := request(s, "POST", "/api/runs/"+id+"/approve", map[string]any{"approval_id": "wrong", "approve": true}); w.Code != 409 {
 		t.Fatal("wrong approval accepted")
 	}
-	if w := request(s, "POST", "/api/runs", map[string]any{"mode": "tool", "plugin_id": "workspace", "tool": "search", "arguments": map[string]any{"query": "第三题"}}); w.Code != 409 {
-		t.Fatal("simultaneous task accepted")
+	if w := request(s, "POST", "/api/runs", map[string]any{"mode": "tool", "plugin_id": "workspace", "tool": "search", "arguments": map[string]any{"query": "第三题"}}); w.Code != 202 {
+		t.Fatal("independent simultaneous task rejected")
 	}
 	payload := map[string]any{"approval_id": p["id"], "approve": true}
 	if w := request(s, "POST", "/api/runs/"+id+"/approve", payload); w.Code != 200 {

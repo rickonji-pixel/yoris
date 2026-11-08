@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	mcpclient "localharness/internal/mcp"
 )
 
 // Real independent official-SDK server, no plugin helper and no manifest tool definitions.
@@ -55,9 +57,9 @@ func TestOfficialMCPDiscoveryNestedSchemaAndSessionReuse(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	key := ModelToolName("standard", "probe.read")
+	key := mcpclient.ModelToolName("standard", "probe.read")
 	binding, ok := bindings[key]
-	if len(bindings) != 7 || !ok || !providerToolName.MatchString(key) {
+	if len(bindings) != 2 || !ok || !mcpclient.ProviderToolName.MatchString(key) {
 		t.Fatal(bindings)
 	}
 	r := runner.Call(context.Background(), binding, map[string]any{"items": []any{"bad"}}, "bad")
@@ -105,7 +107,7 @@ func TestMCPDiscoveryCapabilityAndPagination(t *testing.T) {
    ts[0]['name']='second';send(i,{'tools':ts})`, 1)
 		}, 2, false},
 		{"provider alias collision", func(s string) string {
-			alias := strings.TrimPrefix(ModelToolName("fixture", "probe.read"), "fixture__")
+			alias := strings.TrimPrefix(mcpclient.ModelToolName("fixture", "probe.read"), "fixture__")
 			return strings.Replace(s, "send(i,{'tools':ts})", fmt.Sprintf("ts[0]['name']='probe.read'; other=dict(ts[0]);other['name']=%q;send(i,{'tools':[ts[0],other]})", alias), 1)
 		}, 0, true},
 		{"repeated cursor", func(s string) string {
@@ -120,7 +122,7 @@ func TestMCPDiscoveryCapabilityAndPagination(t *testing.T) {
 			runner := &Runner{Store: store}
 			defer runner.Close()
 			tools, err := runner.Discover(context.Background())
-			if (err != nil) != tc.failure || (!tc.failure && len(tools) != tc.want+6) {
+			if (err != nil) != tc.failure || (!tc.failure && len(tools) != tc.want+1) {
 				t.Fatal(len(tools), err)
 			}
 		})

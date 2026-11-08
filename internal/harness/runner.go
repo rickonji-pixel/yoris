@@ -2,51 +2,17 @@ package harness
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
-	"os"
 	"reflect"
-	"strings"
 	"time"
+
+	"localharness/internal/approval"
+	mcpclient "localharness/internal/mcp"
+	"localharness/internal/taskstate"
+	toolspec "localharness/internal/tool"
 )
 
-// ToolError 是协议里的错误对象：Code 供程序判定，Message 供人和模型阅读。
-type ToolError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-}
-
-// Response 是 Runner.Call 的统一返回值，既承载插件回包也承载宿主侧失败。
-// EffectsUnknown 只由宿主置位：调用已进入执行后的失败无法确定副作用是否落地。
-type Response struct {
-	ProtocolVersion int             `json:"protocol_version"`
-	CallID          string          `json:"call_id"`
-	OK              bool            `json:"ok"`
-	Result          json.RawMessage `json:"result,omitempty"`
-	Error           *ToolError      `json:"error,omitempty"`
-	Source          string          `json:"source,omitempty"`
-	EffectsUnknown  bool            `json:"effects_unknown,omitempty"`
-	unsafeToRetry   bool
-}
-
-// Invocation 是宿主内部冻结快照；MCP 线上只发送 tool 名与 arguments。
-type Invocation struct {
-	ProtocolVersion int            `json:"protocol_version"`
-	CallID          string         `json:"call_id"`
-	Tool            string         `json:"tool"`
-	Arguments       map[string]any `json:"arguments"`
-	Config          map[string]any `json:"config"`
-	Workspace       string         `json:"workspace"`
-}
-
-// ApprovalContext 是展示给审批人的元数据；Config 已脱敏，不含密钥。
-type ApprovalContext struct {
-	PluginID  string         `json:"plugin_id"`
-	Version   string         `json:"version"`
-	Workspace string         `json:"workspace"`
-	Config    map[string]any `json:"config"`
-}
-
-// Event 是 CLI 与 Web 共用的运行事件流；Response 指针用于区分“没有结果”与空结果。
 type Event struct {
 	CallID       string           `json:"call_id,omitempty"`
 	StepID       int              `json:"step_id,omitempty"`
@@ -63,21 +29,20 @@ type Event struct {
 
 // Runner 在一个 task 内顺序执行工具；策略先判定，只有 ask 才调用人工审批。
 type Runner struct {
-	peers    map[string]*mcpPeer
-	builtins map[string]builtinTool
-	Reviewer ReviewFunc
-	Goal     string
-	StepID   int // 当前 task 内的模型 step；直接调用工具时为 0。
-	Store    *Store
-	Timeout  time.Duration
-	Approve  func(context.Context, ApprovalRequest) bool
-	denied   map[string]bool // 本 task 内用户明确拒绝的工具与完整参数指纹
-	Emit     func(Event)
-}
-
-// Failure 构造宿主侧失败回包；Source=host 表示这不是插件的业务错误。
-func Failure(id, code, message string) Response {
-	return Response{ProtocolVersion: 1, CallID: id, Error: &ToolError{Code: code, Message: message}, Source: "host"}
+	executor        *executorClient
+	commandJobs     map[string]bool
+	cleanupCommands bool
+	peers           map[string]*mcpPeer
+	builtins        map[string]builtinTool
+	checkpoint      *TaskStore
+	Reviewer        ReviewFunc
+	Goal            string
+	StepID          int // 当前 task 内的模型 step；直接调用工具时为 0。
+	Store           *Store
+	Timeout         time.Duration
+	Approve         func(context.Context, ApprovalRequest) bool
+	denied          map[string]bool // 本 task 内用户明确拒绝的工具与完整参数指纹
+	Emit            func(Event)
 }
 
 // event 在配置了回调时转发运行事件；Emit 为空时静默忽略。
@@ -94,7 +59,7 @@ func (r *Runner) event(e Event) {
 // 审批后复查 -> 原生执行或 MCP tools/call -> 结果校验。
 func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id string) (resp Response) {
 	start := time.Now()
-	name := ModelToolName(b.PluginID, b.Tool.Name)
+	name := mcpclient.ModelToolName(b.PluginID, b.Tool.Name)
 	// started 表示工具已进入执行或发送阶段，失败时不能假设没有副作用。
 	started := false
 	r.event(Event{Type: "tool_start", CallID: id, Tool: name, Arguments: args})
@@ -104,7 +69,7 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 		if started && !resp.OK && resp.Source == "host" {
 			resp.EffectsUnknown = true
 			// 可能有副作用的失败不能盲目重试；是否询问用户不影响这个判断。
-			resp.unsafeToRetry = b.Tool.Effect != EffectRead
+			resp.UnsafeToRetry = b.Tool.Effect != EffectRead
 			resp.Error.Message += "; tool dispatched: effects are unknown, verify before retrying"
 		}
 		r.event(Event{Type: "tool_result", CallID: id, Tool: name, Response: &resp, Milliseconds: time.Since(start).Milliseconds()})
@@ -116,14 +81,30 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 	var native *builtinTool
 	var err error
 	if b.PluginID == builtinID {
+		if err := r.connectExecutor(ctx); err != nil {
+			return Failure(id, "EXECUTOR_UNAVAILABLE", err.Error())
+		}
 		definition, found := r.builtinRegistry()[b.Tool.Name]
 		if !found {
 			return Failure(id, "UNKNOWN_TOOL", "unknown builtin tool")
+		}
+		if b.Tool.Name != "current_time" && definition.Execute != nil {
+			if _, remote := toolspec.Definitions(r.executor != nil && r.executor.info.Backend == "docker")[b.Tool.Name]; remote {
+				if err := r.connectExecutor(ctx); err != nil {
+					return Failure(id, "EXECUTOR_UNAVAILABLE", err.Error())
+				}
+				if r.executor == nil {
+					return Failure(id, "EXECUTOR_UNAVAILABLE", "configure independent executor; no local fallback")
+				}
+			}
 		}
 		native = &definition
 		b.Tool = definition.Tool
 		p = Plugin{Manifest: Manifest{ID: builtinID, Version: "1"}, Enabled: true, Config: map[string]any{}}
 	} else {
+		if err := r.connectExecutor(ctx); err != nil {
+			return Failure(id, "EXECUTOR_UNAVAILABLE", err.Error())
+		}
 		p, err = r.Store.Get(b.PluginID)
 		if err != nil {
 			return Failure(id, "PLUGIN_UNAVAILABLE", err.Error())
@@ -157,7 +138,12 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 
 	// Freeze the actual invocation before asking the user, not after their answer.
 	// 冻结顺序很关键：审批者看到的参数、配置与 workspace 必须就是最终执行的那一份。
-	payload, err := json.Marshal(Invocation{1, id, b.Tool.Name, args, p.Config, r.Store.Workspace})
+	workspace := r.Store.Workspace
+	if native != nil && r.executor != nil && b.Tool.Name != "current_time" {
+		workspace = r.executor.info.Workspace
+		p.Config = map[string]any{"execution_backend": r.executor.info.Backend, "executor_id": r.executor.info.ID, "executor_identity": r.executor.info.Identity, "executor_instance": r.executor.info.Instance}
+	}
+	payload, err := json.Marshal(Invocation{ProtocolVersion: 1, CallID: id, Tool: b.Tool.Name, Arguments: args, Config: p.Config, Workspace: workspace})
 	if err != nil {
 		return Failure(id, "INVALID_ARGUMENTS", err.Error())
 	}
@@ -170,23 +156,65 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 	if err = DecodeStrict(payload, &invocation); err != nil {
 		return Failure(id, "INVALID_ARGUMENTS", err.Error())
 	}
-	key := invocationKey(name, invocation.Arguments)
-	decision := Decision{Ask, "fallback", "审批模型未配置，需要人工确认"}
-	if !r.denied[key] && native != nil && native.Approval == ApprovalAuto {
-		decision = Decision{Allow, "program", "宿主注册的内置工具，按预设权限自动通过"}
-	} else if !r.denied[key] && r.Reviewer != nil {
+	identity := signature(struct {
+		Name    string
+		Payload json.RawMessage
+	}{name, payload})
+	approvalBinding := r.approvalBinding(name, invocation, native != nil)
+	if r.checkpoint != nil {
+		c := r.checkpoint.State.Call(id)
+		if c != nil {
+			if c.Identity != "" && c.Identity != identity {
+				return Failure(id, "RECOVERY_REQUIRED", "tool arguments/configuration changed")
+			}
+			if c.Status == "done" && c.Result != nil {
+				return *c.Result
+			}
+			if c.Status == "inflight" {
+				return Failure(id, "RECOVERY_REQUIRED", "execution outcome unknown")
+			}
+		}
+	}
+	key := approval.InvocationKey(name, invocation.Arguments)
+	decision := Decision{Action: Ask, Source: "fallback", Reason: "审批模型未配置，需要人工确认"}
+	// A saved human request remains authoritative. Re-running model review must
+	// neither bypass a pending question nor override an already submitted choice.
+	savedApproval := false
+	if r.checkpoint != nil {
+		old, e := r.checkpoint.DB.Control(r.approvalID(id, approvalBinding))
+		if e != nil && e != sql.ErrNoRows {
+			return Failure(id, "PERSISTENCE_ERROR", e.Error())
+		}
+		if e == nil {
+			savedApproval = true
+			decision = Decision{Action: Ask, Source: "saved_request", Reason: "继续处理已保存的审批请求"}
+			if old.Decision == "approve" {
+				decision = Decision{Action: Allow, Source: "user", Reason: "用户已批准这次具体调用"}
+			}
+			if old.Decision == "reject" {
+				if r.denied == nil {
+					r.denied = map[string]bool{}
+				}
+				r.denied[key] = true
+			}
+		}
+	}
+	if !savedApproval && !r.denied[key] && native != nil && native.Approval == ApprovalAuto {
+		decision = Decision{Action: Allow, Source: "program", Reason: "宿主注册的内置工具，按预设权限自动通过"}
+	} else if !savedApproval && !r.denied[key] && r.Reviewer != nil {
 		var reviewCopy Invocation
 		_ = DecodeStrict(payload, &reviewCopy)
-		decision = r.Reviewer(ctx, ReviewInput{Goal: r.Goal, Tool: name, Description: b.Tool.Description, Arguments: reviewCopy.Arguments, Effect: b.Tool.Effect, Annotations: b.Tool.Annotations, Workspace: invocation.Workspace, Config: approvalConfig(invocation.Config)})
+		environment := r.executionContext(invocation, b, native != nil || peer != nil && peer.remote != nil)
+		decision = r.Reviewer(ctx, ReviewInput{Execution: environment, Goal: r.Goal, Tool: name, Description: b.Tool.Description, Arguments: reviewCopy.Arguments, Effect: b.Tool.Effect, Annotations: b.Tool.Annotations, Workspace: invocation.Workspace, Config: approvalConfig(invocation.Config)})
 	}
 	if decision.Action != Allow && decision.Action != Ask && decision.Action != Deny {
-		decision = Decision{Ask, "fallback", "审批决定无效，需要人工确认"}
+		decision = Decision{Action: Ask, Source: "fallback", Reason: "审批决定无效，需要人工确认"}
 	}
 	if err = ctx.Err(); err != nil {
 		return Failure(id, "CANCELLED", err.Error())
 	}
 	if r.denied[key] {
-		decision = Decision{Deny, "user_denial", "本 task 中已拒绝相同工具及参数"}
+		decision = Decision{Action: Deny, Source: "user_denial", Reason: "本 task 中已拒绝相同工具及参数"}
 	}
 	r.event(Event{Type: "approval_decision", CallID: id, Tool: name, Decision: &decision})
 	switch decision.Action {
@@ -196,13 +224,27 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 		}
 		return Failure(id, "USER_DENIED", "same tool and arguments were denied in this task; a revised request requires a new approval decision")
 	case Ask:
-		approvalContext := &ApprovalContext{PluginID: p.Manifest.ID, Version: p.Manifest.Version, Workspace: invocation.Workspace, Config: approvalConfig(invocation.Config)}
-		request := ApprovalRequest{CallID: id, Tool: name, Arguments: invocation.Arguments, Context: approvalContext, Reason: decision.Reason}
+		if r.checkpoint != nil {
+			r.checkpoint.State.Status = "paused"
+			r.checkpoint.State.PauseReason = "approval"
+			if e := r.checkpoint.Save(); e != nil {
+				return Failure(id, "PERSISTENCE_ERROR", e.Error())
+			}
+		}
+		approvalContext := &ApprovalContext{PluginID: p.Manifest.ID, Version: p.Manifest.Version, Workspace: invocation.Workspace, Config: approvalConfig(invocation.Config), Execution: r.executionContext(invocation, b, native != nil || peer != nil && peer.remote != nil)}
+		request := ApprovalRequest{Step: r.StepID, CallID: id, Tool: name, Arguments: invocation.Arguments, Context: approvalContext, Reason: decision.Reason}
 		r.event(Event{Type: "approval_required", CallID: id, Tool: name, Arguments: request.Arguments, Approval: approvalContext, Decision: &decision})
 		if r.Approve == nil {
 			return Failure(id, "APPROVAL_REQUIRED", "operation requires approval but no approver is configured")
 		}
-		approved := r.Approve(ctx, request)
+		approved := r.durableApprove(ctx, request, approvalBinding)
+		if r.checkpoint != nil {
+			r.checkpoint.State.Status = "running"
+			r.checkpoint.State.PauseReason = ""
+			if e := r.checkpoint.Save(); e != nil {
+				return Failure(id, "PERSISTENCE_ERROR", e.Error())
+			}
+		}
 		if err = ctx.Err(); err != nil {
 			return Failure(id, "CANCELLED", err.Error())
 		}
@@ -211,15 +253,24 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 				r.denied = map[string]bool{}
 			}
 			r.denied[key] = true
+			if r.checkpoint != nil {
+				r.checkpoint.State.Denied = r.denied
+				if e := r.checkpoint.Save(); e != nil {
+					return Failure(id, "PERSISTENCE_ERROR", e.Error())
+				}
+			}
 			return Failure(id, "USER_DENIED", "user declined this tool and arguments; only a revised request may be submitted for approval")
 		}
-		userDecision := Decision{Allow, "user", "用户批准本次操作"}
+		userDecision := Decision{Action: Allow, Source: "user", Reason: "用户批准本次操作"}
 		r.event(Event{Type: "approved", CallID: id, Tool: name, Decision: &userDecision})
 	}
 
 	timeout := r.Timeout
 	if timeout == 0 {
 		timeout = 10 * time.Second
+		if b.Tool.Name == "request_permissions" {
+			timeout = 30 * time.Second
+		}
 	}
 	// 单次执行超时叠加在 task 总超时之上；MCP 会终止进程组，原生工具须响应 ctx。
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -246,6 +297,31 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 	if err := DecodeStrict(payload, &execution); err != nil {
 		return Failure(id, "INVALID_ARGUMENTS", err.Error())
 	}
+	if r.checkpoint != nil {
+		if e := r.checkpoint.CheckControl(); e != nil {
+			return Failure(id, "CANCELLED", e.Error())
+		}
+		c := r.checkpoint.State.Call(id)
+		if c == nil {
+			if r.checkpoint.State.CurrentStep == nil {
+				r.checkpoint.State.CurrentStep = &taskstate.Step{Number: r.StepID, Phase: "tools"}
+			}
+			raw, _ := json.Marshal(invocation.Arguments)
+			r.checkpoint.State.CurrentStep.Calls = append(r.checkpoint.State.CurrentStep.Calls, taskstate.Call{ID: id, Tool: name, Arguments: raw})
+			c = r.checkpoint.State.Call(id)
+		}
+		c.Status = "inflight"
+		c.Identity = identity
+		c.Invocation = &execution
+		c.Attempts++
+		c.Semantics = "unknown"
+		if native != nil {
+			c.Semantics = toolspec.BuiltinSemantics(b.Tool.Name)
+		}
+		if err := r.checkpoint.Save(); err != nil {
+			return Failure(id, "PERSISTENCE_ERROR", err.Error())
+		}
+	}
 	started = true // Execution can now produce effects.
 	var response Response
 	if native != nil {
@@ -255,6 +331,16 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 	}
 	if ctx.Err() != nil && !response.OK {
 		response = Failure(id, "CANCELLED", ctx.Err().Error())
+	}
+	if r.checkpoint != nil {
+		// A host transport error does not prove failure: leave the intent unresolved.
+		if !response.OK && (response.Source == "host" || response.EffectsUnknown) {
+			return response
+		}
+		r.checkpoint.CompleteCall(id, response)
+		if err := r.checkpoint.Save(); err != nil {
+			return Failure(id, "PERSISTENCE_ERROR", err.Error())
+		}
 	}
 	return response
 }
@@ -276,22 +362,22 @@ func approvalConfig(config map[string]any) map[string]any {
 	return out
 }
 
-// pluginEnv 构造插件的最小环境：禁用字节码与缓冲，只透传路径和区域设置等必要变量。
-func pluginEnv() []string {
-	out := []string{"PYTHONDONTWRITEBYTECODE=1", "PYTHONUTF8=1"}
-	for _, key := range []string{"PATH", "LANG", "LC_ALL", "TMPDIR"} {
-		if v, ok := os.LookupEnv(key); ok {
-			out = append(out, key+"="+v)
+// Execution metadata is supplied by the authenticated manager, never by a plugin.
+func (r *Runner) executionContext(in Invocation, b Binding, remote bool) map[string]any {
+	env := map[string]any{"backend": "trusted-host", "workspace": in.Workspace}
+	if r.executor == nil || !remote {
+		return env
+	}
+	env["backend"], env["workspace"] = r.executor.info.Backend, r.executor.info.Workspace
+	permission, _ := in.Arguments["permission_id"].(string)
+	if b.PluginID != "builtin" {
+		permission = r.executor.mcpPermissions[b.PluginID]
+	}
+	if raw := r.executor.permissions[permission]; len(raw) > 0 {
+		var applied map[string]any
+		if json.Unmarshal(raw, &applied) == nil {
+			env["applied_permission"] = applied
 		}
 	}
-	return out
-}
-
-// preview 按 rune 截断错误摘要，避免把多字节字符切成非法 UTF-8。
-func preview(s string, n int) string {
-	r := []rune(strings.TrimSpace(s))
-	if len(r) > n {
-		return string(r[:n]) + "…"
-	}
-	return string(r)
+	return env
 }

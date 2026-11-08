@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"localharness/internal/harness"
+	"localharness/internal/sandbox"
+	"localharness/internal/taskdb"
 	"localharness/internal/webapp"
 )
 
@@ -30,7 +32,17 @@ Usage (run from the project directory):
   harness tools
   harness call <plugin-id> <tool-name> <json-object>
   harness run '<natural-language goal>' [--trace <jsonl-file>]
+  harness resolve <task-id> <step:call-id> <verified-result-json>
+  harness resume <task-id>
+  harness tasks
+  harness controls <task-id>
+  harness decide <task-id> <request-id> approve|reject|retry|skip
+  harness cancel <task-id>
+  harness archive <task-id>
+  harness run '<goal>' --task-id <id>
+  harness start --home <outside-workspace> [--sandbox-cpus 4] [--sandbox-memory 8g]
   harness serve [--addr 127.0.0.1:8763]
+  harness executor --workspace <directory> --id <id> [--addr 127.0.0.1:8770] [--allow-commands]
   harness help
 Options may appear before or after positional arguments.
   --home <directory>      Registry/installed plugins (default .harness)
@@ -40,22 +52,26 @@ Options may appear before or after positional arguments.
   --max-calls <integer>   Run tool-call limit (default 24, positive)
   --timeout <duration>    Run total time including approval (default 5m, e.g. 10m)
   --addr <host:port>      Serve address, 127.0.0.1 only (default 127.0.0.1:8763)
-Plugins run trusted local code, NOT a security sandbox. Agent sends tool data to OpenRouter.
+Executor defaults to Docker isolation; --backend trusted-host explicitly disables it.
+Without an executor, local MCP plugins run as trusted host code. Agent sends tool data to the configured model provider.
 `
 
 // options 汇总所有子命令共享的全局参数；未显式指定时由 parseOptions 或下游补默认值。
 type options struct {
-	trust                        bool
-	home, workspace, trace, addr string
-	maxTurns, maxCalls           int
-	timeout                      time.Duration
+	sandboxCPUs, sandboxMemory, sandboxImage string
+	trust                                    bool
+	resume                                   bool
+	taskID                                   string
+	home, workspace, trace, addr             string
+	maxTurns, maxCalls                       int
+	timeout                                  time.Duration
 }
 
 // parseOptions 解析可出现在位置参数前后的全局选项，返回选项和剩余的位置参数。
 // 未识别的 "--xxx" 会落入 rest，交给各子命令的参数个数校验报错，不会被静默忽略。
 func parseOptions(args []string) (options, []string, error) {
 	// home 为空时由 NewStore 回落到 <workspace>/.harness；workspace 为空则取当前目录。
-	o := options{home: os.Getenv("HARNESS_HOME"), workspace: os.Getenv("HARNESS_WORKSPACE"), maxTurns: harness.DefaultMaxTurns, maxCalls: harness.DefaultMaxCalls, timeout: 5 * time.Minute}
+	o := options{home: os.Getenv("HARNESS_HOME"), workspace: os.Getenv("HARNESS_WORKSPACE"), maxTurns: harness.DefaultMaxTurns, maxCalls: harness.DefaultMaxCalls, timeout: 5 * time.Minute, sandboxCPUs: "4", sandboxMemory: "4g", sandboxImage: "localharness-sandbox:dev"}
 	rest := []string{}
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -63,7 +79,7 @@ func parseOptions(args []string) (options, []string, error) {
 			o.trust = true
 		case "--approve-writes", "--policy":
 			return o, nil, fmt.Errorf("%s was removed; host-registered Auto tools bypass review; other tools use model review with human fallback", args[i])
-		case "--home", "--workspace", "--trace", "--max-turns", "--max-calls", "--timeout", "--addr":
+		case "--sandbox-cpus", "--sandbox-memory", "--sandbox-image", "--task-id", "--home", "--workspace", "--trace", "--max-turns", "--max-calls", "--timeout", "--addr":
 			key := args[i]
 			i++
 			if i >= len(args) {
@@ -71,6 +87,14 @@ func parseOptions(args []string) (options, []string, error) {
 			}
 
 			switch key {
+			case "--sandbox-cpus":
+				o.sandboxCPUs = args[i]
+			case "--sandbox-memory":
+				o.sandboxMemory = args[i]
+			case "--sandbox-image":
+				o.sandboxImage = args[i]
+			case "--task-id":
+				o.taskID = args[i]
 			case "--home":
 				o.home = args[i]
 			case "--workspace":
@@ -150,6 +174,18 @@ func confirm(ctx context.Context, reader *bufio.Reader, prompt string) bool {
 
 // execute 是 CLI 的唯一入口：解析选项、按子命令分发，并为 call/run 装配模型与审批。
 func execute(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "sandbox-mcp" {
+		return sandbox.MCPWorker(ctx, args[1:])
+	}
+	if len(args) > 0 && args[0] == "sandbox-worker" {
+		return sandbox.Worker(ctx, args[1:])
+	}
+	if len(args) > 0 && args[0] == "sandbox-proxy" {
+		return sandbox.Proxy(ctx, args[1:])
+	}
+	if len(args) > 0 && args[0] == "executor" {
+		return sandbox.Serve(ctx, args[1:])
+	}
 	o, args, err := parseOptions(args)
 	if err != nil {
 		return err
@@ -174,6 +210,79 @@ func execute(ctx context.Context, args []string) error {
 		return err
 	}
 
+	if args[0] == "tasks" || args[0] == "controls" || args[0] == "decide" || args[0] == "cancel" {
+		db, e := taskdb.Open(store.Home)
+		if e != nil {
+			return e
+		}
+		defer db.Close()
+		switch args[0] {
+		case "tasks":
+			if len(args) != 1 {
+				return fmt.Errorf("usage: harness tasks")
+			}
+			rows, e := db.Tasks()
+			if e != nil {
+				return e
+			}
+			return printJSON(rows)
+		case "controls":
+			if len(args) != 2 {
+				return fmt.Errorf("usage: harness controls <task-id>")
+			}
+			rows, e := db.Controls(args[1])
+			if e != nil {
+				return e
+			}
+			return printJSON(rows)
+		case "decide":
+			if len(args) != 4 {
+				return fmt.Errorf("usage: harness decide <task-id> <request-id> approve|reject|retry|skip")
+			}
+			return db.Decide(args[2], args[1], args[3])
+		case "cancel":
+			if len(args) != 2 {
+				return fmt.Errorf("usage: harness cancel <task-id>")
+			}
+			if _, e = db.Task(args[1]); e != nil {
+				return e
+			}
+			return db.Cancel(args[1])
+		}
+	}
+	if args[0] == "archive" {
+		if len(args) != 2 {
+			return fmt.Errorf("usage: harness archive <task-id>")
+		}
+		t, e := harness.OpenTask(store, args[1], true)
+		if e != nil {
+			return e
+		}
+		defer t.Close()
+		return t.ArchiveNow(ctx)
+	}
+	if args[0] == "resolve" {
+		if len(args) != 4 {
+			return fmt.Errorf("usage: harness resolve <task-id> <step:call-id> '<verified Response JSON>'")
+		}
+		var result harness.Response
+		if e := harness.DecodeStrict([]byte(args[3]), &result); e != nil {
+			return e
+		}
+		return harness.ResolveTask(store, args[1], args[2], result)
+	}
+	if args[0] == "resume" {
+		if len(args) != 2 {
+			return fmt.Errorf("usage: harness resume <task-id>")
+		}
+		state, e := harness.LoadTaskState(store, args[1])
+		if e != nil {
+			return e
+		}
+		o.taskID = args[1]
+		o.resume = true
+		args = []string{"run", state.Goal}
+	}
 	reader := bufio.NewReader(os.Stdin)
 	// expect 按子命令校验位置参数个数，错误信息统一引导到 help。
 	expect := func(n int) error {
@@ -184,9 +293,18 @@ func execute(ctx context.Context, args []string) error {
 	}
 
 	switch args[0] {
-	case "serve":
+	case "start", "serve":
 		if err = expect(1); err != nil {
 			return err
+		}
+
+		if args[0] == "start" {
+			runCtx, cleanup, err := startExecutor(ctx, store, o)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+			ctx = runCtx
 		}
 
 		// 模型不可用不阻塞启动：Web 界面仍可管理插件，run 时再把原因回显给用户。
@@ -403,35 +521,21 @@ func execute(ctx context.Context, args []string) error {
 	}
 
 	// run 子命令：API key、模型与 base URL 都必须显式匹配预期，不做静默回退。
-	key := os.Getenv("OPENROUTER_API_KEY")
-	if key == "" {
-		return fmt.Errorf("OPENROUTER_API_KEY is missing; source the private env file")
-	}
-	model := os.Getenv("OPENROUTER_MODEL")
-	if model == "" {
-		model = harness.DefaultModel
-	}
-	if model != harness.DefaultModel {
-		return fmt.Errorf("configured model %q differs from exam model %q; no silent fallback", model, harness.DefaultModel)
-	}
-	base := os.Getenv("OPENROUTER_BASE_URL")
-	if base == "" {
-		base = "https://openrouter.ai/api/v1"
-	}
-	if strings.TrimRight(base, "/") != "https://openrouter.ai/api/v1" {
-		return fmt.Errorf("use the official OpenRouter API base URL")
-	}
-	if v := os.Getenv("OPENROUTER_REASONING_ENABLED"); v != "" && v != "true" && v != "1" {
-		return fmt.Errorf("reasoning must be enabled for this project")
+	client, err := webapp.ModelFromEnv()
+	if err != nil {
+		return err
 	}
 
-	client := &harness.ModelClient{Key: key, BaseURL: base, Model: model}
 	fmt.Fprintf(os.Stderr, "[budget] max-turns=%d, max-calls=%d, total-timeout=%s (includes approval wait)\n", o.maxTurns, o.maxCalls, o.timeout)
 
 	// 总超时覆盖模型请求、工具执行与审批等待，到期后整轮 run 一起取消。
 	runCtx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
-	_, err = (&harness.Agent{Client: client, Runner: runner, MaxTurns: o.maxTurns, MaxCalls: o.maxCalls}).Run(runCtx, args[1])
+	if o.taskID == "" {
+		o.taskID = fmt.Sprintf("task-%d", time.Now().UnixNano())
+	}
+	fmt.Fprintln(os.Stderr, "Task ID:", o.taskID, "(resume with: harness resume", o.taskID+")")
+	_, err = (&harness.Agent{TaskID: o.taskID, Resume: o.resume, Recover: true, Client: client, Runner: runner, MaxTurns: o.maxTurns, MaxCalls: o.maxCalls}).Run(runCtx, args[1])
 	return err
 }
 
@@ -441,6 +545,9 @@ func main() {
 	defer stop()
 	if err := execute(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
+		if status, ok := err.(*sandbox.SandboxExitError); ok && status.Code > 0 && status.Code < 256 {
+			os.Exit(status.Code)
+		}
 		os.Exit(1)
 	}
 }

@@ -17,6 +17,8 @@ BINARY = ROOT / '.work' / 'harness'
 
 
 def main():
+    for key in ('HARNESS_MODEL_API_KEY', 'OPENROUTER_API_KEY'):
+        os.environ.pop(key, None)
     review_requests = []
     class Reviewer(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args): pass
@@ -47,7 +49,7 @@ def main():
         for plugin in ('workspace', 'reports'):
             call('install', str(ROOT / 'plugins' / plugin), '--trust')
             assert not data('show', plugin)['enabled']
-        assert len(data('tools')) == 6
+        assert len(data('tools')) == 1
         native = data('call', 'builtin', 'current_time', '{}')
         assert native['ok'] and native['result']['utc_time'] and not review_requests
         call('install', str(ROOT / 'plugins/workspace'), '--trust', ok=False)
@@ -55,7 +57,7 @@ def main():
         assert data('show', 'workspace')['config']['root'] == 'examples/workspace'
         for plugin in ('workspace', 'reports'):
             call('enable', plugin)
-        assert len(data('tools')) == 9
+        assert len(data('tools')) == 4
         search = data('call', 'workspace', 'search', '{"query":"第三题","limit":3}')
         assert search['ok'] and search['result']['matches']
         text = data('call', 'workspace', 'read', '{"path":"project-plan.md"}')
@@ -103,18 +105,18 @@ def main():
         repeated = data('call', 'reports', 'save', '{"filename":"real.md","content":"replace"}', stdin='y\n', ok=False)
         assert repeated['error']['code'] == 'FILE_EXISTS'
         call('disable', 'reports')
-        assert len(data('tools')) == 8
+        assert len(data('tools')) == 3
         call('call', 'reports', 'save', '{"filename":"disabled.md","content":"x"}', stdin='y\n', ok=False)
         assert not (work / 'reports/disabled.md').exists()
         call('enable', 'reports')
-        assert len(data('tools')) == 9
+        assert len(data('tools')) == 4
         # This plugin is installed only after the host was already compiled.
         call('install', str(ROOT / 'examples/echo-plugin'), '--trust')
         call('config', 'echo', 'prefix', '"[third-party] "')
         call('enable', 'echo')
         echoed = data('call', 'echo', 'echo', '{"text":"new capability"}')
         assert echoed['result']['text'] == '[third-party] new capability'
-        assert len(data('tools')) == 10
+        assert len(data('tools')) == 5
         after = hashlib.sha256(BINARY.read_bytes()).hexdigest()
         assert before == after
         # SIGINT enters the same path as Ctrl+C, with actual parent/child processes.

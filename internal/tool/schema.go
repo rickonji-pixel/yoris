@@ -1,10 +1,11 @@
-package harness
+package tool
 
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/google/jsonschema-go/jsonschema"
 	"math"
+
+	"github.com/google/jsonschema-go/jsonschema"
 )
 
 // ToolSchema preserves the server's JSON Schema, including nested inputs.
@@ -18,7 +19,7 @@ func (s ToolSchema) MarshalJSON() ([]byte, error) {
 	return s, nil
 }
 func (s *ToolSchema) UnmarshalJSON(b []byte) error { *s = append((*s)[:0], b...); return nil }
-func toolSchema(v any) ToolSchema                  { b, _ := json.Marshal(v); return b }
+func SchemaOf(v any) ToolSchema                    { b, _ := json.Marshal(v); return b }
 func (s ToolSchema) resolved() (*jsonschema.Resolved, error) {
 	var schema jsonschema.Schema
 	if err := json.Unmarshal(s, &schema); err != nil {
@@ -52,7 +53,7 @@ func (s ToolSchema) Validate(args map[string]any, required bool) error {
 func validationNumbers(v any) (any, error) {
 	switch x := v.(type) {
 	case json.Number:
-		n, ok := numericValue(x)
+		n, ok := NumericValue(x)
 		if !ok {
 			return nil, fmt.Errorf("invalid number")
 		}

@@ -1,4 +1,4 @@
-package harness
+package tool
 
 import (
 	"bytes"
@@ -92,7 +92,7 @@ func checkJSONValue(d *json.Decoder, depth int) error {
 // proportional to attacker-controlled exponents. The supported schema is finite
 // numbers with <=128 characters and decimal exponents in [-308,308].
 // 先做长度与指数范围限制，再构造 big.Rat，避免攻击者用巨大指数放大内存分配。
-func numericValue(v any) (*big.Rat, bool) {
+func NumericValue(v any) (*big.Rat, bool) {
 	var raw string
 	switch n := v.(type) {
 	case json.Number:
@@ -123,11 +123,11 @@ func numericValue(v any) (*big.Rat, bool) {
 	return r, ok
 }
 
-// sameValue 比较两个 JSON 值：数值按数学值比较（1 与 1.0 相等），字符串/布尔严格比较。
-func sameValue(a, b any) bool {
+// SameValue 比较两个 JSON 值：数值按数学值比较（1 与 1.0 相等），字符串/布尔严格比较。
+func SameValue(a, b any) bool {
 	// 只要一侧能解析为数字，就走精确有理数比较，避免浮点误差影响 enum 判定。
-	if x, ok := numericValue(a); ok {
-		y, ok := numericValue(b)
+	if x, ok := NumericValue(a); ok {
+		y, ok := NumericValue(b)
 		return ok && x.Cmp(y) == 0
 	}
 

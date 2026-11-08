@@ -1,14 +1,14 @@
-package harness
+package tool
 
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"math/big"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Schema is the flat local configuration form. MCP tool inputs use ToolSchema.
@@ -25,12 +25,14 @@ type Property struct {
 	Enum        []any  `json:"enum,omitempty"`
 }
 type Tool struct {
-	Name         string               `json:"name"`
-	Description  string               `json:"description"`
-	Effect       Effect               `json:"effect"`
-	InputSchema  ToolSchema           `json:"input_schema"`
-	Annotations  *mcp.ToolAnnotations `json:"annotations,omitempty"`
-	OutputSchema ToolSchema           `json:"output_schema,omitempty"`
+	ExecutionSemantics string               `json:"execution_semantics,omitempty"`
+	SemanticsNote      string               `json:"semantics_note,omitempty"`
+	Name               string               `json:"name"`
+	Description        string               `json:"description"`
+	Effect             Effect               `json:"effect"`
+	InputSchema        ToolSchema           `json:"input_schema"`
+	Annotations        *mcp.ToolAnnotations `json:"annotations,omitempty"`
+	OutputSchema       ToolSchema           `json:"output_schema,omitempty"`
 }
 
 // UnmarshalJSON 将旧清单一次性转换；运行时和输出只使用 effect。
@@ -86,8 +88,8 @@ type Manifest struct {
 
 var identifier = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
-// validName 限定小写标识符且禁止 "__"，保证工具全名 “插件__工具” 可以被无歧义拆分。
-func validName(s string) bool { return identifier.MatchString(s) && !strings.Contains(s, "__") }
+// ValidName 限定小写标识符且禁止 "__"，保证工具全名 “插件__工具” 可以被无歧义拆分。
+func ValidName(s string) bool { return identifier.MatchString(s) && !strings.Contains(s, "__") }
 
 // Check 校验 schema 形状本身：只能拒绝未知字段的扁平 object，且 enum 类型必须与声明一致。
 func (s Schema) Check() error {
@@ -135,10 +137,10 @@ func matchesType(kind string, v any) bool {
 		_, ok := v.(bool)
 		return ok
 	case "number":
-		_, ok := numericValue(v)
+		_, ok := NumericValue(v)
 		return ok
 	case "integer":
-		n, ok := numericValue(v)
+		n, ok := NumericValue(v)
 		return ok && n.IsInt() && new(big.Int).Abs(n.Num()).Cmp(big.NewInt(9007199254740991)) <= 0
 	}
 	return false
@@ -170,7 +172,7 @@ func (s Schema) Validate(v map[string]any, requireAll bool) error {
 		if len(p.Enum) > 0 {
 			found := false
 			for _, e := range p.Enum {
-				if sameValue(val, e) {
+				if SameValue(val, e) {
 					found = true
 					break
 				}
@@ -186,100 +188,16 @@ func (s Schema) Validate(v map[string]any, requireAll bool) error {
 	// 只有全部校验通过后才改写值，避免在校验失败时留下半归一化的对象。
 	for key, val := range v {
 		if s.Properties[key].Type == "integer" {
-			n, _ := numericValue(val)
+			n, _ := NumericValue(val)
 			v[key] = float64(n.Num().Int64())
 		}
 	}
 	return nil
 }
 
-// ReadManifest 读取并全面校验 <dir>/plugin.json；返回的 Manifest 已补齐默认配置。
-func ReadManifest(dir string) (Manifest, error) {
-	var m Manifest
-	path := filepath.Join(dir, "plugin.json")
-
-	// 用 Lstat 拒绝符号链接，并限制 manifest 体积，避免把任意文件当 manifest 解析。
-	info, err := os.Lstat(path)
-	if err != nil {
-		return m, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > 128*1024 {
-		return m, fmt.Errorf("manifest must be a regular file <=128 KiB")
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return m, err
-	}
-	if err = DecodeStrict(data, &m); err != nil {
-		return m, fmt.Errorf("manifest: %w", err)
-	}
-
-	// 身份与协议版本是最基本的门槛：没有它们后续的目录名、工具命名都无从校验。
-	if m.ProtocolVersion != 1 || !validName(m.ID) || m.ID == builtinID || m.Name == "" || m.Version == "" || m.Description == "" {
-		return m, fmt.Errorf("invalid plugin identity or unsupported protocol")
-	}
-
-	// entry 固定为 [解释器名, 相对脚本]：解释器名不允许带路径，避免直接指定绝对可执行文件。
-	if len(m.Entry) != 2 || m.Entry[0] == "" || strings.ContainsAny(m.Entry[0], "/\\") {
-		return m, fmt.Errorf("entry must be [interpreter-name, relative-script]")
-	}
-	if m.Entry[1] == "." || filepath.IsAbs(m.Entry[1]) || escapes(m.Entry[1]) {
-		return m, fmt.Errorf("entry script escapes plugin directory")
-	}
-
-	script, err := os.Lstat(filepath.Join(dir, m.Entry[1]))
-	if err != nil || !script.Mode().IsRegular() {
-		return m, fmt.Errorf("entry script missing or not regular")
-	}
-
-	// Resolve parent-directory symlinks too, not just the final script.
-	// 解析真实路径后再比较相对位置：父目录是指向别处的符号链接也必须被拦住。
-	realDir, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return m, err
-	}
-	realScript, err := filepath.EvalSymlinks(filepath.Join(dir, m.Entry[1]))
-	if err != nil {
-		return m, err
-	}
-	rel, err := filepath.Rel(realDir, realScript)
-	if err != nil || escapes(rel) {
-		return m, fmt.Errorf("entry script escapes through symlink")
-	}
-
-	// ConfigSchema 描述 registry 中保存的插件配置，与每个工具的 InputSchema 是两套契约。
-	if err = m.ConfigSchema.Check(); err != nil {
-		return m, fmt.Errorf("config schema: %w", err)
-	}
-	if m.DefaultConfig == nil {
-		m.DefaultConfig = map[string]any{}
-	}
-	// 默认配置允许不完整（requireAll=false），但已有的值必须类型正确。
-	if err = m.ConfigSchema.Validate(m.DefaultConfig, false); err != nil {
-		return m, fmt.Errorf("default config: %w", err)
-	}
-
-	if m.Transport != "stdio" {
-		return m, fmt.Errorf("MCP stdio package required; migrate legacy plugins first")
-	}
-
-	// 工具名需全插件唯一，且 “插件__工具” 不超过 64 字符（模型侧函数名限制）。
-	seen := map[string]bool{}
-	for _, t := range m.Tools {
-		if !validName(t.Name) || t.Description == "" || len(m.ID+"__"+t.Name) > 64 || seen[t.Name] {
-			return m, fmt.Errorf("invalid or duplicate tool %s", t.Name)
-		}
-		seen[t.Name] = true
-		if err = t.InputSchema.Check(); err != nil {
-			return m, fmt.Errorf("tool %s: %w", t.Name, err)
-		}
-	}
-	return m, nil
-}
-
-// escapes 判断相对路径是否越过根目录（".." 或以 ".."+分隔符开头）或直接是绝对路径。
-func escapes(path string) bool {
+func Escapes(path string) bool {
 	clean := filepath.Clean(path)
 	return clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean)
 }
+
+const BuiltinID = "builtin"

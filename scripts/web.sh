@@ -2,16 +2,9 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
-# Use an existing environment first; never print or copy the private configuration.
-if [ -z "${OPENROUTER_API_KEY:-}" ] && [ -f "$ROOT/../.secrets/openrouter.env" ]; then
-  set -a
-  . "$ROOT/../.secrets/openrouter.env"
-  set +a
-fi
-if [ -z "${REVIEWER_API_KEY:-}" ] && [ -f "$ROOT/.secrets/reviewer.env" ]; then
-  set -a
-  . "$ROOT/.secrets/reviewer.env"
-  set +a
-fi
+# One explicit service configuration for main/review/recovery models and COS.
+export HARNESS_CONFIG="${HARNESS_CONFIG:-$ROOT/config/service.local.json}"
 if [ ! -x "$ROOT/outputs/harness" ]; then sh "$ROOT/scripts/build.sh"; fi
-exec "$ROOT/outputs/harness" serve "$@"
+MODE=${HARNESS_WEB_MODE:-serve}
+case "$MODE" in serve|start) ;; *) printf 'HARNESS_WEB_MODE must be serve or start\n' >&2; exit 1 ;; esac
+exec "$ROOT/outputs/harness" "$MODE" "$@"

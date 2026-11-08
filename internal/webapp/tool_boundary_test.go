@@ -21,9 +21,9 @@ func TestHTTPRawToolNumbersAndDuplicates(t *testing.T) {
 			t.Fatal("invalid raw arguments accepted", w.Code, w.Body.String())
 		}
 		s.mu.Lock()
-		active := s.active
+		count := len(s.runs)
 		s.mu.Unlock()
-		if active != nil {
+		if count != 0 {
 			t.Fatal("invalid request started task")
 		}
 	}

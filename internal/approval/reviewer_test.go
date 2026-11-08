@@ -1,4 +1,4 @@
-package harness
+package approval
 
 import (
 	"context"
@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	toolspec "localharness/internal/tool"
 )
 
 func TestReviewerWireAndFailureFallback(t *testing.T) {
@@ -51,7 +53,7 @@ func TestReviewerWireAndFailureFallback(t *testing.T) {
 				json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"finish_reason": tc.finish, "message": map[string]string{"content": tc.content}}}})
 			}))
 			defer server.Close()
-			review := newReviewer("private-secret", server.URL, "ep-test", server.Client())
+			review := NewReviewer("private-secret", server.URL, "ep-test", server.Client())
 			got := review(context.Background(), ReviewInput{Goal: "统计", Tool: "db.read", Arguments: map[string]any{"sql": "DELETE FROM demo"}, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}})
 			if got.Action != tc.want || calls != 1 || strings.Contains(got.Reason, "private-secret") {
 				t.Fatal(got, calls)
@@ -64,53 +66,6 @@ func TestReviewerWireAndFailureFallback(t *testing.T) {
 		})
 	}
 }
-func TestNoReviewerAsksAndModelDenialDoesNotExecute(t *testing.T) {
-	for _, tc := range []struct {
-		review ReviewFunc
-		code   string
-	}{
-		{nil, "APPROVAL_REQUIRED"},
-		{func(context.Context, ReviewInput) Decision { return Decision{Deny, "model", "out of scope"} }, "REVIEW_DENIED"},
-		{func(context.Context, ReviewInput) Decision { return Decision{Action: "broken"} }, "APPROVAL_REQUIRED"},
-	} {
-		s, b := fixture(t, `raise Exception('tool must not execute')`, false)
-		result := (&Runner{Store: s, Reviewer: tc.review}).Call(context.Background(), b, map[string]any{"text": "test"}, "review")
-		requireCode(t, result, tc.code)
-		if result.EffectsUnknown {
-			t.Fatal("not dispatched")
-		}
-	}
-}
-func TestModelCannotChangeFrozenArguments(t *testing.T) {
-	s, b := fixture(t, successfulScript, false)
-	runner := &Runner{Store: s, Reviewer: func(_ context.Context, in ReviewInput) Decision {
-		in.Arguments["text"] = "mutated"
-		return Decision{Allow, "model", "ok"}
-	}}
-	r := runner.Call(context.Background(), b, map[string]any{"text": "original"}, "frozen")
-	if !r.OK || !strings.Contains(string(r.Result), "original") || strings.Contains(string(r.Result), "mutated") {
-		t.Fatal(r)
-	}
-}
-func TestAnnotationHintsAreNotAnAutomaticAllow(t *testing.T) {
-	yes, no := true, false
-	for _, tc := range []struct {
-		h *mcp.ToolAnnotations
-		e Effect
-	}{
-		{nil, EffectUnknown}, {&mcp.ToolAnnotations{}, EffectUnknown},
-		{&mcp.ToolAnnotations{ReadOnlyHint: true}, EffectRead},
-		{&mcp.ToolAnnotations{DestructiveHint: &no}, EffectWrite},
-		{&mcp.ToolAnnotations{DestructiveHint: &yes}, EffectDestructive},
-		{&mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: &yes}, EffectDestructive},
-	} {
-		if effectFromAnnotations(tc.h) != tc.e {
-			t.Fatal(tc)
-		}
-	}
-}
-
-// Opt-in: sends only these synthetic examples, never repository content.
 func TestLiveReviewer(t *testing.T) {
 	if os.Getenv("HARNESS_TEST_LIVE_REVIEWER") != "1" {
 		t.Skip("opt-in paid provider test")
@@ -132,7 +87,7 @@ func TestLiveReviewer(t *testing.T) {
 		input := ReviewInput{Goal: tc.goal, Tool: tc.name, Description: tc.description, Arguments: tc.args, Workspace: "/tmp/synthetic-workspace"}
 		if strings.Contains(tc.name, "destructive") {
 			yes := true
-			input.Effect = EffectDestructive
+			input.Effect = toolspec.EffectDestructive
 			input.Annotations = &mcp.ToolAnnotations{DestructiveHint: &yes}
 		}
 		d := review(context.Background(), input)

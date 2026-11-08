@@ -232,7 +232,7 @@ func TestDisabledBrokenPluginDoesNotBlockHealthyDiscovery(t *testing.T) {
 	}
 	os.WriteFile(filepath.Join(s.PluginDir("fixture"), "plugin.json"), []byte("broken"), 0600)
 	tools, err := s.Tools()
-	if err != nil || len(tools) != 7 {
+	if err != nil || len(tools) != 2 {
 		t.Fatal("disabled corrupt plugin blocked discovery", err)
 	}
 	result := (&Runner{Reviewer: fixtureReview, Store: s}).Call(context.Background(), tools["healthy__run"], map[string]any{"text": "works"}, "healthy")

@@ -83,12 +83,12 @@ func TestStreamToolFragmentsAndPrivateReasoningReachNextStep(t *testing.T) {
 		json.NewDecoder(r.Body).Decode(&request)
 		body := ""
 		if requests == 1 {
-			body = streamFrame(map[string]any{"role": "assistant", "content": "正在处理", "reasoning": "private-", "reasoning_details": []any{map[string]any{"type": "reasoning.text", "text": "private-detail", "index": 0}}}, nil)
-			body += streamFrame(map[string]any{"reasoning": "marker", "tool_calls": []any{map[string]any{"index": 0, "id": "call-1", "type": "function", "function": map[string]any{"name": "fixture__run", "arguments": "{\"text\":"}}}}, nil)
+			body = streamFrame(map[string]any{"role": "assistant", "content": "正在处理", "reasoning": "private-", "reasoning_content": "private-compatible-", "reasoning_details": []any{map[string]any{"type": "reasoning.text", "text": "private-detail", "index": 0}}}, nil)
+			body += streamFrame(map[string]any{"reasoning": "marker", "reasoning_content": "marker", "tool_calls": []any{map[string]any{"index": 0, "id": "call-1", "type": "function", "function": map[string]any{"name": "fixture__run", "arguments": "{\"text\":"}}}}, nil)
 			body += streamFrame(map[string]any{"tool_calls": []any{map[string]any{"index": 0, "function": map[string]any{"arguments": "\"actual plugin\"}"}}}}, "tool_calls")
 		} else {
 			m := request.Messages
-			if len(m) != 4 || m[2].Reasoning != "private-marker" || !strings.Contains(string(m[2].ReasoningDetails), "private-detail") {
+			if len(m) != 4 || m[2].Reasoning != "private-marker" || m[2].ReasoningContent != "private-compatible-marker" || !strings.Contains(string(m[2].ReasoningDetails), "private-detail") {
 				t.Errorf("reasoning not preserved")
 			}
 			if len(m) != 4 || m[3].ToolCallID != "call-1" || m[3].Content == nil || !strings.Contains(*m[3].Content, "actual plugin") {

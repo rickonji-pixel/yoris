@@ -54,7 +54,12 @@ func (s *Store) ProbeMCP(ctx context.Context, id string) (MCPProbe, error) {
 	if e = p.Manifest.ConfigSchema.Validate(p.Config, true); e != nil {
 		return MCPProbe{}, e
 	}
-	peer, e := startMCP(ctx, s, p)
+	runner := &Runner{Store: s}
+	defer runner.Close()
+	if e = runner.connectExecutor(ctx); e != nil {
+		return MCPProbe{}, e
+	}
+	peer, e := runner.startPeer(ctx, p)
 	if e != nil {
 		return MCPProbe{}, e
 	}
@@ -66,7 +71,11 @@ func (s *Store) ProbeMCP(ctx context.Context, id string) (MCPProbe, error) {
 	if !reflect.DeepEqual(current, p) {
 		return MCPProbe{}, fmt.Errorf("service changed during check; check again")
 	}
-	result := MCPProbe{ProtocolVersion: peer.session.InitializeResult().ProtocolVersion, Tools: []Tool{}, CheckedAt: time.Now().UTC(), Milliseconds: time.Since(start).Milliseconds()}
+	protocol := "remote-stdio"
+	if peer.local != nil {
+		protocol = peer.local.ProtocolVersion()
+	}
+	result := MCPProbe{ProtocolVersion: protocol, Tools: []Tool{}, CheckedAt: time.Now().UTC(), Milliseconds: time.Since(start).Milliseconds()}
 	for _, tool := range peer.tools {
 		result.Tools = append(result.Tools, tool)
 	}

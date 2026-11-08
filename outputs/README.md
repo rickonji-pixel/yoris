@@ -1,23 +1,29 @@
 # 第三题：Local Plugin Agent Harness
 
-当前宿主已接入标准 MCP stdio，以及自动通过 → 模型审核 → 人工兜底的审批链路。主任务仍使用 OpenRouter `deepseek/deepseek-v4.1-flash-1017`（reasoning 开启）；审批使用腾讯 TokenHub `ep-itcfepxk`，配置互相独立。HTTP 轮询游标、流式消息与人工确认继续使用原页面。
+当前宿主已接入标准 MCP stdio，以及自动通过 → 模型审核 → 人工兜底的审批链路。主任务与审批统一使用腾讯 TokenHub `ep-itcfepxk`，与恢复模型共用本服务 `config/service.local.json`（可由 HARNESS_CONFIG 指定）。HTTP 轮询游标、流式消息与人工确认继续使用原页面。
 
-原生内置工具：`builtin__current_time` 读取执行机器时间，自动通过。已有 MCP 工具：files 发现/读取本机授权目录；workspace 搜索/读取文本；reports 创建 Markdown 报告；echo 为 MCP 接入模板。通用编码与办公是当前推进目标，尚未实现任意脚本沙盒等完整能力。具体协议、接入方式和信任边界见 [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md)。
+编码工具现由独立执行器提供，默认使用 Docker 沙盒：当前目录直接读写、默认断网，内置文件/命令工具和本地 MCP 均在容器内运行。`exec_command` 仍需独立模型审核；新增 `request_permissions` 在审批通过后实际配置附加目录和受控联网。启动、具体变更命令与真实容器验收见 [SANDBOX.md](SANDBOX.md)，工具/协议见 [EXECUTOR.md](EXECUTOR.md)。当前源码已接入 SQLite 元信息、单 task 快照、COS 归档及模型辅助恢复，见 [RECOVERY.md](RECOVERY.md)。本机 8764 的旧沙盒进程尚未在本轮重启，不能据源码判断它已运行最新恢复逻辑。
 
-新版默认安装目录为 `.harness-mcp`。已把本机三个内置插件的配置与启用状态迁移到独立目录，旧 `.harness`、用户报告及运行中的旧服务不变；不应让旧进程直接读取新版安装包。外部私有协议插件需先改造为 MCP，再安装。
+已新增 `harness start` / `sh scripts/start.sh` 统一启动：同机独立执行器、常驻基础沙盒、Web多任务；额外权限和第三方MCP继续隔离。传入 `--workspace` 和工作区外的 `--home`，可加 `--sandbox-cpus` / `--sandbox-memory`，完整示例见SANDBOX.md。原 `scripts/web.sh` 保留连接已有执行器/旧兼容模式的行为；本机后台服务使用 `scripts/start.sh`。
+
+新版默认安装目录为 `.harness-mcp`。已把本机三个内置插件的配置与启用状态迁移到独立目录，旧 `.harness` 与用户报告保留，新版活动目录已移出工作区，`.harness-mcp` 为兼容链接；不应让旧进程直接读取新版安装包。外部私有协议插件需先改造为 MCP，再安装。
+
+源码按职责拆为 `harness`、`sandbox`、`approval`、`mcp`、`tool`，以及 `taskstate`、`taskdb`、`archive`、`recovery` 等模块；详细入口见 [代码导航](../internal/README.md)。快速复习与十个面试追问见 [Harness 关键设计笔记](HARNESS_KEY_POINTS.md)。
 
 ## 立即运行
 
-已生成当前 macOS arm64 可执行文件 `outputs/harness`。需要 Python 3；自行构建需要 Go 1.25+，首次拉取 Go MCP SDK 依赖需要网络。内置 Python 服务不需要 pip 依赖。CLI 不监听端口；网页只监听本题 `127.0.0.1:8763`。
+已生成当前 macOS arm64 可执行文件 `outputs/harness`。需要 Python 3；自行构建需要 Go 1.25+，首次拉取 Go MCP SDK 依赖需要网络。内置 Python 服务不需要 pip 依赖。CLI 不监听端口；本机后台网页监听 `127.0.0.1:8764`。
 
 ### 推荐：本地网页
 
 ```sh
 cd /Users/rickon/learn/manus/3
-sh scripts/web.sh --addr 127.0.0.1:8764
+sh scripts/service.sh status
+# 页面已在后台运行，无需再启动。需要重启时：
+sh scripts/service.sh restart
 ```
 
-打开 **http://127.0.0.1:8764**；这里使用新端口避免干扰原来的 8763 服务。可以直接问“找到第二题任务说明，概括验收要求；我不知道位置，请自行查找，不写文件”。网页显示动作、实际结果与审批，不默认展示协议封装/内部ID。插件查看/配置/启停与ZIP导入保持；Key仅加载到宿主，已有安装无需重新setup。通用发现验收见 [DISCOVERY_GUIDE.md](DISCOVERY_GUIDE.md)，原网页交互和历史证据见 [WEB_GUIDE.md](WEB_GUIDE.md) / [WEB_EVIDENCE.md](WEB_EVIDENCE.md)。
+打开 **http://127.0.0.1:8764**；默认工作区是当前项目，可直接安排读取代码、修改和运行测试。跨工作区访问或联网需由 Agent 调用权限工具，经审核后执行。网页显示动作、实际结果与审批，不默认展示协议封装/内部ID。插件查看/配置/启停与ZIP导入保持；Key仅加载到宿主，已有安装无需重新setup。通用发现验收见 [DISCOVERY_GUIDE.md](DISCOVERY_GUIDE.md)，原网页交互和历史证据见 [WEB_GUIDE.md](WEB_GUIDE.md) / [WEB_EVIDENCE.md](WEB_EVIDENCE.md)。
 
 ### MCP 管理
 
@@ -35,8 +41,7 @@ cd /Users/rickon/learn/manus/3
 
 # 只将已授权的私密配置加载给宿主，不会复制/打印密钥
 set -a
-source /Users/rickon/learn/manus/.secrets/openrouter.env
-source .secrets/reviewer.env
+source /Users/rickon/learn/manus/.secrets/model.env
 set +a
 
 # 新文件名避免禁止覆盖规则阻断重复验收
@@ -48,7 +53,7 @@ REPORT="q3-review-$(date +%Y%m%d-%H%M%S).md"
 
 出现审批提示时，输入 `y` 或 `yes` 再回车批准；空行、`n`/其他输入或空 EOF 拒绝。不输入会等待，没有独立审批超时，但等待计入任务总时限；取消/总时限到达返回 CANCELLED。没有自动向 stdin 输入 n 的逻辑。Ctrl+C 可取消本次任务，并终止其正在执行的插件进程组。重复拒绝日志已经修复。
 
-源码包移到其他目录时，先 `cd` 到解压根目录再运行；样例与产物 root 都是相对项目根的配置。上面的私密文件路径仅适用于当前设备，源码包不含凭据；其他电脑自行设置 OPENROUTER_API_KEY、REVIEWER_API_KEY，不要把它们写进插件或前端。审批未配置时转人工。
+源码包移到其他目录时，先 `cd` 到解压根目录再运行；样例与产物 root 都是相对项目根的配置。上面的私密文件路径仅适用于当前设备，源码包不含凭据；其他电脑自行设置 HARNESS_MODEL_API_KEY、HARNESS_MODEL_BASE_URL、HARNESS_MODEL，不要把它们写进插件或前端。审批未配置时转人工。
 
 ## 主要命令
 
@@ -106,7 +111,7 @@ write 适用于可信工具的一般创建、编辑能力，不能把任意命�
 
 插件由 plugin.json 和入口脚本组成。安装目录或网页 ZIP 导入先检查结构与路径，明确确认信任后复制到 .harness-mcp/plugins/<id>，registry.json 记录配置/启用状态，默认禁用。安装不执行入口，也不代表做过代码安全审计。启用后，新的 task 自动把工具声明加入模型 tools；无需改宿主、重编译或重启。当前 task 的工具清单固定，禁用仍会在每次执行前生效。
 
-task 开始时宿主启动启用的 MCP 服务，完成握手并调用 tools/list；同一 task 多次 tools/call 复用会话。配置/工作目录在启动时传入，工具调用只传标准 name/arguments。第三方可信代码可以接入，不可信代码不应在当前宿主中运行；现有超时、输出限额和凭据环境过滤无法阻止恶意程序访问宿主文件。操作系统沙盒与受限凭据属于下一阶段。
+task开始时启动启用的MCP服务，完成握手和tools/list，同一task复用连接。Docker执行器配置下，这些步骤全部在服务自己的沙盒容器内完成；未配置执行器的兼容模式仍为宿主可信代码执行。沙盒允许修改授权目录，不承诺其中数据无损，安装仍须确认信任。
 
 ### 运行预算（14:35 实测后调整）
 
@@ -144,7 +149,7 @@ REPORT="q3-budget-$(date +%Y%m%d-%H%M%S).md"
 
 先读 `cmd/harness/main.go`，了解命令、审批和终端事件；然后读 `internal/harness/agent.go`，只有一个直观循环：收集动态工具 → 请求模型 → 执行工具并反馈 → 继续或结束。assistant 的 reasoning/reasoning_details 只在内存历史中原样保留，不输出或落日志。
 
-`internal/harness/manifest.go` 定义协议与小型平面 schema；`registry.go` 负责真实复制安装、配置和启停；`runner.go` 用独立子进程执行，校验输入/返回并控制超时、输出和回收。**宿主业务无 workspace/reports/echo 分支**，新增能力只需插件清单和入口。
+`internal/tool/manifest.go` 定义协议与小型平面 schema；`registry.go` 负责真实复制安装、配置和启停；`runner.go` 用独立子进程执行，校验输入/返回并控制超时、输出和回收。**宿主业务无 workspace/reports/echo 分支**，新增能力只需插件清单和入口。
 
 业务在 `plugins/workspace/main.py` 与 `plugins/reports/main.py`，模板在 `examples/echo-plugin/`。开发者按 [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md) 创建目录即可；不强制 Python，只要可用解释器和 stdin/stdout 协议匹配。
 
@@ -161,7 +166,7 @@ sh scripts/test.sh
 
 ## 限制和安全边界
 
-**插件是可信本地代码，不是 OS 沙箱。** 宿主的权限声明、环境白名单、审批和路径检查降低误用风险，但恶意插件仍可能以当前用户身份读其他文件、读取私密配置或自行联网。不要安装未经检查的代码，不宣称绝对安全。
+**隔离是否生效取决于实际执行后端。** Docker后端实施文件/网络/进程隔离；显式trusted-host及未配置执行器的本地MCP模式没有这些保护。Docker任务目录内的文件包括秘密均可访问，不能把审批和容器解释为绝对安全。
 
 本地的是宿主和工具；模型在 OpenRouter，工具结果会发送过去。演示只使用 `examples/workspace/` 中明确标注的无敏感样例。API Key 不进入源码、注册表、插件请求、子进程环境、交付包或轨迹。
 
@@ -169,17 +174,21 @@ sh scripts/test.sh
 
 `call` 的退出码 0 表示工具成功，失败为非零；`run` 的退出码 0 只表示模型正常结束，不保证用户目标成功，必须同时检查工具 ok/error 与最终说明。例如 FILE_EXISTS 或缺少工具时，模型可以正常说明未完成。模型可能产生不必要调用或对搜索结果过度推断，不保证其每句话无幻觉；可验证的执行事实以工具返回与实际产物为准。
 
-每次 run 有完整工具历史，但不保存跨任务对话。工具列表是启动快照，新装/启用工具在下一次 run 出现。审批后紧邻启动前重查 enabled、配置和清单：禁用返回 PLUGIN_DISABLED，快照变化返回 PLUGIN_CHANGED，需重新发起，不悄悄替换配置。等待输入不算进程已开始、不持注册表锁；不消除检查后极短并发窗口，不强行中断已启动进程。没有长期插件会话、插件商店、升级/卸载、上下文压缩、长期记忆或第五题依赖。
+每次 run 有完整工具历史，但不保存跨任务对话。工具列表是启动快照，新装/启用工具在下一次 run 出现。审批后紧邻启动前重查 enabled、配置和清单：禁用返回 PLUGIN_DISABLED，快照变化返回 PLUGIN_CHANGED，需重新发起，不悄悄替换配置。等待输入不算进程已开始、不持注册表锁；不消除检查后极短并发窗口，不强行中断已启动进程。MCP只在任务内复用会话；没有插件商店、升级/卸载、上下文压缩、长期记忆或第五题依赖。
 
 宿主仅按工具名拦截已拒绝工具的重试，不跨不同工具做业务意图比对；模型提示要求不绕过拒绝，但这不是全面防绕过或防提示注入保证。
 
-仅当前 macOS arm64 已实测，使用 POSIX flock/进程组与 Python dir_fd/O_NOFOLLOW；Linux 尚未实测，Windows 不支持当前实现。不能保证恶意进程自行 daemonize 逃出进程组后被回收；写入异常可清理，硬杀/断电仍可能残留部分文件。
+当前实测为macOS arm64宿主和Linux arm64容器；裸机Linux/Windows未验证。Docker后端销毁独立执行容器，已验证停止脱离进程组的子进程；trusted-host仍只有进程组回收。硬杀执行器/断电后的处理交Runtime或部署层，已发生的文件副作用不会自动回滚。
 
 ## 本轮验收与阅读入口
 
-- `internal/harness/mcp.go`：握手、发现、分页、任务内连接复用及进程回收。
-- `internal/harness/reviewer.go`：审核提示词、模型请求与失败转人工。
+- `internal/mcp/client.go`：握手、发现、分页、任务内连接复用及进程回收。
+- `internal/approval/reviewer.go`：审核提示词、模型请求与失败转人工。
 - `internal/harness/runner.go`：冻结、审批、复查与 tools/call；`approval.go` 保留决定类型和拒绝去重。
 - `plugins/*/mcp_server.py`：内置独立 MCP 服务；`scripts/migrate-mcp.py`：旧内置配置迁移到独立目录，不覆盖旧目录。
 
 运行 `sh scripts/test.sh`：Go race、vet、Python 工具测试、Node 页面回归、构建和真实 CLI 冒烟。若本机默认 Go 低于 1.25，可指定 `GO_BIN=/path/to/go1.25/bin/go`。本轮均通过；另已单独验证腾讯审批模型的三个合成场景。没有把仓库内容发送给审批服务，没有重新验证主模型的完整 task 效果。
+
+## 原生文件工具与任务恢复
+
+通用 list/find/grep/read_file/write_file 由宿主登记、自动审批、转发独立执行器执行（执行器 workspace 内、新建不覆盖），未配置执行器时不向模型暴露工作区工具、绝不本机回退；edit_file 与命令工具需审核；files/workspace MCP 在当前安装配置中禁用，业务 reports MCP 保留。Agent 任务自动保存完整state快照、SQLite控制信息，完成/暂停后归档至COS，支持 `harness resume <task-id>`，Web 侧栏可刷新“已保存的任务”后继续。结果未知时先由恢复模块核对，证据不足交用户选择重试或跳过；resolve保留为外部已核实结果的补充入口。详细示例、数据结构与故障场景见 [RECOVERY.md](RECOVERY.md)。

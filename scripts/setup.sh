@@ -10,4 +10,4 @@ for plugin in workspace reports; do
   ./outputs/harness enable "$plugin"
 done
 ./outputs/harness list
-printf '\nReady. Load OPENROUTER_API_KEY, then use outputs/harness run.\nOnly the two bundled, reviewed plugins were installed; no model call was made.\n'
+printf '\nReady. Load HARNESS_MODEL_API_KEY, then use outputs/harness run.\nOnly the two bundled, reviewed plugins were installed; no model call was made.\n'

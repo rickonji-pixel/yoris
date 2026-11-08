@@ -4,21 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"time"
+
+	toolspec "localharness/internal/tool"
 )
 
 // 宿主保留命名空间；MCP 清单不可注册同名服务。
 const builtinID = "builtin"
 
-type ApprovalMode uint8
-
-const (
-	ApprovalReview ApprovalMode = iota // 默认进入模型，不从 Effect 推导免审。
-	ApprovalAuto
-)
-
-// 只有宿主代码能注册。Auto 的依据是实现和强制范围，不能由 MCP 自报。
-// 新增文件写入工具时，路径、覆盖限制必须在实现中强制执行。
-// Execute 必须遵守 ctx；原生函数没有可强杀的子进程，不能忽略取消。
+// The agent binds definitions to HTTP forwarding; it does not execute file handlers.
 type builtinTool struct {
 	Tool     Tool
 	Approval ApprovalMode
@@ -29,7 +22,7 @@ func (r *Runner) builtinRegistry() map[string]builtinTool {
 	if r.builtins == nil {
 		r.builtins = map[string]builtinTool{
 			"current_time": {
-				Tool: Tool{Name: "current_time", Description: "读取执行机器的当前时间，返回带时区偏移的时间、UTC 时间及 Unix 时间戳。无参数，不读写用户文件。", Effect: EffectRead,
+				Tool: Tool{ExecutionSemantics: "no_effect", Name: "current_time", Description: "读取控制服务机器的当前时间，返回带时区偏移的时间、UTC 时间及 Unix 时间戳。无参数，不读写用户文件。", Effect: EffectRead,
 					InputSchema: ToolSchema(`{"type":"object","properties":{},"additionalProperties":false}`)},
 				Approval: ApprovalAuto,
 				Execute: func(ctx context.Context, in Invocation) Response {
@@ -42,8 +35,8 @@ func (r *Runner) builtinRegistry() map[string]builtinTool {
 				},
 			},
 		}
-		for name, tool := range fileBuiltins() {
-			r.builtins[name] = tool
+		for name, tool := range toolspec.Definitions(r.executor != nil && r.executor.info.Backend == "docker") {
+			r.builtins[name] = builtinTool{Tool: tool.Tool, Approval: tool.Approval, Execute: r.executeRemote}
 		}
 	}
 	return r.builtins

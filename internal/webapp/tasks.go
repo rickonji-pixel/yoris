@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"localharness/internal/harness"
+	"localharness/internal/taskdb"
+	"localharness/internal/taskstate"
 )
 
 // pendingApproval 是一次待回答的审批；answered 防止同一审批被重复投递。
@@ -23,10 +25,12 @@ type pendingApproval struct {
 
 // run 是一个 Web 任务的内存状态，状态机为 running / waiting_approval / completed / failed / cancelled。
 type run struct {
+	dbHome                 string
 	mu                     sync.Mutex
 	id, status, final, err string
 	goal                   string
 	createdAt              time.Time
+	taskID                 string
 	events                 []json.RawMessage
 	bytes                  int
 	pending                *pendingApproval
@@ -37,6 +41,8 @@ type run struct {
 
 // runInput 是 POST /api/runs 的请求体：mode=agent 用 goal，mode=tool 用插件与工具。
 type runInput struct {
+	SessionID string         `json:"session_id"`
+	ResumeID  string         `json:"resume_id"`
 	Mode      string         `json:"mode"`
 	Goal      string         `json:"goal"`
 	PluginID  string         `json:"plugin_id"`
@@ -60,6 +66,7 @@ func (r *run) record(e harness.Event) {
 		r.cancel()
 		return
 	}
+
 	r.events = append(r.events, json.RawMessage(data))
 	r.bytes += len(data)
 
@@ -71,16 +78,42 @@ func (r *run) record(e harness.Event) {
 // approve 把审批请求发布到 run 状态，然后阻塞等待用户回答或 ctx 取消。
 func (r *run) approve(ctx context.Context, request harness.ApprovalRequest) bool {
 	r.mu.Lock()
-	p := &pendingApproval{ID: randomID(), ApprovalRequest: request, answer: make(chan bool, 1)}
+	id := request.RequestID
+	if id == "" {
+		id = randomID()
+	}
+	p := &pendingApproval{ID: id, ApprovalRequest: request, answer: make(chan bool, 1)}
 	r.pending = p
 	r.status = "waiting_approval"
 	r.mu.Unlock()
 
 	// 只在这里阻塞：ctx 取消（超时/手动取消/关服）与用户回答都能唤醒。
 	approved := false
-	select {
-	case <-ctx.Done():
-	case approved = <-p.answer:
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	var db *taskdb.DB
+	if r.taskID != "" && request.RequestID != "" {
+		db, _ = taskdb.Open(r.dbHome)
+		if db != nil {
+			defer db.Close()
+		}
+	}
+wait:
+	for {
+		select {
+		case <-ctx.Done():
+			break wait
+		case approved = <-p.answer:
+			break wait
+		case <-ticker.C:
+			if db != nil {
+				c, e := db.Control(p.ID)
+				if e == nil && c.Decision != "" {
+					approved = c.Decision == "approve"
+					break wait
+				}
+			}
+		}
 	}
 
 	// 无论结果如何都清空 pending，恢复 running，避免前端继续看到过期审批。
@@ -96,17 +129,21 @@ func (s *Server) listRuns(w http.ResponseWriter, q *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	items := []map[string]any{}
+	activeIDs := []string{}
 	for i := len(s.order) - 1; i >= 0; i-- {
 		r := s.runs[s.order[i]]
 		r.mu.Lock()
-		items = append(items, map[string]any{"id": r.id, "goal": r.goal, "status": r.status, "created_at": r.createdAt})
+		items = append(items, map[string]any{"id": r.id, "goal": r.goal, "status": r.status, "created_at": r.createdAt, "task_id": r.taskID})
+		if !r.done {
+			activeIDs = append(activeIDs, r.id)
+		}
 		r.mu.Unlock()
 	}
 	activeID := ""
-	if s.active != nil {
-		activeID = s.active.id
+	if len(activeIDs) > 0 {
+		activeID = activeIDs[0]
 	}
-	reply(w, 200, map[string]any{"tasks": items, "active_id": activeID})
+	reply(w, 200, map[string]any{"tasks": items, "active_ids": activeIDs, "active_id": activeID})
 }
 
 // startRun 校验输入、限制并发，然后异步启动一个 agent 或单工具任务并返回任务 id。
@@ -118,11 +155,27 @@ func (s *Server) startRun(w http.ResponseWriter, q *http.Request) {
 	if !body(w, q, &input) {
 		return
 	}
+	if input.SessionID != "" && !taskstate.ValidID.MatchString(input.SessionID) {
+		apiError(w, 400, "invalid session ID")
+		return
+	}
 
+	if input.ResumeID != "" {
+		if input.Mode != "agent" {
+			apiError(w, 400, "only agent tasks can resume")
+			return
+		}
+		checkpoint, err := harness.LoadTaskState(s.config.Store, input.ResumeID)
+		if err != nil {
+			apiError(w, 400, err.Error())
+			return
+		}
+		input.Goal = checkpoint.Goal
+	}
 	var binding harness.Binding
 	if input.Mode == "agent" {
 		// goal 是唯一必填内容；上限 16 KiB 防止把超长文本塞进模型上下文。
-		if strings.TrimSpace(input.Goal) == "" || len(input.Goal) > 16*1024 {
+		if strings.TrimSpace(input.Goal) == "" || (input.ResumeID == "" && len(input.Goal) > 16*1024) {
 			apiError(w, 400, "goal required, maximum 16 KiB")
 			return
 		}
@@ -153,18 +206,26 @@ func (s *Server) startRun(w http.ResponseWriter, q *http.Request) {
 	}
 
 	s.mu.Lock()
-	// 同一时刻只允许一个任务：审批与本地写操作无法在多个任务间安全交错。
-	if s.active != nil {
+	if s.closed {
 		s.mu.Unlock()
-		apiError(w, 409, "another web task is active; finish or cancel it first")
+		apiError(w, 503, "server closing")
 		return
 	}
-
-	// 最多保留 5 条任务历史，只淘汰最老的记录而不影响正在运行的任务。
-	for len(s.order) >= 5 {
-		delete(s.runs, s.order[0])
-		s.order = s.order[1:]
+	// Resuming the same persisted task twice would interleave its checkpoint writes.
+	if input.ResumeID != "" {
+		for _, existing := range s.runs {
+			existing.mu.Lock()
+			running := !existing.done && existing.taskID == input.ResumeID
+			existing.mu.Unlock()
+			if running {
+				s.mu.Unlock()
+				apiError(w, 409, "this task is already running")
+				return
+			}
+		}
 	}
+	// Retain recent completed history, never evict a running/approval-waiting task.
+	s.pruneRunsLocked()
 
 	// 任务 ctx 继承服务 ctx，并叠加总超时（含审批等待）。
 	ctx, cancel := context.WithTimeout(s.ctx, s.config.Timeout)
@@ -173,12 +234,21 @@ func (s *Server) startRun(w http.ResponseWriter, q *http.Request) {
 		goal = "使用工具：" + binding.Tool.Description
 	}
 	r := &run{id: randomID(), goal: goal, createdAt: time.Now(), status: "running", events: []json.RawMessage{}, cancel: cancel, ctx: ctx}
+	if input.Mode == "agent" {
+		taskID := r.id
+		if input.ResumeID != "" {
+			taskID = input.ResumeID
+		}
+		r.taskID = taskID
+		r.dbHome = s.config.Store.Home
+	}
 	s.runs[r.id] = r
 	s.order = append(s.order, r.id)
-	s.active = r
+	s.workers.Add(1)
 	s.mu.Unlock()
 
 	go func() {
+		defer s.workers.Done()
 		defer cancel()
 
 		reviewGoal := r.goal
@@ -191,7 +261,11 @@ func (s *Server) startRun(w http.ResponseWriter, q *http.Request) {
 		var err error
 		if input.Mode == "agent" {
 			goal := s.withRuntimeContext(input.Goal)
-			_, err = (&harness.Agent{Client: s.config.Client, Runner: runner, MaxTurns: s.config.MaxTurns, MaxCalls: s.config.MaxCalls}).Run(ctx, goal)
+			taskID := r.id
+			if input.ResumeID != "" {
+				taskID = input.ResumeID
+			}
+			_, err = (&harness.Agent{TaskID: taskID, Resume: input.ResumeID != "", Recover: true, SessionID: input.SessionID, Client: s.config.Client, Runner: runner, MaxTurns: s.config.MaxTurns, MaxCalls: s.config.MaxCalls}).Run(ctx, goal)
 		} else {
 			// 直接调用用 "web-<run id>" 作为 call_id，便于在事件流里追溯来源。
 			result := runner.Call(ctx, binding, input.Arguments, "web-"+r.id)
@@ -200,6 +274,16 @@ func (s *Server) startRun(w http.ResponseWriter, q *http.Request) {
 			}
 		}
 
+		runner.Close()
+		persistedStatus := ""
+		if r.taskID != "" {
+			if db, e := taskdb.Open(r.dbHome); e == nil {
+				if row, e := db.Task(r.taskID); e == nil {
+					persistedStatus = row.Status
+				}
+				db.Close()
+			}
+		}
 		r.mu.Lock()
 		// EVENT_LIMIT 已写过 r.err，优先保留更准确的失败原因。
 		if r.err != "" {
@@ -207,6 +291,9 @@ func (s *Server) startRun(w http.ResponseWriter, q *http.Request) {
 		} else if err != nil {
 			r.err = err.Error()
 			r.status = "failed"
+			if strings.Contains(err.Error(), "RECOVERY_REQUIRED") {
+				r.status = "paused"
+			}
 			// ctx 到期或手动取消都归为 cancelled，前端据此区分“出错”与“被停止”。
 			if ctx.Err() != nil {
 				r.status = "cancelled"
@@ -214,16 +301,13 @@ func (s *Server) startRun(w http.ResponseWriter, q *http.Request) {
 		} else {
 			r.status = "completed"
 		}
+		if persistedStatus == "paused" || persistedStatus == "cancelled" || persistedStatus == "failed" {
+			r.status = persistedStatus
+		}
 		r.done = true
 		r.pending = nil
 		r.mu.Unlock()
 
-		// 任务结束后释放 active，允许下一个任务开始。
-		s.mu.Lock()
-		if s.active == r {
-			s.active = nil
-		}
-		s.mu.Unlock()
 	}()
 
 	reply(w, 202, map[string]string{"id": r.id})
@@ -302,6 +386,19 @@ func (s *Server) runRoute(w http.ResponseWriter, q *http.Request) {
 		if !body(w, q, &a) {
 			return
 		}
+		if r.taskID != "" {
+			db, e := taskdb.Open(r.dbHome)
+			if e != nil {
+				apiError(w, 500, e.Error())
+				return
+			}
+			e = db.Cancel(r.taskID)
+			db.Close()
+			if e != nil {
+				apiError(w, 500, e.Error())
+				return
+			}
+		}
 		r.cancel()
 		reply(w, 200, map[string]bool{"ok": true})
 	case "approve":
@@ -325,6 +422,25 @@ func (s *Server) runRoute(w http.ResponseWriter, q *http.Request) {
 			apiError(w, 409, "approval expired, already answered or mismatched")
 			return
 		}
+		if r.taskID != "" && r.pending.RequestID != "" {
+			db, e := taskdb.Open(r.dbHome)
+			if e != nil {
+				r.mu.Unlock()
+				apiError(w, 500, e.Error())
+				return
+			}
+			decision := "reject"
+			if *a.Approve {
+				decision = "approve"
+			}
+			e = db.Decide(a.ID, r.taskID, decision)
+			db.Close()
+			if e != nil {
+				r.mu.Unlock()
+				apiError(w, 409, e.Error())
+				return
+			}
+		}
 		r.pending.answered = true
 		// channel 有缓冲 1，这里不会阻塞；approve goroutine 正在等待读取。
 		r.pending.answer <- *a.Approve
@@ -333,4 +449,31 @@ func (s *Server) runRoute(w http.ResponseWriter, q *http.Request) {
 	default:
 		apiError(w, 404, "unknown task operation")
 	}
+}
+
+// Caller holds s.mu. Finished tasks remain bounded, live tasks never disappear.
+func (s *Server) pruneRunsLocked() {
+	completed := 0
+	for _, id := range s.order {
+		r := s.runs[id]
+		r.mu.Lock()
+		if r.done {
+			completed++
+		}
+		r.mu.Unlock()
+	}
+	kept := s.order[:0]
+	for _, id := range s.order {
+		r := s.runs[id]
+		r.mu.Lock()
+		done := r.done
+		r.mu.Unlock()
+		if done && completed > 5 {
+			delete(s.runs, id)
+			completed--
+			continue
+		}
+		kept = append(kept, id)
+	}
+	s.order = kept
 }

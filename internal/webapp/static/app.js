@@ -83,13 +83,13 @@
   }
 
   function active() { return Boolean(state.run && !state.run.done); }
-  function busy() { return active() || state.starting || Boolean(state.activeID); }
+  function busy() { return state.starting; }
   function syncControls() {
     const ready = Boolean(state.token);
     const occupied = busy();
     $('goal').disabled = !ready || occupied || !state.bootstrap.model_ready;
     $('ask').disabled = !ready || occupied || !state.bootstrap.model_ready || !$('goal').value.trim();
-    $('ask').hidden = active();
+    $('ask').hidden = false;
     $('ask').setAttribute('aria-label', state.starting ? '正在提交任务' : '发送任务');
     $('new-task').disabled = !ready || occupied;
     $('cancel').hidden = !active();
@@ -103,7 +103,7 @@
     $('trust').disabled = state.installing || state.uploading;
     $('install').disabled = !ready || !state.preview || !$('trust').checked || state.installing || state.uploading;
     $('install').textContent = state.installing ? '安装中…' : '信任并安装（默认禁用）';
-    document.querySelectorAll('.task-link').forEach(button => { button.disabled = occupied && button.dataset.id !== state.activeID; });
+    document.querySelectorAll('.task-link').forEach(button => { button.disabled = state.starting; });
   }
   function showGoal(goal) {
     $('user-text').textContent = goal || '';
@@ -122,7 +122,7 @@
       const title = element('span', 'task-title', task.goal || '工具任务');
       button.append(status, title);
       button.addEventListener('click', () => {
-        if (busy() && task.id !== state.activeID) return;
+        if (state.starting) return;
         if (!state.run || state.run.id !== task.id) attachRun(task.id, true, task.goal);
         closeSidebar();
       });
@@ -197,7 +197,7 @@
       closeSidebar();
       refreshTasks();
     } catch (error) {
-      message('global-error', `${error.message}${error.status === 409 ? ' 另一个任务仍在执行，请等待或回到原任务取消；本次没有新建任务。' : ''}`);
+      message('global-error', `${error.message}${error.status === 409 ? ' 该任务可能已经在运行，请从任务列表查看；本次没有重复启动。' : ''}`);
     } finally {
       state.starting = false;
       syncControls();
@@ -285,7 +285,7 @@
       const context = pending.context || {};
       metaRow($('approval-meta'), '执行目录', context.workspace || '—');
       $('approval-arguments').textContent = readable(pending.arguments);
-      $('approval-context').textContent = readable(context.config || {});
+      $('approval-context').textContent = readable(context.execution ? {执行环境: context.execution, 工具设置: context.config || {}} : context.config || {});
       $('approval-feedback').textContent = '';
     }
     $('approval').hidden = false;
@@ -303,7 +303,7 @@
     if (snapshot.goal) showGoal(snapshot.goal);
     for (const event of snapshot.events) renderEvent(event, run);
     run.cursor = snapshot.next; run.done = snapshot.done === true;
-    const labels = { running: '进行中', waiting_approval: '等待确认', completed: '已完成', failed: '执行失败', cancelled: '已停止' };
+    const labels = { running: '进行中', waiting_approval: '等待确认', completed: '已完成', failed: '执行失败', cancelled: '已停止', paused: '已暂停' };
     $('run-id').textContent = `本次任务 · ${run.eventCount} 项进展`;
     $('run-status').textContent = labels[snapshot.status] || '同步中';
     $('run-status').className = `badge ${snapshot.status === 'waiting_approval' ? 'warning' : snapshot.status === 'failed' ? 'error' : active() ? 'active' : ''}`;
@@ -739,6 +739,59 @@
     if (!document.hidden && active() && !state.pollStopped) poll();
   });
 
+  async function refreshSaved() {
+    const box = $('saved-tasks');
+    if (!box) return;
+    try {
+      const tasks = await api('/api/tasks');
+      box.replaceChildren();
+      const labels = {running:'未结束', completed:'已完成', paused:'已暂停', cancelled:'已取消', failed:'失败', queued:'等待执行'};
+      for (const task of tasks) {
+        const card = element('div', 'panel');
+        card.dataset.taskId = task.id;
+        card.append(element('p', '', task.goal || task.id), element('small', '', labels[task.status] || task.status));
+        if (task.final) {
+          const details = element('details');
+          details.append(element('summary', '', '查看结果'), element('p', '', task.final));
+          card.append(details);
+        } else if (task.status !== 'cancelled') {
+          const button = element('button', '', '继续任务');
+          button.disabled = task.blocked || (task.controls || []).some(c => !c.decision) || busy()
+            || state.tasks.some(r => r.task_id === task.id && ['running', 'waiting_approval'].includes(r.status));
+          button.onclick = () => startRun({mode:'agent', resume_id:task.id, goal:task.goal});
+          card.append(button);
+        }
+        for (const control of task.controls || []) {
+          if (task.status === 'cancelled' || control.decision || control.applied || control.kind === 'cancel') continue;
+          const panel = element('div', 'panel');
+          const payload = control.payload || {};
+          panel.append(element('p', '', payload.reason || '需要确认后才能继续'));
+          panel.append(element('p', '', actionName(payload.tool)));
+          if (payload.arguments) panel.append(element('pre', '', readable(payload.arguments)));
+          if (payload.warning) panel.append(element('small', '', payload.warning));
+          const choices = control.kind === 'recovery'
+            ? [['retry', '重新执行（可能重复）'], ['skip', '跳过（结果仍未知）']]
+            : [['approve', '批准'], ['reject', '拒绝']];
+          for (const [decision, label] of choices) {
+            const button = element('button', '', label);
+            button.onclick = async () => {
+              button.disabled = true;
+              try {
+                await api('/api/task-controls', {method:'POST', body:{task_id:task.id, request_id:control.id, decision}});
+                await refreshSaved();
+              } catch (e) { button.disabled = false; message('global-error', e.message); }
+            };
+            panel.append(button);
+          }
+          panel.append(element('small', '', '也可以保持暂停，稍后再处理。'));
+          card.append(panel);
+        }
+        if (task.archive_status === 'uploading') card.append(element('small', '', '归档尚未完成，本地状态仍保留。'));
+        box.append(card);
+      }
+    } catch (e) { box.textContent = e.message; }
+  }
+  $('refresh-saved').addEventListener('click',refreshSaved);
   async function initialize() {
     try {
       const bootstrap = await api('/api/bootstrap');
@@ -755,7 +808,7 @@
       await Promise.all([refreshPlugins(), refreshTasks()]);
       let saved;
       try { saved = sessionStorage.getItem(SESSION_KEY); } catch (_) { /* No restoration available. */ }
-      const resumeID = state.activeID || saved;
+      const resumeID = saved || state.activeID;
       if (resumeID) attachRun(resumeID, true, (state.tasks.find(task => task.id === resumeID) || {}).goal || '');
     } catch (error) {
       $('connection').textContent = '连接失败';
@@ -763,5 +816,7 @@
       message('global-error', `连接失败：${error.message} 请检查本机服务后刷新页面。`);
     }
   }
+  // Keep background tasks and approval badges current while viewing another task.
+  setInterval(() => { if (state.token && !document.hidden) refreshTasks(); }, 2500);
   initialize();
 })();
