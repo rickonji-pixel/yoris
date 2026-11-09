@@ -1,3 +1,13 @@
+## 2026-11-09 可信内置语义与通用 MCP 恢复（已实现）
+
+用户确认：内置工具信任宿主语义，no_effect/idempotent直接回pending；外部MCP由恢复模型综合原调用、服务与全部工具定义寻找查询路径。本轮已实现，未写退款/邮件等逐业务恢复适配。独立恢复模型可多次inspect，再决定use_result/retry/wait/ask/skip；恢复业务结论标为recovery_model并附真实证据，保留内置write_file的recovery_verified核对。原参数重试仍走正常审批。
+
+核对走同一个Runner/审批/执行器/沙盒，host_purpose=recovery_inspection限制为观察已有操作；缺少readOnlyHint也可审核，不能通过inspect重做原调用。current_step.recovery_probe保存核对调用自身的pending/inflight/done与父call，查询审批仍入DB，已保存结果恢复后复用，不混入主模型tool_call配对。外部查询自身结果未知则转人工，不递归重放。证据绑定原执行次数；重派发后旧证据不再输入恢复模型；wait后恢复必须新查状态。
+
+核心入口：internal/tool/semantics.go、internal/recovery/model.go（提示词）、internal/harness/recovery.go和recovery_context.go。已同步DESIGN、RECOVERY、简短面试笔记和恢复教程。全量Go race/vet、53 Python、Node、CLI/执行器通过（.work/recovery-mcp-full.log）；新增恢复中断/旧证据测试通过（recovery-mcp-final-targeted.log）。真实TokenHub恢复与审批模型自行找到合成MCP两级查询路径，确认结果无重复执行（recovery-mcp-live.log）；真实Docker中查询也只发生在执行器工作区（recovery-mcp-sandbox.log）。仅发送合成任务给模型，未发送用户仓库；未重复COS测试。
+
+用户随后授权最终review与提交：复核MCP声明不能绕过审批、核对调用跨中断恢复、真实证据与执行次数绑定、主模型消息配对，未发现新的阻断问题。提交前全量回归再次通过（.work/recovery-commit-review.log），真实Docker的MCP核对与原任务恢复均通过（recovery-commit-sandbox.log）。本次review未改变运行代码，未重复调用真实模型/COS。二进制已重建，现有8764进程未重启。提交仅包含本轮恢复和标签说明；DESIGN中其他上下文的完成判断讨论保留在工作区。
+
 ## 2026-11-08 最终 review 与提交验收
 
 用户已授权 review、修复、commit，并要求简短笔记及约十个面试追问。重点复核审批决定与恢复衔接、state/DB/COS 的保存顺序、执行器与沙盒边界。修复执行器重启换临时端口导致恢复签名不匹配，以及实例变化使已保存审批失联的问题：恢复/审批绑定稳定目标，单次派发仍绑定当前实例。新回归先复现失败，再验证已存结果不重跑、批准/拒绝/待审批保留、真实目标变化仍拦截。

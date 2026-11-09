@@ -36,6 +36,8 @@ MCP annotations 保留供审核模型参考，不能授予免审核资格；删�
 
 MCP 标准的可选 annotations 包括 readOnlyHint / destructiveHint / idempotentHint / openWorldHint，而非自定义 read/write 字段。全部原样提供给审批模型，连同完整参数、用户目标和执行环境交叉判断；声明只读不能覆盖删除参数。保留 effect 映射供页面展示；明确 destructiveHint=true 即使与只读标记矛盾也作为破坏性信息交模型判断。缺失标注不自动拒绝也不自动允许。该节替代前述纯 effect 自动执行的决策方式。实际模型调用仅用合成无敏感内容验证，供应商失败如实记录；不重启用户已有服务。
 
+2026-11-09 字段来源核对：ApprovalAuto/ApprovalReview 与 execution_semantics 是宿主自定义机制，不是 MCP 标准字段。当前 tools/list 导入读取标准 annotations、说明及输入输出 schema，不导入自定义 execution_semantics/semantics_note。外部 MCP 一律进入审批模型（已有用户决定优先）；恢复输入的可信语义固定为 unknown，原始 annotations 供恢复模型参考，不把 readOnlyHint/idempotentHint 直接转换为内置工具的可信恢复标签。无 annotations 仍可接入，依据其他信息审核和核对。
+
 ## 2026-11-07 MCP stdio 迁移（已实现；用户已授权）
 
 将宿主与插件之间的自定义请求/结果协议替换为标准 MCP JSON-RPC stdio。采用官方 Go SDK v1.6.0（本机已有缓存，Go 1.25），内置 Python 服务支持 2025-06-18 版本的 initialize、notifications/initialized、ping、tools/list、tools/call。只实现工具能力；resources/prompts/sampling 等可选能力不声明，不实现 HTTP 远端接入。协议方法名是 tools/list，不是 tool/list；提供 tools 能力才需要对应方法，MCP Server 不必都提供工具。
@@ -508,7 +510,17 @@ Review 确认：恢复和待执行调用的审批应绑定稳定的执行器身�
 
 state 保存完整模型消息、当前批次和参数、结果、计数、拒绝约束及环境签名。模型完整响应保存后才执行；call 变 inflight 原子保存成功才发请求；确定结果与对应 tool 消息一次保存，随后变 done；批次结束清空 current_step。每个保存边界更新 SQLite 的进度投影，不随流式 token 更新。events.jsonl 已取消持久化；恢复用 state，展示用新 run_id/游标。session_id 目前用于分组/查询，没有自动继承上个 task 的上下文。
 
-恢复先拿 task 文件锁，加载快照、核对执行目标/版本和 DB 取消决定，再处理当前批次。done 不重跑；pending 正常调度；inflight 进入独立模块。可信内置 no_effect 可以重新读取；其余交恢复模型提出只读核对。工具元信息 execution_semantics=no_effect/idempotent/non_idempotent/unknown 与审批字段独立，外部 MCP 声明只作不可信参考。当前确定性效果核对仅实现 write_file 全文件内容匹配；命令、edit_file、第三方业务等不能凭模型判断自动重放或伪造成功，无法确认时生成具体用户选择（承担重复风险重试/跳过但保留未知/保持暂停）。模型核对最多5轮，每调用持久记录上限10条，待人工时不重复分析。
+恢复先拿 task 文件锁，加载快照、核对执行目标/版本和 DB 取消决定，再处理当前批次。done 不重跑；pending 正常调度；inflight 进入独立模块。execution_semantics=no_effect/idempotent/non_idempotent/unknown 与审批字段独立。2026-11-09 用户确认本轮实现：内置语义由宿主维护，可直接信任；no_effect/idempotent 允许相同参数重新调度，non_idempotent/unknown 不直接重放。外部 MCP 无论自报何种标记，都交恢复模型综合分析原调用、输入输出schema、说明、annotations、服务信息、同服务全部工具及已取得的核对证据。模型动态发现查询路径，不新增退款/邮件等逐业务检查器。
+
+2026-11-09 对照公开框架的判断：持久化恢复与模型纠错应区分。LangGraph 的[容错文档](https://docs.langchain.com/oss/python/langgraph/fault-tolerance)明确将缺失确认视作未知、要求查询实际操作状态；模型适合修正可理解的工具/解析错误。[Temporal](https://docs.temporal.io/activity-execution)靠持久执行记录、超时和配置的重试策略推进。[Anthropic 的长任务实践](https://www.anthropic.com/research/effective-harnesses-for-long-running-agents)用进度文件、Git和实际测试帮助模型恢复工作理解，这不等于证明外部副作用是否已执行。不能把“模型判断任意调用能否安全重试”表述为这些框架提供的可靠性保证。
+
+本轮已确认的执行约束：恢复模型可提出 inspect/retry/use_result/wait/ask/skip。外部 inspect 必须经原审批模型结合“仅核对、不新增业务效果”的目的审核，随后走正常参数校验、权限和沙盒；不靠工具名包含query或自报readOnlyHint直接放行，也不允许通过inspect重做原调用。查询本身的pending/inflight/done保存在当前step的独立recovery_probe，审批仍先入DB；结果成为原call的核对证据，不混入主模型的tool_call配对。查询结果未知不能静默重放外部查询，转人工处理。
+
+恢复结论不再局限于文件：use_result必须引用本次或已持久保存的真实成功查询证据，说明与原操作的关联及成功/失败结论；Runtime保存原证据和标注为模型判断的恢复结果，不伪造原返回。retry须明确无副作用、可安全重复或原调用确未执行的依据；“确未执行”必须有查询证据，查无记录本身不足。证据绑定原调用的执行尝试次数，重新派发后不能继续用派发前的旧查询证明结果。重试使用原参数并经过既有审批。wait保留inflight，恢复后先取得新查询，不能反复使用旧的“运行中”记录；ask/skip转用户选择。无证据、模型异常或预算用尽转人工；模型判断不能提供任意外部系统的确定性保证。内置write_file精确内容核对保留为小范围确定性校验。模型每次最多5轮、每个调用累计10条恢复记录，既有人工请求优先。
+
+2026-11-09 实施与实测：以上流程已实现。全量Go race/vet、53 Python、Node、CLI/执行器回归通过；新增核对审批中断/结果落盘恢复、未知外部查询不重放、跨执行次数旧证据拒绝、等待后重新查询测试。真实TokenHub恢复/审批模型自行发现合成MCP的两级查询路径，确认结果且不重做原操作；真实Docker也验证查询在执行器工作区完成。日志 .work/recovery-mcp-full.log、recovery-mcp-final-targeted.log、recovery-mcp-live.log、recovery-mcp-sandbox.log。二进制已重建，现有8764进程未重启；本轮未重复COS测试，未新增按业务硬编码的检查器。
+
+提交前review：未发现新的阻断问题；全量回归再次通过（.work/recovery-commit-review.log），真实Docker中的MCP核对及原任务恢复通过（recovery-commit-sandbox.log）。未改变运行代码或扩大恢复信任范围。
 
 COS 使用独立前缀 manus-project3-runtime/v1，安装目录摘要用于隔离，下面按 tasks/<id>/state.json 固定路径覆盖。归档冻结字节，先在 DB 登记上传版本/摘要，再上传，成功才记 archived；下载比对 revision/hash。本地快照丢失而云端落后时阻断恢复。上传失败保留本地；Web 定期重试已停止任务，可手动 archive。普通 PUT 是全量上传；本轮不需要版本控制，也没有 APPEND 日志。读取任务列表不能改写快照，只有持锁恢复者可安装下载文件。
 

@@ -10,7 +10,7 @@
 | taskstate | 完整任务快照、原子文件保存、协议恢复校验 | state.go |
 | taskdb | SQLite会话/任务元信息、归属及用户决定 | db.go |
 | archive | 固定对象的COS归档与下载 | cos.go |
-| recovery | 独立恢复模型的输入/动作协议 | model.go |
+| recovery | 独立恢复模型的输入/动作协议与通用核对提示词 | model.go |
 | approval | 独立审核模型、allow/deny/ask决定、人工审批请求与参数指纹 | reviewer.go、decision.go |
 | mcp | stdio MCP握手、发现、调用、输出校验和进程连接清理 | client.go |
 | tool | 工具/调用/结果契约，JSON校验、内置工具定义 | types.go、definitions.go、file_definitions.go、schema.go |
@@ -56,4 +56,4 @@ MCP初始化失败会让本次发现失败，不回退宿主。需要额外网�
 
 详细参数、实际Docker命令和有效期规则见 [SANDBOX.md](../outputs/SANDBOX.md)。
 
-普通命令/文件工具在常驻容器内由独立worker执行，`sandbox/supervisor.go`通过控制socket停止当前调用，`reaper_linux.go`收养并清理脱离进程组的后代；额外权限/MCP仍独立容器。Web多任务入口在`webapp/tasks.go`，审批/输出/取消各归自己的run，前端可切换活动任务。任务持久化已接入taskstate/taskdb/archive，恢复编排在harness/recovery.go；完整流程与实际边界见outputs/RECOVERY.md。
+普通命令/文件工具在常驻容器内由独立worker执行，`sandbox/supervisor.go`通过控制socket停止当前调用，`reaper_linux.go`收养并清理脱离进程组的后代；额外权限/MCP仍独立容器。Web多任务入口在`webapp/tasks.go`，审批/输出/取消各归自己的run，前端可切换活动任务。任务持久化已接入taskstate/taskdb/archive，恢复编排在harness/recovery.go；恢复模型输入、真实证据和持久核对调用在harness/recovery_context.go，复用Runner的审批与执行。完整流程与实际边界见outputs/RECOVERY.md。

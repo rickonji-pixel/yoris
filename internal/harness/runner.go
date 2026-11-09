@@ -35,6 +35,7 @@ type Runner struct {
 	peers           map[string]*mcpPeer
 	builtins        map[string]builtinTool
 	checkpoint      *TaskStore
+	reviewPurpose   string // host-only recovery inspection constraint
 	Reviewer        ReviewFunc
 	Goal            string
 	StepID          int // 当前 task 内的模型 step；直接调用工具时为 0。
@@ -205,7 +206,7 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 		var reviewCopy Invocation
 		_ = DecodeStrict(payload, &reviewCopy)
 		environment := r.executionContext(invocation, b, native != nil || peer != nil && peer.remote != nil)
-		decision = r.Reviewer(ctx, ReviewInput{Execution: environment, Goal: r.Goal, Tool: name, Description: b.Tool.Description, Arguments: reviewCopy.Arguments, Effect: b.Tool.Effect, Annotations: b.Tool.Annotations, Workspace: invocation.Workspace, Config: approvalConfig(invocation.Config)})
+		decision = r.Reviewer(ctx, ReviewInput{Purpose: r.reviewPurpose, Execution: environment, Goal: r.Goal, Tool: name, Description: b.Tool.Description, Arguments: reviewCopy.Arguments, Effect: b.Tool.Effect, Annotations: b.Tool.Annotations, Workspace: invocation.Workspace, Config: approvalConfig(invocation.Config)})
 	}
 	if decision.Action != Allow && decision.Action != Ask && decision.Action != Deny {
 		decision = Decision{Action: Ask, Source: "fallback", Reason: "审批决定无效，需要人工确认"}

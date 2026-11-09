@@ -128,6 +128,11 @@ func (t *TaskStore) Save() error {
 					}
 				}
 			}
+			if p := t.State.CurrentStep.RecoveryProbe; p != nil && p.Call.Status == "done" {
+				if e := t.DB.CompleteApprovals(t.State.ID, t.State.CurrentStep.Number, p.Call.ID); e != nil {
+					return e
+				}
+			}
 		}
 	}
 	return nil
@@ -245,6 +250,9 @@ func ResolveTask(s *Store, id, key string, result Response) error {
 		return e
 	}
 	defer t.Close()
+	if t.State.CurrentStep != nil && t.State.CurrentStep.RecoveryProbe != nil {
+		return fmt.Errorf("a recovery inspection is pending; resume it before resolving the original call")
+	}
 	_, callID, ok := strings.Cut(key, ":")
 	if !ok {
 		callID = key
@@ -293,6 +301,9 @@ func (t *TaskStore) CompleteCall(id string, r Response) {
 	if c != nil {
 		c.Status = "done"
 		c.Result = &r
+	}
+	if t.State.CurrentStep != nil && t.State.CurrentStep.RecoveryProbe != nil && t.State.CurrentStep.RecoveryProbe.Call.ID == id {
+		return // observations belong to recovery evidence, not main-model tool replies
 	}
 	t.State.Calls++
 	if r.OK {

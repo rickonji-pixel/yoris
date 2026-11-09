@@ -277,6 +277,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr err
 				if disk.State.Blocked() {
 					disk.State.PauseReason = "recovery_required"
 				}
+				if strings.Contains(runErr.Error(), "RECOVERY_WAIT:") {
+					disk.State.PauseReason = "recovery_wait"
+				}
 				disk.State.Error = runErr.Error()
 			} else {
 				disk.State.Status = "completed"

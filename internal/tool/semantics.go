@@ -7,6 +7,8 @@ func BuiltinSemantics(name string) string {
 		return "no_effect"
 	case "write_file", "edit_file", "mkdir":
 		return "non_idempotent"
+	case "stop_command":
+		return "idempotent" // repeating stop for the same job cannot create another job
 	default:
 		return "unknown"
 	}

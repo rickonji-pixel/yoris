@@ -49,10 +49,17 @@ type Call struct {
 	Recovery   []json.RawMessage `json:"recovery,omitempty"`
 }
 type Step struct {
-	Number         int    `json:"number"`
-	Phase          string `json:"phase"`
-	AssistantIndex int    `json:"assistant_message_index"`
-	Calls          []Call `json:"calls,omitempty"`
+	Number         int            `json:"number"`
+	Phase          string         `json:"phase"`
+	AssistantIndex int            `json:"assistant_message_index"`
+	Calls          []Call         `json:"calls,omitempty"`
+	RecoveryProbe  *RecoveryProbe `json:"recovery_probe,omitempty"`
+}
+
+// One observation at a time, journaled separately from the original model batch.
+type RecoveryProbe struct {
+	ParentCallID string `json:"parent_call_id"`
+	Call         Call   `json:"call"`
 }
 type State struct {
 	Version        int             `json:"schema_version"`
@@ -81,6 +88,9 @@ func (s *State) Call(id string) *Call {
 			if s.CurrentStep.Calls[i].ID == id {
 				return &s.CurrentStep.Calls[i]
 			}
+		}
+		if p := s.CurrentStep.RecoveryProbe; p != nil && p.Call.ID == id {
+			return &p.Call
 		}
 	}
 	return nil
@@ -144,6 +154,15 @@ func Decode(b []byte, id string) (State, error) {
 				}
 			default:
 				return s, fmt.Errorf("invalid call status")
+			}
+		}
+		if p := step.RecoveryProbe; p != nil {
+			parent := s.Call(p.ParentCallID)
+			if p.Call.ID == "" || seen[p.Call.ID] || parent == nil || parent.Status != "inflight" || p.ParentCallID == p.Call.ID || !json.Valid(p.Call.Arguments) {
+				return s, fmt.Errorf("invalid recovery probe binding")
+			}
+			if p.Call.Status != "pending" && p.Call.Status != "inflight" && p.Call.Status != "done" || p.Call.Status == "done" && p.Call.Result == nil {
+				return s, fmt.Errorf("invalid recovery probe state")
 			}
 		}
 	}

@@ -1,6 +1,6 @@
 # 任务持久化与恢复
 
-2026-11-08：本轮已实现 SQLite 控制信息、本地完整快照、COS 归档及模型辅助恢复，接入现有独立执行器和 Docker 沙盒。下面描述当前代码；旧 Journal/Pending/NextTool 结构已移除。
+2026-11-09：已实现 SQLite 控制信息、本地完整快照、COS 归档及模型辅助恢复，并接入独立执行器和 Docker 沙盒。本次补齐可信内置语义分流、外部 MCP 动态核对及核对过程自身的恢复。旧 Journal/Pending/NextTool 结构已移除。
 
 ## 数据放在哪里
 
@@ -51,10 +51,15 @@ Messages 保留完整 assistant（包括 reasoning、reasoning_content 和 reaso
 inflight 的具体处理：
 
 1. 先读 DB 中用户已提交的恢复选择。retry 把原调用改回 pending；skip 写入明确的 SKIPPED_UNKNOWN，不冒充成功；不选择就保持暂停。
-2. 宿主明确声明 no_effect 的内置工具可以重新读取。MCP 自报只读不能走这条自动通道。
-3. 其余调用交独立恢复模型，输入目标、工具说明、冻结参数、语义来源、MCP 声明及核对证据。它可以选择只读检查；实际核对仍经过同一个 Runner、审批和沙盒路径，禁止 shell 或额外授权。
-4. 当前确定性核对适配只覆盖内置 write_file：读取相同路径的完整内容，与原参数逐字节匹配，才生成标记 recovery_verified 的结果。它表达“当前文件满足目标”，不伪造原请求返回。
-5. shell、edit_file、第三方 MCP、资金或发送操作等，若没有可靠核对适配，不因模型说“可以重试”而自动执行。模型的建议和理由交给用户选择“重新执行（可能重复）”或“跳过（结果仍未知）”。选择后继续任务，仍经过原有工具校验与审批。
+2. 内置工具按宿主维护的 execution_semantics 分流：no_effect（读文件等）和 idempotent（停止同一命令）直接改回 pending，无需恢复模型；non_idempotent/unknown 不直接重放。MCP 自报只读或幂等不能走这条自动通道。
+3. 其余调用交独立恢复模型。输入包括原任务、原工具完整定义、冻结参数/调用、执行环境、服务信息、全部可用工具的说明/输入输出 schema/声明及真实核对证据。同服务工具优先排列。模型自己寻找查询路径，可用一次查询得到的编号继续查询；Runtime 不硬编码退款、邮件等业务流程。
+4. inspect 仍经过同一个 Runner、独立审批和沙盒。审批明确只允许观察已有操作，不能因为原任务授权了退款就放行一次新退款。内置核对工具限定为 no_effect；外部缺少只读标记的查询工具也可提出，但必须审核。禁止把原调用原参数包装成 inspect。
+5. use_result 必须引用真实成功查询的证据编号、解释与原操作的关联，并给出 succeeded/failed。Runtime 检查证据存在且结果已知，业务含义由模型判断；保存 recovery_model 结果和原始证据，不伪造原回包。内置 write_file 仍保留同路径、同权限、完整内容匹配的确定性校验，记为 recovery_verified。
+6. retry 必须说明依据：无副作用、同一请求可安全重复，或证据证明原请求确未执行且不会稍后生效。最后一类必须有真实查询证据；查无记录本身不足。重试保持原参数，仍经过原有审批。wait 有查询依据才暂停等待再次核对；ask/skip、证据不足、模型异常或预算耗尽转人工。模型对外部业务的判断不等于任意工具的确定性保证。
+
+核对调用也先保存意图、再保存结果：current_step.recovery_probe 单独记录一条 pending/inflight/done 调用及所属原 call，审批决定仍写 DB。结果归入原 call 的 recovery 证据，不冒充主模型发出的 tool_call。已落盘的查询结果在恢复后复用；外部核对调用自己变成 inflight 时，保留未知并转人工，不无限递归或静默重放。可信内置 no_effect 核对可以重新读取。旧 v2 快照没有 recovery_probe 仍兼容。
+
+证据绑定原调用的执行次数：第二次派发后再次中断，第一次派发后的旧查询不再作为这次结果的依据。wait 后恢复也必须先重新查询，不能一直沿用旧的“运行中”记录。历史记录仍留在 state 供排查；恢复模型只接收当前执行尝试的证据。
 
 恢复模型每次最多 5 轮；每个调用最多保留 10 条计划/核对记录，跨恢复累计限制。已有待人工请求时不重复运行恢复分析。所有模型使用同一配置的 TokenHub 服务。execution_semantics 独立于 ApprovalMode：前者描述重复执行语义，后者决定是否先审核。
 
@@ -92,7 +97,7 @@ inflight 的具体处理：
 
 - 状态/原子文件：internal/taskstate/state.go；DB：internal/taskdb/db.go。
 - 编排与保存：internal/harness/agent.go、runner.go、checkpoint.go。
-- 恢复动作与核对：internal/harness/recovery.go；模型协议：internal/recovery/model.go。
+- 恢复动作：internal/harness/recovery.go；输入/证据/持久核对：recovery_context.go；模型协议和提示词：internal/recovery/model.go。
 - 云端：internal/archive/cos.go；页面/API：internal/webapp/saved_tasks.go、tasks.go。
 
 已通过：实际子进程在写入后崩溃/结果保存后崩溃；已提交人工批准/拒绝后崩溃；陈旧/损坏归档拒绝；上传成功但响应丢失；本地缺失后的恢复；跨恢复取消；真实 Chrome 恢复选择写入 SQLite。真实 Docker 验证了文件调用完成、模型中断、重建 Runner 后恢复上下文且不重复写入。
@@ -102,3 +107,7 @@ inflight 的具体处理：
 日志：.work/runtime-final.log（Go race/vet、53 Python、Node、CLI及执行器）；runtime-release-tests.log 与 runtime-protocol-tests.log；runtime-sandbox.log 与 runtime-sandbox-recovery.log；runtime-ui.log；runtime-live.log。容量/并发压力、跨机器部署、整机故障及旧任务自动迁移未验收。
 
 最终 review 新增执行器换端口/实例后的恢复回归，覆盖已存结果不重放、已批准/已拒绝/待审批请求保留；修改前复现失败，修改后通过。最终代码再次通过全量本地回归及真实容器回归，日志 review-restart-before.log、review-restart-after.log、review-full.log、review-sandbox.log。
+
+2026-11-09 本次验收：全量 Go race/vet、53 Python、Node、CLI/执行器回归通过（.work/recovery-mcp-full.log）。新增测试覆盖多次 MCP 查询后确认成功/失败、按证据重试/等待、拒绝核对、伪造证据、可信语义分流，以及核对待审批/已批准/结果已存时中断后恢复、未知外部核对不重放。真实 TokenHub 恢复模型和审批模型自行选择合成 MCP 的两级查询路径，没有重复原操作（recovery-mcp-live.log）；真实 Docker 中同一链路也通过，查询只在执行器工作区产生记录（recovery-mcp-sandbox.log）。未重启现有 8764 服务，本轮未重复 COS 验收。
+
+定向验收：`go test -race ./internal/harness -run 'TestRecovery(MCP|Builtin|Probe|UnknownExternal)' -count=1`。真实模型（合成业务、会调用配置服务）：`HARNESS_CONFIG="$PWD/config/service.local.json" HARNESS_RECOVERY_LIVE=1 go test ./internal/harness -run '^TestLiveRecoveryMCPQueries$' -count=1 -v`。真实容器新增用例已加入 `scripts/test-sandbox.sh` 的匹配范围。
