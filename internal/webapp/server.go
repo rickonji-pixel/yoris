@@ -20,8 +20,10 @@ import (
 	"sync"
 	"time"
 
-	"localharness/internal/harness"
-	"localharness/internal/modelconfig"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/harness"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/liveevents"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/modelconfig"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
 )
 
 //go:embed static
@@ -40,8 +42,20 @@ type Config struct {
 	Timeout            time.Duration
 }
 
+func (c Config) modelName() string {
+	if c.Client == nil {
+		return ""
+	}
+	if c.Client.Model == "" {
+		return harness.DefaultModel
+	}
+	return c.Client.Model
+}
+
 // Server 持有本地 HTTP 状态：token 每次启动随机生成，runs/previews 只在内存中。
 type Server struct {
+	db         *taskdb.DB
+	live       *liveevents.Store
 	config     Config
 	ctx        context.Context
 	token      string
@@ -91,7 +105,19 @@ func New(ctx context.Context, c Config) (*Server, error) {
 	if c.MaxTurns < 1 || c.MaxCalls < 1 || c.Timeout < 0 {
 		return nil, fmt.Errorf("positive budgets required")
 	}
-	return &Server{config: c, ctx: ctx, token: randomID(), runs: map[string]*run{}, previews: map[string]preview{}, checkSlots: make(chan struct{}, 3)}, nil
+	db, err := taskdb.Open(c.Store.Home)
+	if err != nil {
+		return nil, err
+	}
+	var live *liveevents.Store
+	if db.IsMySQL() {
+		live, err = liveevents.Open()
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+	return &Server{db: db, live: live, config: c, ctx: ctx, token: randomID(), runs: map[string]*run{}, previews: map[string]preview{}, checkSlots: make(chan struct{}, 3)}, nil
 }
 
 // Serve 启动监听直到 ctx 取消；关闭顺序是“先取消 run，再关闭 HTTP”，避免 handler 卡在审批上。
@@ -102,24 +128,26 @@ func Serve(ctx context.Context, c Config) error {
 	}
 
 	defer app.Close()
-	archiveCtx, stopArchive := context.WithCancel(ctx)
-	archiveDone := make(chan struct{})
-	go func() {
-		defer close(archiveDone)
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-archiveCtx.Done():
-				return
-			case <-ticker.C:
-				if e := harness.RetryArchives(archiveCtx, c.Store); e != nil && archiveCtx.Err() == nil {
-					fmt.Fprintln(os.Stderr, "Archive retry:", e)
+	if !app.db.IsMySQL() {
+		archiveCtx, stopArchive := context.WithCancel(ctx)
+		archiveDone := make(chan struct{})
+		go func() {
+			defer close(archiveDone)
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-archiveCtx.Done():
+					return
+				case <-ticker.C:
+					if e := harness.RetryArchives(archiveCtx, c.Store); e != nil && archiveCtx.Err() == nil {
+						fmt.Fprintln(os.Stderr, "Archive retry:", e)
+					}
 				}
 			}
-		}
-	}()
-	defer func() { stopArchive(); <-archiveDone }()
+		}()
+		defer func() { stopArchive(); <-archiveDone }()
+	}
 
 	if os.Getenv("HARNESS_EXECUTOR_URL") != "" {
 		runner := &harness.Runner{Store: c.Store}
@@ -148,7 +176,7 @@ func Serve(ctx context.Context, c Config) error {
 		_ = server.Shutdown(stop)
 	}()
 
-	fmt.Fprintf(os.Stderr, "Local web: http://%s\nModel: %s (configured=%t); execution mode follows configured executor; see executor startup log.\n", app.config.Address, harness.DefaultModel, c.Client != nil)
+	fmt.Fprintf(os.Stderr, "Local web: http://%s\nModel: %s (configured=%t); execution mode follows configured executor; see executor startup log.\n", app.config.Address, c.modelName(), c.Client != nil)
 	err = server.Serve(listener)
 	if err == http.ErrServerClosed {
 		return nil
@@ -180,7 +208,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !method(w, r, http.MethodGet) {
 			return
 		}
-		reply(w, 200, map[string]any{"token": s.token, "workspace": s.config.Store.Workspace, "model": harness.DefaultModel, "model_ready": s.config.Client != nil, "model_error": s.config.ModelError, "max_turns": s.config.MaxTurns, "max_calls": s.config.MaxCalls, "timeout": s.config.Timeout.String()})
+		reply(w, 200, map[string]any{"token": s.token, "workspace": s.config.Store.Workspace, "model": s.config.modelName(), "model_ready": s.config.Client != nil, "queued_workers": s.db.IsMySQL(), "model_error": s.config.ModelError, "max_turns": s.config.MaxTurns, "max_calls": s.config.MaxCalls, "timeout": s.config.Timeout.String()})
 		return
 	}
 
@@ -267,6 +295,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.installPreview(w, r)
 		case "/api/task-controls":
 			s.taskControls(w, r)
+		case "/api/projects":
+			s.projects(w, r)
 		case "/api/sessions":
 			s.sessions(w, r)
 		case "/api/drain":
@@ -294,7 +324,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/manus-routes.json" {
-		reply(w, 200, map[string]any{"routes": []any{map[string]string{"path": "/", "title": "Local Plugin Agent Harness"}}})
+		reply(w, 200, map[string]any{"routes": []any{map[string]string{"path": "/", "title": "yoris"}}})
 		return
 	}
 	if r.URL.Path == "/" || r.URL.Path == "/mcp" {
@@ -384,6 +414,8 @@ func (s *Server) Close() {
 		_ = os.RemoveAll(p.dir)
 	}
 	s.previews = map[string]preview{}
+	s.live.Close()
+	s.db.Close()
 }
 
 // ModelFromEnv uses the same provider configuration as CLI and approval.

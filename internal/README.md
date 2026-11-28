@@ -7,8 +7,9 @@
 | harness | Agent循环、Runner审批/调用编排、检查点、插件注册、执行器客户端 | agent.go、runner.go、mcp_runtime.go、executor_client.go |
 | sandbox | 执行器HTTP服务、容器创建/销毁、权限挂载、出口代理、文件/命令和MCP运行 | server.go、manager.go、files.go、mcp_http.go、worker.go、proxy.go |
 | serviceconfig / modelconfig | 服务JSON配置及主模型/审批/恢复统一模型配置 | config.go |
-| taskstate | 完整任务快照、原子文件保存、协议恢复校验 | state.go |
-| taskdb | SQLite会话/任务元信息、归属及用户决定 | db.go |
+| contextmgr | 输入预算、完整 step 分组、摘要和压后上下文 | context.go |
+| taskstate | 活动任务快照、记忆/历史引用、原子文件保存、协议恢复校验 | state.go、context.go |
+| taskdb | 项目、会话、任务及用户决定；MySQL 模式下另存运行记录、恢复检查点和历史索引 | projects.go、schema.go、runtime_mysql.go |
 | archive | 固定对象的COS归档与下载 | cos.go |
 | recovery | 独立恢复模型的输入/动作协议与通用核对提示词 | model.go |
 | approval | 独立审核模型、allow/deny/ask决定、人工审批请求与参数指纹 | reviewer.go、decision.go |
@@ -57,3 +58,9 @@ MCP初始化失败会让本次发现失败，不回退宿主。需要额外网�
 详细参数、实际Docker命令和有效期规则见 [SANDBOX.md](../outputs/SANDBOX.md)。
 
 普通命令/文件工具在常驻容器内由独立worker执行，`sandbox/supervisor.go`通过控制socket停止当前调用，`reaper_linux.go`收养并清理脱离进程组的后代；额外权限/MCP仍独立容器。Web多任务入口在`webapp/tasks.go`，审批/输出/取消各归自己的run，前端可切换活动任务。任务持久化已接入taskstate/taskdb/archive，恢复编排在harness/recovery.go；恢复模型输入、真实证据和持久核对调用在harness/recovery_context.go，复用Runner的审批与执行。完整流程与实际边界见outputs/RECOVERY.md。
+
+
+### 项目、会话、任务和 MySQL
+
+- 提交与归属见 `taskdb/projects.go`，持久化表结构见 `taskdb/schema.go` 和 `taskdb/runtime_mysql.go`。Web 使用 `webapp/hierarchy.go`、`tasks.go` 和 `saved_tasks.go`。
+- 同会话下一轮选择前文见 `harness/session_history.go`；新会话的项目历史检索见 `harness/task_tools.go` 和 `taskdb/project_history.go`。恢复入口仍是 `harness/checkpoint.go`。

@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	toolspec "localharness/internal/tool"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 const maxModelResponseBytes = 4 * 1024 * 1024
@@ -31,6 +31,7 @@ type streamDelta struct {
 }
 
 type streamChunk struct {
+	Usage   *ModelUsage `json:"usage"`
 	Choices []struct {
 		Index        int         `json:"index"`
 		Delta        streamDelta `json:"delta"`
@@ -42,6 +43,9 @@ type streamChunk struct {
 // readCompletionStream 读取 SSE（服务端事件流），只向展示层发正文。
 // 收到正常 finish_reason 和 [DONE] 后才返回可用于下一 step 的完整消息。
 func readCompletionStream(body io.Reader, onText func(string)) (Message, error) {
+	return readCompletionStreamUsage(body, onText, nil)
+}
+func readCompletionStreamUsage(body io.Reader, onText func(string), onUsage func(ModelUsage)) (Message, error) {
 	limited := &io.LimitedReader{R: body, N: maxModelResponseBytes + 1}
 	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 4096), maxModelResponseBytes+1)
@@ -106,6 +110,9 @@ func readCompletionStream(body io.Reader, onText func(string)) (Message, error) 
 		}
 		if chunk.Error != nil {
 			return Message{}, fmt.Errorf("OpenRouter: %s", toolspec.Preview(chunk.Error.Message, 500))
+		}
+		if chunk.Usage != nil && onUsage != nil {
+			onUsage(*chunk.Usage)
 		}
 		// usage 统计帧可以没有 choices；OpenRouter 也可能重复发送同一 finish_reason。
 		for _, choice := range chunk.Choices {

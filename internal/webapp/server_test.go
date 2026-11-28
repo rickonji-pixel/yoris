@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"localharness/internal/harness"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/harness"
 )
 
 func fixture(t *testing.T) *Server {

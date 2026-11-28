@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"localharness/internal/recovery"
-	"localharness/internal/taskstate"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/recovery"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
 func TestRecoveryProbeResumeKeepsApprovalAndSavedResult(t *testing.T) {
@@ -197,5 +197,17 @@ func TestRecoveryMCPWaitRefreshesStatus(t *testing.T) {
 				t.Fatal("reused stale waiting state", e)
 			}
 		})
+	}
+}
+
+func TestRecoveryInputRetainsEvidenceLookupID(t *testing.T) {
+	call := taskstate.Call{
+		ID: "c", Tool: "builtin__write_file", Arguments: json.RawMessage(`{}`), Attempts: 1,
+		Recovery: []json.RawMessage{json.RawMessage(`{"id":"e1","original_attempt":1,"tool":"lookup","arguments":{"id":9007199254740993},"result":{"ok":true}}`)},
+	}
+	a := Agent{Runner: &Runner{}}
+	in := a.recoveryInput(&TaskStore{}, &call, Binding{PluginID: builtinID, Tool: Tool{Name: "write_file"}}, nil)
+	if len(in.Evidence) != 1 || in.Evidence[0].Arguments["id"] != json.Number("9007199254740993") {
+		t.Fatal(in.Evidence)
 	}
 }

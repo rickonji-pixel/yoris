@@ -1,155 +1,188 @@
-// Package taskdb owns the control plane; messages and tool details stay in state.json.
+// Package taskdb owns project, session, task and execution records.
 package taskdb
 
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"localharness/internal/taskstate"
-	_ "modernc.org/sqlite"
-	"os"
-	"path/filepath"
 	"time"
+
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
-type DB struct{ *sql.DB }
+func now() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z") }
 
-func Open(home string) (*DB, error) {
-	if e := os.MkdirAll(home, 0700); e != nil {
-		return nil, e
+var ErrDispatchCancelled = errors.New("task cancelled before tool dispatch")
+var ErrCompletionCancelled = errors.New("task cancelled before final answer was committed")
+
+// The caller holds the task row (MySQL) or the write transaction (SQLite).
+func checkCancellation(tx *sql.Tx, taskID string, onCancel error) error {
+	var cancelled bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM control_requests WHERE task_id=? AND kind='cancel' AND decision='cancel')`, taskID).Scan(&cancelled); err != nil {
+		return err
 	}
-	db, e := sql.Open("sqlite", filepath.Join(home, "runtime.sqlite"))
-	if e != nil {
-		return nil, e
+	if cancelled {
+		return onCancel
 	}
-	db.SetMaxOpenConns(1)
-	_, e = db.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
- CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,title TEXT NOT NULL,created_at TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,goal TEXT NOT NULL,status TEXT NOT NULL,pause_reason TEXT NOT NULL DEFAULT '',step INTEGER NOT NULL DEFAULT 0,phase TEXT NOT NULL DEFAULT '',owner TEXT NOT NULL DEFAULT '',reported_revision INTEGER NOT NULL DEFAULT 0,archive_key TEXT NOT NULL DEFAULT '',archived_revision INTEGER NOT NULL DEFAULT 0,archive_hash TEXT NOT NULL DEFAULT '',archive_status TEXT NOT NULL DEFAULT 'local',upload_revision INTEGER NOT NULL DEFAULT 0,upload_hash TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS control_requests(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,kind TEXT NOT NULL,binding TEXT NOT NULL,step_no INTEGER NOT NULL DEFAULT 0,payload TEXT NOT NULL,decision TEXT NOT NULL DEFAULT '',applied INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL);
- CREATE INDEX IF NOT EXISTS control_task ON control_requests(task_id,kind,applied);
- CREATE INDEX IF NOT EXISTS tasks_session ON tasks(session_id,updated_at);`)
-	if e != nil {
-		db.Close()
-		return nil, e
-	}
-	rows, e := db.Query(`PRAGMA table_info(control_requests)`)
-	if e != nil {
-		db.Close()
-		return nil, e
-	}
-	found := false
-	for rows.Next() {
-		var cid, nn, pk int
-		var name, typ string
-		var def any
-		if e = rows.Scan(&cid, &name, &typ, &nn, &def, &pk); e != nil {
-			rows.Close()
-			db.Close()
-			return nil, e
-		}
-		if name == "step_no" {
-			found = true
-		}
-	}
-	rows.Close()
-	if !found {
-		if _, e = db.Exec(`ALTER TABLE control_requests ADD COLUMN step_no INTEGER NOT NULL DEFAULT 0`); e != nil {
-			db.Close()
-			return nil, e
-		}
-	}
-	return &DB{db}, nil
+	return nil
 }
-func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 
-// Claim is called only while holding the local task's OS file lock. A dead process releases that lock.
-func (d *DB) Claim(s taskstate.State, owner string) error {
-	tx, e := d.Begin()
-	if e != nil {
-		return e
+func (d *DB) Project(s taskstate.State, owner string) error {
+	return d.ProjectWithCheckpoint(&s, owner, nil, false)
+}
+
+// ProjectWithCheckpoint validates a resumed turn before updating its local file.
+// SQLite's write lock spans the local rename and the projection, so a competing
+// submit cannot enter the session in between those operations.
+func (d *DB) ProjectWithCheckpoint(s *taskstate.State, owner string, persist func() error, dispatch bool) error {
+	if d.mysql {
+		return errors.New("use SaveRuntime to commit MySQL task progress and its checkpoint together")
+	}
+	tx, err := d.beginAdmission()
+	if err != nil {
+		return err
 	}
 	defer tx.Rollback()
-	title := s.Goal
-	if len([]rune(title)) > 100 {
-		title = string([]rune(title)[:100])
+	if err = d.checkTransition(tx, *s); err != nil {
+		return err
 	}
-	if _, e = tx.Exec(`INSERT OR IGNORE INTO sessions VALUES(?,?,?)`, s.SessionID, title, now()); e != nil {
-		return e
+	if persist != nil {
+		var current int
+		if err = tx.QueryRow("SELECT 1 FROM tasks WHERE id=? AND session_id=? AND owner=? AND reported_revision<=?", s.ID, s.SessionID, owner, s.Revision).Scan(&current); err != nil {
+			return err
+		}
+		if dispatch {
+			if err = checkCancellation(tx, s.ID, ErrDispatchCancelled); err != nil {
+				return err
+			}
+		}
+		if err = persist(); err != nil {
+			return err
+		}
 	}
-	if _, e = tx.Exec(`INSERT OR IGNORE INTO tasks(id,session_id,goal,status,updated_at) VALUES(?,?,?,?,?)`, s.ID, s.SessionID, s.Goal, s.Status, now()); e != nil {
-		return e
-	}
-	if _, e = tx.Exec(`UPDATE tasks SET owner=? WHERE id=?`, owner, s.ID); e != nil {
-		return e
-	}
-	return tx.Commit()
-}
-func (d *DB) Project(s taskstate.State, owner string) error {
 	step, phase := s.CompletedSteps, ""
 	if s.CurrentStep != nil {
 		step = s.CurrentStep.Number
 		phase = s.CurrentStep.Phase
 	}
-	r, e := d.Exec(`UPDATE tasks SET goal=?,status=?,pause_reason=?,step=?,phase=?,archive_status=CASE WHEN reported_revision<? THEN 'local' ELSE archive_status END,reported_revision=?,error=?,updated_at=? WHERE id=? AND owner=? AND reported_revision<=?`, s.Goal, s.Status, s.PauseReason, step, phase, s.Revision, s.Revision, s.Error, now(), s.ID, owner, s.Revision)
+	r, e := tx.Exec(`UPDATE tasks SET goal=?,status=?,pause_reason=?,step=?,phase=?,archive_status=CASE WHEN reported_revision<? THEN 'local' ELSE archive_status END,reported_revision=?,error=?,updated_at=? WHERE id=? AND owner=? AND reported_revision<=?`, s.Goal, s.Status, s.PauseReason, step, phase, s.Revision, s.Revision, s.Error, now(), s.ID, owner, s.Revision)
 	if e != nil {
 		return e
 	}
-	n, _ := r.RowsAffected()
+	n, e := r.RowsAffected()
+	if e != nil {
+		return e
+	}
 	if n != 1 {
 		return fmt.Errorf("task ownership or revision changed")
 	}
-	return nil
+	return tx.Commit()
 }
-func (d *DB) Release(id, owner string) {
-	d.Exec(`UPDATE tasks SET owner='' WHERE id=? AND owner=?`, id, owner)
+
+// Release also resolves a cancellation that arrived after the last paused save.
+func (d *DB) Release(id, owner string) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	release := "UPDATE tasks SET owner='' WHERE id=? AND owner=?"
+	if d.mysql {
+		release = "UPDATE tasks SET owner='',lease_until=IF(lease_epoch>0 AND status='running',UTC_TIMESTAMP(6),NULL) WHERE id=? AND owner=?"
+	}
+	if _, err = tx.Exec(release, id, owner); err != nil {
+		return err
+	}
+	var cancelled int
+	if err = tx.QueryRow(`SELECT COUNT(*) FROM control_requests WHERE task_id=? AND kind='cancel' AND decision='cancel'`, id).Scan(&cancelled); err != nil {
+		return err
+	}
+	if cancelled != 0 {
+		if _, err = d.finishIdle(tx, id, "cancelled", "", true); err != nil {
+			return err
+		}
+	}
+	if d.mysql {
+		if err = wakeReady(tx, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 type Task struct {
-	ID               string `json:"id"`
-	SessionID        string `json:"session_id"`
-	Goal             string `json:"goal"`
-	Status           string `json:"status"`
-	PauseReason      string `json:"pause_reason"`
-	Step             int    `json:"step"`
-	Phase            string `json:"phase"`
-	Owner            string `json:"owner"`
-	Revision         int64  `json:"revision"`
+	*SQLiteArchive
+	ID          string `json:"id"`
+	ProjectID   string `json:"project_id"`
+	Created     string `json:"created_at"`
+	SessionID   string `json:"session_id"`
+	Goal        string `json:"goal"`
+	Status      string `json:"status"`
+	PauseReason string `json:"pause_reason"`
+	Step        int    `json:"step"`
+	Phase       string `json:"phase"`
+	Owner       string `json:"owner"`
+	Revision    int64  `json:"revision"`
+	Error       string `json:"error"`
+	Updated     string `json:"updated"`
+}
+
+// SQLiteArchive tracks whole-checkpoint uploads. Only SQLite task rows include it.
+type SQLiteArchive struct {
 	Key              string `json:"archive_key"`
 	ArchivedRevision int64  `json:"archived_revision"`
 	Hash             string `json:"archive_hash"`
 	ArchiveStatus    string `json:"archive_status"`
 	UploadRevision   int64  `json:"upload_revision"`
 	UploadHash       string `json:"upload_hash"`
-	Error            string `json:"error"`
-	Updated          string `json:"updated"`
 }
 
-const columns = `id,session_id,goal,status,pause_reason,step,phase,owner,reported_revision,archive_key,archived_revision,archive_hash,archive_status,upload_revision,upload_hash,error,updated_at`
+func (d *DB) taskColumns() string {
+	const base = `(SELECT project_id FROM sessions WHERE id=tasks.session_id),created_at,id,session_id,goal,status,pause_reason,step,phase,owner,reported_revision,error,updated_at`
+	if d.mysql {
+		return base
+	}
+	return base + ",archive_key,archived_revision,archive_hash,archive_status,upload_revision,upload_hash"
+}
 
-func scan(row interface{ Scan(...any) error }) (Task, error) {
+func (d *DB) scanTask(row interface{ Scan(...any) error }) (Task, error) {
 	var t Task
-	e := row.Scan(&t.ID, &t.SessionID, &t.Goal, &t.Status, &t.PauseReason, &t.Step, &t.Phase, &t.Owner, &t.Revision, &t.Key, &t.ArchivedRevision, &t.Hash, &t.ArchiveStatus, &t.UploadRevision, &t.UploadHash, &t.Error, &t.Updated)
+	fields := []any{&t.ProjectID, &t.Created, &t.ID, &t.SessionID, &t.Goal, &t.Status, &t.PauseReason, &t.Step, &t.Phase, &t.Owner, &t.Revision, &t.Error, &t.Updated}
+	if !d.mysql {
+		t.SQLiteArchive = &SQLiteArchive{}
+		fields = append(fields, &t.Key, &t.ArchivedRevision, &t.Hash, &t.ArchiveStatus, &t.UploadRevision, &t.UploadHash)
+	}
+	e := row.Scan(fields...)
 	return t, e
 }
 func (d *DB) Task(id string) (Task, error) {
-	return scan(d.QueryRow(`SELECT `+columns+` FROM tasks WHERE id=?`, id))
+	return d.scanTask(d.QueryRow(`SELECT `+d.taskColumns()+` FROM tasks WHERE id=?`, id))
 }
 func (d *DB) Tasks() ([]Task, error) {
 	return d.listTasks(`ORDER BY updated_at DESC LIMIT 100`)
 }
-func (d *DB) PendingArchives() ([]Task, error) {
-	return d.listTasks(`WHERE archive_status<>'archived' AND status NOT IN ('running','queued') ORDER BY updated_at LIMIT 100`)
+
+// PendingArchivesAfter uses an immutable ID cursor so an unavailable snapshot
+// cannot starve later tasks on subsequent pages of the same retry pass.
+func (d *DB) PendingArchivesAfter(afterID string, limit int) ([]Task, error) {
+	if limit < 1 || limit > 100 {
+		return nil, fmt.Errorf("archive page size must be between 1 and 100")
+	}
+	if d.mysql {
+		return []Task{}, nil
+	}
+	return d.listTasks(`WHERE id>? AND reported_revision>0 AND archive_status<>'archived' AND status NOT IN ('running','queued') ORDER BY id LIMIT ?`, afterID, limit)
 }
-func (d *DB) listTasks(filter string) ([]Task, error) {
-	rows, e := d.Query(`SELECT ` + columns + ` FROM tasks ` + filter)
+func (d *DB) listTasks(filter string, args ...any) ([]Task, error) {
+	rows, e := d.Query(`SELECT `+d.taskColumns()+` FROM tasks `+filter, args...)
 	if e != nil {
 		return nil, e
 	}
 	defer rows.Close()
 	out := []Task{}
 	for rows.Next() {
-		t, e := scan(rows)
+		t, e := d.scanTask(rows)
 		if e != nil {
 			return nil, e
 		}
@@ -158,10 +191,16 @@ func (d *DB) listTasks(filter string) ([]Task, error) {
 	return out, rows.Err()
 }
 func (d *DB) BeginArchive(id, owner, key string, rev int64, hash string) error {
+	if d.mysql {
+		return errors.New("whole-checkpoint archives are only available for SQLite tasks")
+	}
 	r, e := d.Exec(`UPDATE tasks SET archive_status='uploading',archive_key=?,upload_revision=?,upload_hash=? WHERE id=? AND owner=?`, key, rev, hash, id, owner)
 	return changed(r, e)
 }
 func (d *DB) FinishArchive(id string, rev int64, hash string) error {
+	if d.mysql {
+		return errors.New("whole-checkpoint archives are only available for SQLite tasks")
+	}
 	r, e := d.Exec(`UPDATE tasks SET archive_status='archived',archived_revision=?,archive_hash=? WHERE id=? AND upload_revision=? AND upload_hash=?`, rev, hash, id, rev, hash)
 	return changed(r, e)
 }
@@ -169,7 +208,10 @@ func changed(r sql.Result, e error) error {
 	if e != nil {
 		return e
 	}
-	n, _ := r.RowsAffected()
+	n, e := r.RowsAffected()
+	if e != nil {
+		return e
+	}
 	if n != 1 {
 		return fmt.Errorf("stale task update")
 	}
@@ -187,8 +229,48 @@ type Control struct {
 	Applied  bool            `json:"applied"`
 }
 
+// Runtime-originated decisions must use RequestOwned if they hold a MySQL grant.
+func (d *DB) RequestOwned(owner string, c Control) error {
+	if !d.mysql {
+		return d.Request(c)
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = lockControlOwner(tx, c.TaskID, owner); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO control_requests(id,task_id,kind,binding,step_no,payload,created_at) VALUES(?,?,?,?,?,?,?)`+d.keepExisting(), c.ID, c.TaskID, c.Kind, c.Binding, c.Step, string(c.Payload), now())
+	if err != nil {
+		return err
+	}
+	var valid bool
+	err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM control_requests WHERE id=? AND task_id=? AND kind=? AND step_no=? AND binding=?)", c.ID, c.TaskID, c.Kind, c.Step, c.Binding).Scan(&valid)
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return ErrConflict
+	}
+	return tx.Commit()
+}
+
+func lockControlOwner(tx *sql.Tx, id, owner string) error {
+	var one int
+	err := tx.QueryRow(`SELECT 1 FROM tasks WHERE id=? AND owner=? AND owner<>'' AND (lease_until IS NULL OR lease_until>UTC_TIMESTAMP(6)) FOR UPDATE`, id, owner).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrLeaseLost
+	}
+	if err != nil {
+		return err
+	}
+	return checkCancellation(tx, id, ErrDispatchCancelled)
+}
+
 func (d *DB) Request(c Control) error {
-	_, e := d.Exec(`INSERT OR IGNORE INTO control_requests(id,task_id,kind,binding,step_no,payload,created_at) VALUES(?,?,?,?,?,?,?)`, c.ID, c.TaskID, c.Kind, c.Binding, c.Step, string(c.Payload), now())
+	_, e := d.Exec(`INSERT INTO control_requests(id,task_id,kind,binding,step_no,payload,created_at) VALUES(?,?,?,?,?,?,?)`+d.keepExisting(), c.ID, c.TaskID, c.Kind, c.Binding, c.Step, string(c.Payload), now())
 	if e != nil {
 		return e
 	}
@@ -203,7 +285,11 @@ func (d *DB) Request(c Control) error {
 }
 
 func (d *DB) CompleteApprovals(task string, step int, callID string) error {
-	_, e := d.Exec(`UPDATE control_requests SET applied=1 WHERE task_id=? AND step_no=? AND kind='approval' AND json_extract(payload,'$.call_id')=?`, task, step, callID)
+	extract := "json_extract(payload,'$.call_id')"
+	if d.mysql {
+		extract = "JSON_UNQUOTE(" + extract + ")"
+	}
+	_, e := d.Exec(`UPDATE control_requests SET applied=1 WHERE task_id=? AND step_no=? AND kind='approval' AND `+extract+"=?", task, step, callID)
 	return e
 }
 func (d *DB) Decide(id, task, decision string) error {
@@ -214,6 +300,9 @@ func (d *DB) Decide(id, task, decision string) error {
 	valid := c.TaskID == task && ((c.Kind == "approval" && (decision == "approve" || decision == "reject")) || (c.Kind == "recovery" && (decision == "retry" || decision == "skip")))
 	if !valid {
 		return fmt.Errorf("decision does not match control request")
+	}
+	if d.mysql {
+		return d.decideMySQL(c, decision)
 	}
 	r, e := d.Exec(`UPDATE control_requests SET decision=? WHERE id=? AND task_id=? AND decision='' AND applied=0`, decision, id, task)
 	return changed(r, e)
@@ -226,7 +315,7 @@ func (d *DB) Control(id string) (Control, error) {
 	return c, e
 }
 func (d *DB) Controls(task string) ([]Control, error) {
-	rows, e := d.Query(`SELECT id,task_id,kind,binding,step_no,payload,decision,applied FROM control_requests WHERE task_id=? AND applied=0 ORDER BY created_at`, task)
+	rows, e := d.Query(`SELECT id,task_id,kind,binding,step_no,payload,decision,applied FROM control_requests WHERE task_id=? AND kind<>'steer' AND applied=0 ORDER BY created_at`, task)
 	if e != nil {
 		return nil, e
 	}
@@ -245,14 +334,6 @@ func (d *DB) Controls(task string) ([]Control, error) {
 }
 func (d *DB) Applied(id string) error {
 	_, e := d.Exec(`UPDATE control_requests SET applied=1 WHERE id=? AND decision<>''`, id)
-	return e
-}
-func (d *DB) Cancel(task string) error {
-	c := Control{ID: task + "-cancel", TaskID: task, Kind: "cancel", Payload: json.RawMessage(`{}`)}
-	if e := d.Request(c); e != nil {
-		return e
-	}
-	_, e := d.Exec(`UPDATE control_requests SET decision='cancel' WHERE id=?`, c.ID)
 	return e
 }
 func (d *DB) Cancelled(task string) (bool, error) {

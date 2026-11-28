@@ -7,11 +7,12 @@
 | 位置 | 内容 | 用途 |
 | --- | --- | --- |
 | `<home>/runtime.sqlite` | sessions、tasks、control_requests 三张表 | 查询任务、执行归属、用户取消/审批/恢复选择 |
-| `<home>/tasks/<task_id>/state.json` | 完整模型协议消息、当前 step/calls、累计计数、拒绝记录、环境绑定 | 恢复执行与模型上下文 |
+| `<home>/tasks/<task_id>/state.json` | 当前模型协议上下文、任务记忆、历史对象引用、当前 step/calls、累计计数、拒绝记录、环境绑定 | 恢复执行与模型上下文 |
+| 同目录 `objects/<hash>.json` | 移出的原始历史和大工具结果；COS 同路径归档 | 查阅历史时按需读取/下载并校验 |
 | 同目录 `lock` | 操作系统文件锁 | 单机同一 task 只有一个执行者 |
 | COS `manus-project3-runtime/v1/<安装目录摘要>/tasks/<task_id>/state.json` | 冻结的完整 state 文件 | 任务结束/暂停后的归档；本地快照缺失时下载 |
 
-不再写 events.jsonl。流式分片和游标只在当前 Web run 内，恢复产生新的 run_id 和从头计数的展示事件；旧 run 的游标不续用。完整 assistant/tool 消息已经在 state 中，模型恢复不依赖分片。快照不包含工作区文件，也不包含可复活的进程内存。
+不再写 events.jsonl。流式分片和游标只在当前 Web run 内，恢复产生新的 run_id 和从头计数的展示事件；旧 run 的游标不续用。近期完整 assistant/tool 消息在 state 中，较早消息在只读历史对象中；模型恢复使用 state 内的压缩视图，不依赖分片。快照不包含工作区文件，也不包含可复活的进程内存。
 
 SQLite 是当前单控制服务的本地数据库，不是多 Pod 共享数据库；部署必须保留这个控制目录。COS 有任务快照不等于 SQLite 可以丢失。本轮 sessions 记录分组/标题，API 可按 session_id 查询 task；没有自动拼接同一 session 下前一个 task 的上下文。
 
@@ -22,7 +23,7 @@ SQLite 是当前单控制服务的本地数据库，不是多 Pod 共享数据�
 - 当前批次的 call：pending 未发起；inflight 已保存意图、结果尚未可靠保存；done 已经处理完。
 - done 的 result 再区分成功、业务失败、拒绝或 `SKIPPED_UNKNOWN`。done 不是恢复专用状态，也不等于操作成功。
 
-Messages 保留完整 assistant（包括 reasoning、reasoning_content 和 reasoning_details 字段）与 tool 消息。当前批次用 assistant_message_index 指回原消息，不再复制一份 Pending。call 单独保存完整参数、冻结调用、结果、尝试次数和恢复核对记录。批次全部处理完后清空 current_step；历史结果仍在 Messages。
+Messages 保留近期完整 assistant（包括 reasoning、reasoning_content 和 reasoning_details 字段）与 tool 消息；压缩过的旧步骤由摘要替换，原始协议记录另存历史对象。当前批次用 assistant_message_index 指回原消息，不再复制一份 Pending。call 单独保存完整参数、冻结调用、结果、尝试次数和恢复核对记录。批次全部处理完后清空 current_step；历史结果保存在 Messages 或不可变对象中。压缩只在闭合批次边界发生，不能改掉待恢复调用的参数、状态或消息下标；云端归档先上传对象，再上传 state。详见 [压缩实现](DESIGN.md#2026-11-09-上下文压缩与持久化结合已实现无-agentsmd)。
 
 ## 正常执行的保存顺序
 

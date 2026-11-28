@@ -13,7 +13,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	mcpclient "localharness/internal/mcp"
+	mcpclient "e.coding.net/xverse-git/rickon-self/yoris/internal/mcp"
 )
 
 // Real independent official-SDK server, no plugin helper and no manifest tool definitions.

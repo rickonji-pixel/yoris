@@ -8,7 +8,7 @@
     const headers={'X-Harness-Token':state.token,...options.headers}; let body=options.body;
     if (body && !(body instanceof FormData)) {headers['Content-Type']='application/json';body=JSON.stringify(body);}
     const r=await fetch(path,{...options,body,headers,cache:'no-store'});
-    const v=await r.json();if(!r.ok)throw new Error(v.error||`HTTP ${r.status}`);return v;
+    const v=WireJSON.parse(await r.text());if(!r.ok)throw new Error(v.error||`HTTP ${r.status}`);return v;
   }
   function details(title,key){const d=el('details');d.dataset.key=key;d.append(el('summary','',title));return d;}
   function row(dl,label,value){dl.append(el('dt','',label),el('dd','',value));}
@@ -22,15 +22,15 @@
       const form=el('form','config-row'),label=el('label','',`${key}${required.has(key)?'（必填）':''}`),group=el('div','config-input');
       const current=p.config[key],values=Array.isArray(property.enum)?property.enum:property.type==='boolean'?[true,false]:null;
       let input;
-      if(values){input=el('select');input.append(new Option('请选择',''));values.forEach((v,i)=>input.append(new Option(String(v),String(i))));input.value=current===undefined?'':String(values.findIndex(v=>v===current));}
-      else {input=el('input');input.type=property.type==='string'?(/secret|token|password|api.?key/i.test(key)?'password':'text'):'number';input.autocomplete='off';if(input.type==='number')input.step=property.type==='integer'?'1':'any';if(current!==undefined)input.value=String(current);}
+      if(values){input=el('select');input.append(new Option('请选择',''));values.forEach((v,i)=>input.append(new Option(WireJSON.display(v),String(i))));input.value=current===undefined?'':String(values.findIndex(v=>JSON.stringify(v)===JSON.stringify(current)));}
+      else {input=el('input');input.type=property.type==='string'?(/secret|token|password|api.?key/i.test(key)?'password':'text'):'number';input.autocomplete='off';if(input.type==='number')input.step=property.type==='integer'?'1':'any';if(current!==undefined)input.value=WireJSON.display(current);}
       input.id=`cfg-${service.id}-${key}`;input.required=required.has(key);label.htmlFor=input.id;
       const save=el('button','','保存');save.type='submit';group.append(input,save);form.append(label,group);
       if(property.description)form.append(el('p','help',property.description));
       form.addEventListener('submit',e=>{e.preventDefault();let value;
         try {if(values){if(input.value==='')throw new Error('请选择配置值');value=values[Number(input.value)];}
         else if(property.type==='string')value=input.value;
-        else {if(input.value.trim()==='')throw new Error('请输入数字');value=Number(input.value);if(!Number.isFinite(value)||(property.type==='integer'&&!Number.isSafeInteger(value)))throw new Error('请输入有效数字');}}
+        else {if(input.value.trim()==='')throw new Error('请输入数字');value=WireJSON.number(input.value);}}
         catch(error){notice('error',error.message);return;}
         change(save,async()=>{await api('/api/plugins/config',{method:'POST',body:{plugin_id:service.id,key,value}});notice('notice',`${m.name} 的配置已保存，请重新检查连接。`);});
       });d.append(form);

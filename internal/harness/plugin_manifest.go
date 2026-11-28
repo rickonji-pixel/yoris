@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	toolspec "localharness/internal/tool"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 // ReadManifest 读取并全面校验 <dir>/plugin.json；返回的 Manifest 已补齐默认配置。

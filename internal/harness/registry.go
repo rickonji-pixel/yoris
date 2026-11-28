@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	toolspec "localharness/internal/tool"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 // maxRegistryBytes 同时约束读取与写入：超过它的 registry 会被拒绝而不是截断解析。

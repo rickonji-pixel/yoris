@@ -1,10 +1,10 @@
 package harness
 
 import (
-	"localharness/internal/approval"
-	mcpclient "localharness/internal/mcp"
-	"localharness/internal/sandbox"
-	"localharness/internal/tool"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/approval"
+	mcpclient "e.coding.net/xverse-git/rickon-self/yoris/internal/mcp"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sandbox"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 type Tool = tool.Tool

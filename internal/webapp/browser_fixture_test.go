@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"localharness/internal/harness"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/harness"
 )
 
 // Only explicit local browser validation starts a listener. No provider or private data is used.

@@ -1,7 +1,7 @@
 package taskdb
 
 import (
-	"localharness/internal/taskstate"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 	"testing"
 )
 

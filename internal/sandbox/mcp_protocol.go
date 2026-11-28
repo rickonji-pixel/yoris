@@ -1,7 +1,7 @@
 package sandbox
 
 import (
-	toolspec "localharness/internal/tool"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 type PluginFile struct {

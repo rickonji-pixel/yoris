@@ -21,3 +21,14 @@ outputs/harness-source.zip
 /outputs/reports/
 /outputs/*.jpg
 /config/service.local.json
+/outputs/yoris
+/outputs/codex-windows-repair.zip
+
+# Go build and test artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out

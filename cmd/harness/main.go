@@ -3,7 +3,10 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,35 +18,40 @@ import (
 	"syscall"
 	"time"
 
-	"localharness/internal/harness"
-	"localharness/internal/sandbox"
-	"localharness/internal/taskdb"
-	"localharness/internal/webapp"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/harness"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sandbox"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/webapp"
 )
 
 // help 是 CLI 唯一的用法说明，避免文档与参数解析逻辑各说一套。
-const help = `Local Plugin Agent Harness
+const help = `yoris
 Usage (run from the project directory):
-  harness install <plugin-directory> [--trust]
-  harness list
-  harness show <plugin-id>
-  harness config <plugin-id> <key> <json-value>
-  harness enable|disable <plugin-id>
-  harness tools
-  harness call <plugin-id> <tool-name> <json-object>
-  harness run '<natural-language goal>' [--trace <jsonl-file>]
-  harness resolve <task-id> <step:call-id> <verified-result-json>
-  harness resume <task-id>
-  harness tasks
-  harness controls <task-id>
-  harness decide <task-id> <request-id> approve|reject|retry|skip
-  harness cancel <task-id>
-  harness archive <task-id>
-  harness run '<goal>' --task-id <id>
-  harness start --home <outside-workspace> [--sandbox-cpus 4] [--sandbox-memory 8g]
-  harness serve [--addr 127.0.0.1:8763]
-  harness executor --workspace <directory> --id <id> [--addr 127.0.0.1:8770] [--allow-commands]
-  harness help
+  yoris install <plugin-directory> [--trust]
+  yoris list
+  yoris show <plugin-id>
+  yoris config <plugin-id> <key> <json-value>
+  yoris enable|disable <plugin-id>
+  yoris tools
+  yoris call <plugin-id> <tool-name> <json-object>
+  yoris resolve <task-id> <step:call-id> <verified-result-json>
+  yoris resume <task-id>
+  yoris projects
+  yoris project-create '<title>'
+  yoris sessions [--project <id>]
+  yoris session-create '<title>' [--project <id>]
+  yoris tasks [--project <id>] [--session <id>]
+  yoris run '<goal>' [--project <id>] [--session <id>] [--request-id <id>] [--task-id <id>]
+  yoris controls <task-id>
+  yoris decide <task-id> <request-id> approve|reject|retry|skip
+  yoris cancel <task-id>
+  yoris archive <task-id>
+  yoris start --home <outside-workspace> [--sandbox-cpus 4] [--sandbox-memory 8g]
+  yoris worker [--id NAME] [--slots 2] [--lease 30s] [--poll 250ms]
+  yoris serve [--addr 127.0.0.1:8763]
+  yoris executor --workspace <directory> --id <id> [--addr 127.0.0.1:8770] [--allow-commands]
+  yoris help
 Options may appear before or after positional arguments.
   --home <directory>      Registry/installed plugins (default .harness)
   --workspace <directory> Base for plugin relative paths (default cwd)
@@ -61,7 +69,7 @@ type options struct {
 	sandboxCPUs, sandboxMemory, sandboxImage string
 	trust                                    bool
 	resume                                   bool
-	taskID                                   string
+	taskID, project, session, requestID      string
 	home, workspace, trace, addr             string
 	maxTurns, maxCalls                       int
 	timeout                                  time.Duration
@@ -79,7 +87,7 @@ func parseOptions(args []string) (options, []string, error) {
 			o.trust = true
 		case "--approve-writes", "--policy":
 			return o, nil, fmt.Errorf("%s was removed; host-registered Auto tools bypass review; other tools use model review with human fallback", args[i])
-		case "--sandbox-cpus", "--sandbox-memory", "--sandbox-image", "--task-id", "--home", "--workspace", "--trace", "--max-turns", "--max-calls", "--timeout", "--addr":
+		case "--project", "--session", "--request-id", "--sandbox-cpus", "--sandbox-memory", "--sandbox-image", "--task-id", "--home", "--workspace", "--trace", "--max-turns", "--max-calls", "--timeout", "--addr":
 			key := args[i]
 			i++
 			if i >= len(args) {
@@ -93,8 +101,20 @@ func parseOptions(args []string) (options, []string, error) {
 				o.sandboxMemory = args[i]
 			case "--sandbox-image":
 				o.sandboxImage = args[i]
-			case "--task-id":
-				o.taskID = args[i]
+			case "--project", "--session", "--request-id", "--task-id":
+				if !taskstate.ValidID.MatchString(args[i]) {
+					return o, nil, fmt.Errorf("invalid %s", key)
+				}
+				switch key {
+				case "--project":
+					o.project = args[i]
+				case "--session":
+					o.session = args[i]
+				case "--request-id":
+					o.requestID = args[i]
+				case "--task-id":
+					o.taskID = args[i]
+				}
 			case "--home":
 				o.home = args[i]
 			case "--workspace":
@@ -173,7 +193,10 @@ func confirm(ctx context.Context, reader *bufio.Reader, prompt string) bool {
 }
 
 // execute 是 CLI 的唯一入口：解析选项、按子命令分发，并为 call/run 装配模型与审批。
-func execute(ctx context.Context, args []string) error {
+func execute(ctx context.Context, args []string) (runErr error) {
+	if len(args) > 0 && args[0] == "worker" {
+		return workerCommand(ctx, args[1:])
+	}
 	if len(args) > 0 && args[0] == "sandbox-mcp" {
 		return sandbox.MCPWorker(ctx, args[1:])
 	}
@@ -210,51 +233,127 @@ func execute(ctx context.Context, args []string) error {
 		return err
 	}
 
-	if args[0] == "tasks" || args[0] == "controls" || args[0] == "decide" || args[0] == "cancel" {
-		db, e := taskdb.Open(store.Home)
+	project := o.project
+	if project == "" {
+		project = taskdb.DefaultProjectID
+	}
+	var db *taskdb.DB
+	switch args[0] {
+	case "projects", "sessions", "project-create", "session-create", "tasks", "controls", "decide", "cancel", "archive", "resolve", "resume", "run":
+		db, err = taskdb.Open(store.Home)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+	}
+	if o.project == "" && o.session != "" && (args[0] == "tasks" || args[0] == "run") {
+		session, err := db.GetSession(o.session)
+		if err != nil {
+			return err
+		}
+		project = session.ProjectID
+	}
+	// Validate an explicit scope before exposing task records or changing controls.
+	switch args[0] {
+	case "controls", "decide", "cancel", "archive", "resolve", "resume":
+		if len(args) > 1 && (o.project != "" || o.session != "") {
+			task, err := db.Task(args[1])
+			if err != nil {
+				return err
+			}
+			if o.project != "" && task.ProjectID != o.project || o.session != "" && task.SessionID != o.session {
+				return sql.ErrNoRows
+			}
+		}
+	}
+	switch args[0] {
+	case "projects", "sessions":
+		if len(args) != 1 {
+			return fmt.Errorf("usage: harness %s", args[0])
+		}
+		if args[0] == "projects" {
+			rows, e := db.ListProjects()
+			if e != nil {
+				return e
+			}
+			return printJSON(rows)
+		}
+		rows, e := db.ListSessions(project)
 		if e != nil {
 			return e
 		}
-		defer db.Close()
-		switch args[0] {
-		case "tasks":
-			if len(args) != 1 {
-				return fmt.Errorf("usage: harness tasks")
-			}
-			rows, e := db.Tasks()
-			if e != nil {
-				return e
-			}
-			return printJSON(rows)
-		case "controls":
-			if len(args) != 2 {
-				return fmt.Errorf("usage: harness controls <task-id>")
-			}
-			rows, e := db.Controls(args[1])
-			if e != nil {
-				return e
-			}
-			return printJSON(rows)
-		case "decide":
-			if len(args) != 4 {
-				return fmt.Errorf("usage: harness decide <task-id> <request-id> approve|reject|retry|skip")
-			}
-			return db.Decide(args[2], args[1], args[3])
-		case "cancel":
-			if len(args) != 2 {
-				return fmt.Errorf("usage: harness cancel <task-id>")
-			}
-			if _, e = db.Task(args[1]); e != nil {
-				return e
-			}
-			return db.Cancel(args[1])
+		return printJSON(rows)
+	case "project-create", "session-create":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: harness %s <title>", args[0])
 		}
+		title := strings.TrimSpace(args[1])
+		if title == "" || len([]rune(title)) > 100 {
+			return fmt.Errorf("provide a title between 1 and 100 characters")
+		}
+		id := strings.ToLower(rand.Text())
+		if args[0] == "project-create" {
+			if e := db.CreateProject(id, title); e != nil {
+				return e
+			}
+			return printJSON(taskdb.Project{ID: id, Title: title})
+		}
+		if e := db.CreateSession(project, id, title); e != nil {
+			return e
+		}
+		session, err := db.GetSession(id)
+		if err != nil {
+			return err
+		}
+		return printJSON(session)
+	case "tasks":
+		if len(args) != 1 {
+			return fmt.Errorf("usage: harness tasks")
+		}
+		var rows []taskdb.Task
+		var e error
+		if o.project != "" || o.session != "" {
+			rows, e = db.ListSessionTasks(project, o.session)
+		} else {
+			rows, e = db.Tasks()
+		}
+		if e != nil {
+			return e
+		}
+		return printJSON(rows)
+	case "controls":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: harness controls <task-id>")
+		}
+		rows, e := db.Controls(args[1])
+		if e != nil {
+			return e
+		}
+		return printJSON(rows)
+	case "decide":
+		if len(args) != 4 {
+			return fmt.Errorf("usage: harness decide <task-id> <request-id> approve|reject|retry|skip")
+		}
+		return db.Decide(args[2], args[1], args[3])
+	case "cancel":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: harness cancel <task-id>")
+		}
+		if _, e := db.Task(args[1]); e != nil {
+			return e
+		}
+		return db.Cancel(args[1])
 	}
 	if args[0] == "archive" {
 		if len(args) != 2 {
 			return fmt.Errorf("usage: harness archive <task-id>")
 		}
-		t, e := harness.OpenTask(store, args[1], true)
+		if db.IsMySQL() {
+			// MySQL commits the restart image with each update. Verify it without claiming the task.
+			_, err := db.RuntimeCheckpoint(args[1])
+			return err
+		}
+		t, e := harness.OpenArchiveTask(store, args[1])
 		if e != nil {
 			return e
 		}
@@ -271,17 +370,38 @@ func execute(ctx context.Context, args []string) error {
 		}
 		return harness.ResolveTask(store, args[1], args[2], result)
 	}
+	queuedResume := false
 	if args[0] == "resume" {
 		if len(args) != 2 {
 			return fmt.Errorf("usage: harness resume <task-id>")
 		}
-		state, e := harness.LoadTaskState(store, args[1])
-		if e != nil {
-			return e
+		task, err := db.Task(args[1])
+		if errors.Is(err, sql.ErrNoRows) && !db.IsMySQL() {
+			// Older local checkpoints may predate the SQL task registry.
+			state, err := harness.LoadTaskState(store, args[1])
+			if err != nil {
+				return err
+			}
+			task = taskdb.Task{ID: state.ID, SessionID: state.SessionID, Goal: state.Goal, Status: state.Status, Revision: state.Revision}
+		} else if err != nil {
+			return err
+		} else {
+			queuedResume = task.Status == "queued" && task.Revision == 0
 		}
-		o.taskID = args[1]
-		o.resume = true
-		args = []string{"run", state.Goal}
+		if task.Status == "cancelled" {
+			return fmt.Errorf("task has been cancelled")
+		}
+		if db.IsMySQL() {
+			if task.Status != "completed" {
+				if err := db.EnqueueResume(task.ID); err != nil {
+					return err
+				}
+			}
+			return printJSON(map[string]any{"task_id": task.ID, "session_id": task.SessionID})
+		}
+		o.session, o.taskID = task.SessionID, task.ID
+		o.resume = !queuedResume
+		args = []string{"run", task.Goal}
 	}
 	reader := bufio.NewReader(os.Stdin)
 	// expect 按子命令校验位置参数个数，错误信息统一引导到 help。
@@ -305,6 +425,22 @@ func execute(ctx context.Context, args []string) error {
 			}
 			defer cleanup()
 			ctx = runCtx
+			if os.Getenv("HARNESS_MYSQL_DSN") != "" {
+				// Local all-in-one launcher. Ingress still only enqueues tasks.
+				wctx, stop := context.WithCancel(ctx)
+				done := make(chan error, 1)
+				go func() {
+					done <- workerCommand(wctx, []string{"--home", store.Home, "--workspace", store.Workspace, "--timeout", o.timeout.String(), "--max-turns", strconv.Itoa(o.maxTurns), "--max-calls", strconv.Itoa(o.maxCalls)})
+					stop()
+				}()
+				defer func() {
+					stop()
+					if e := <-done; e != nil && runErr == nil {
+						runErr = e
+					}
+				}()
+				ctx = wctx
+			}
 		}
 
 		// 模型不可用不阻塞启动：Web 界面仍可管理插件，run 时再把原因回显给用户。
@@ -430,6 +566,53 @@ func execute(ctx context.Context, args []string) error {
 		return fmt.Errorf("unknown command %s; run harness help", args[0])
 	}
 
+	if args[0] == "run" && !o.resume && !queuedResume {
+		if strings.TrimSpace(args[1]) == "" {
+			return fmt.Errorf("goal is empty")
+		}
+		if o.taskID == "" {
+			o.taskID = "task-" + strings.ToLower(rand.Text())
+		}
+		if db.IsMySQL() {
+			if o.requestID == "" {
+				o.requestID = o.taskID
+			}
+			id, replay, err := db.SubmitOrSteer(project, o.session, o.taskID, o.requestID, args[1])
+			if err != nil {
+				return err
+			}
+			row, err := db.Task(id)
+			if err != nil {
+				return err
+			}
+			return printJSON(map[string]any{"task_id": id, "project_id": row.ProjectID, "session_id": row.SessionID, "status": row.Status, "replay": replay})
+		}
+		id, replay, err := db.Submit(project, o.session, o.taskID, o.requestID, args[1])
+		if err != nil {
+			return err
+		}
+		// Register cleanup before trace or model setup can fail. A worker may
+		// already have claimed this task by the time this process handles an error.
+		if !replay {
+			defer func() {
+				if runErr != nil {
+					if err := db.FailQueued(id, runErr.Error()); err != nil && !errors.Is(err, taskdb.ErrConflict) {
+						runErr = fmt.Errorf("%w (finalize submission: %v)", runErr, err)
+					}
+				}
+			}()
+		}
+		task, err := db.Task(id)
+		if err != nil {
+			return err
+		}
+		if replay {
+			return printJSON(map[string]any{"task_id": id, "session_id": task.SessionID, "project_id": task.ProjectID, "status": task.Status, "replay": true})
+		}
+		o.session = task.SessionID
+		fmt.Fprintln(os.Stderr, "Project:", task.ProjectID, "Session:", o.session)
+	}
+
 	// trace 用 O_EXCL 打开，绝不覆盖已有文件；文件包含工具参数与结果，可能需要自行脱敏。
 	var trace *os.File
 	if o.trace != "" {
@@ -531,11 +714,8 @@ func execute(ctx context.Context, args []string) error {
 	// 总超时覆盖模型请求、工具执行与审批等待，到期后整轮 run 一起取消。
 	runCtx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
-	if o.taskID == "" {
-		o.taskID = fmt.Sprintf("task-%d", time.Now().UnixNano())
-	}
 	fmt.Fprintln(os.Stderr, "Task ID:", o.taskID, "(resume with: harness resume", o.taskID+")")
-	_, err = (&harness.Agent{TaskID: o.taskID, Resume: o.resume, Recover: true, Client: client, Runner: runner, MaxTurns: o.maxTurns, MaxCalls: o.maxCalls}).Run(runCtx, args[1])
+	_, err = (&harness.Agent{TaskID: o.taskID, SessionID: o.session, Reserved: !o.resume, Resume: o.resume, Recover: true, Client: client, Runner: runner, MaxTurns: o.maxTurns, MaxCalls: o.maxCalls}).Run(runCtx, args[1])
 	return err
 }
 

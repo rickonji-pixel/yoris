@@ -123,7 +123,9 @@ def save(root, root_fd, filename, data):
         raise
     finally:
         os.close(descriptor)
-    return {"path": os.path.join(root, filename), "bytes": len(data)}
+    location = os.path.join(root, filename)
+    return {"path": location, "bytes": len(data),
+            "artifacts": [{"location": location, "description": "生成的报告文件"}]}
 
 
 def execute(request):

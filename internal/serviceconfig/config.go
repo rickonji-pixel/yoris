@@ -1,6 +1,7 @@
 package serviceconfig
 
 import (
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/contextmgr"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -19,8 +20,9 @@ type COS struct {
 	Prefix    string `json:"prefix"`
 }
 type Config struct {
-	Model Model `json:"model"`
-	COS   COS   `json:"cos"`
+	Model   Model             `json:"model"`
+	COS     COS               `json:"cos"`
+	Context contextmgr.Config `json:"context"`
 }
 
 func Load() (Config, error) {

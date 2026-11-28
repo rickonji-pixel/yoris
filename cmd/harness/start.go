@@ -11,9 +11,9 @@ import (
 	"runtime"
 	"time"
 
-	"localharness/internal/harness"
-	mcpclient "localharness/internal/mcp"
-	"localharness/internal/sandbox"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/harness"
+	mcpclient "e.coding.net/xverse-git/rickon-self/yoris/internal/mcp"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sandbox"
 )
 
 // One application entry point, separate processes. The child receives Docker

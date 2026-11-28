@@ -1,7 +1,7 @@
 package taskstate
 
 import (
-	"localharness/internal/tool"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 	"os"
 	"path/filepath"
 	"testing"
@@ -55,5 +55,42 @@ func TestResumeRejectsBrokenProtocolReference(t *testing.T) {
 	s.CurrentStep.Calls[0].Arguments = []byte(`{"path":"one"}`)
 	if e := s.ValidateResume(); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestResumePreservesIntegerArguments(t *testing.T) {
+	s := State{
+		Messages:    []Message{{Role: "assistant", ToolCalls: []ToolCall{{ID: "c", Function: FunctionCall{Name: "read", Arguments: `{ "id": 9007199254740993, "tag": "<ok>" }`}}}}},
+		CurrentStep: &Step{Phase: "tools", Calls: []Call{{ID: "c", Tool: "read", Arguments: []byte(`{"id":9007199254740993,"tag":"\u003cok\u003e"}`), Status: "pending"}}},
+	}
+	if err := s.ValidateResume(); err != nil {
+		t.Fatal(err)
+	}
+	s.CurrentStep.Calls[0].Arguments = []byte(`{"id":9007199254740992,"tag":"<ok>"}`)
+	if err := s.ValidateResume(); err == nil {
+		t.Fatal("accepted the adjacent integer on resume")
+	}
+}
+
+func TestMalformedModelJSONRemainsRecoverable(t *testing.T) {
+	wire := `{"id":7,"id":8}`
+	s := State{Version: 3, ID: "task", SessionID: "s", Status: "paused",
+		Messages:    []Message{{Role: "assistant", ToolCalls: []ToolCall{{ID: "c", Function: FunctionCall{Name: "read", Arguments: wire}}}}},
+		CurrentStep: &Step{Number: 1, Phase: "tools", Calls: []Call{{ID: "c", Tool: "read", Arguments: JournalArguments(wire), Status: "pending"}}},
+	}
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := Save(path, &s); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := Decode(b, "task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.ValidateResume(); err != nil || string(restored.Call("c").Arguments) != "null" || restored.Messages[0].ToolCalls[0].Function.Arguments != wire {
+		t.Fatal(err)
 	}
 }

@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	toolspec "localharness/internal/tool"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 type Action string

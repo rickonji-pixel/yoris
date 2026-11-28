@@ -1,19 +1,24 @@
-module localharness
+module e.coding.net/xverse-git/rickon-self/yoris
 
 go 1.25.0
 
 toolchain go1.25.13
 
 require (
+	github.com/go-sql-driver/mysql v1.9.3
 	github.com/google/jsonschema-go v0.4.3
 	github.com/modelcontextprotocol/go-sdk v1.6.0
+	github.com/redis/go-redis/v9 v9.17.3
 	github.com/tencentyun/cos-go-sdk-v5 v0.7.72
-	modernc.org/sqlite v1.39.1
 	golang.org/x/sys v0.41.0
+	modernc.org/sqlite v1.39.1
 )
 
 require (
+	filippo.io/edwards25519 v1.1.0 // indirect
+	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/clbanning/mxj v1.8.4 // indirect
+	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/google/go-querystring v1.0.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect

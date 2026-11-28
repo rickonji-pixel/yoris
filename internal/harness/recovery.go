@@ -3,13 +3,13 @@ package harness
 import (
 	"context"
 	"database/sql"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/modelconfig"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/recovery"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 	"encoding/json"
 	"fmt"
-	"localharness/internal/modelconfig"
-	"localharness/internal/recovery"
-	"localharness/internal/taskdb"
-	"localharness/internal/taskstate"
-	toolspec "localharness/internal/tool"
 	"strings"
 	"time"
 )
@@ -37,16 +37,23 @@ func (a *Agent) recoverCalls(ctx context.Context, d *TaskStore, bindings map[str
 			case "skip":
 				v := Failure(c.ID, "SKIPPED_UNKNOWN", "User chose not to retry; original effects remain unknown. Do not repeat this operation.")
 				v.EffectsUnknown = true
-				d.CompleteCall(c.ID, v)
+				if err := d.CompleteCall(c.ID, v); err != nil {
+					return err
+				}
 				d.State.Uncertain[c.Tool] = true
 			default:
 				return fmt.Errorf("RECOVERY_REQUIRED: task remains paused")
 			}
+			if d.DB.IsMySQL() {
+				d.State.AppliedRecoveryID = controlID
+			}
 			if e = d.Save(); e != nil {
 				return e
 			}
-			if e = d.DB.Applied(controlID); e != nil {
-				return e
+			if !d.DB.IsMySQL() {
+				if e = d.DB.Applied(controlID); e != nil {
+					return e
+				}
 			}
 			continue
 		}
@@ -149,14 +156,18 @@ func (a *Agent) recoverCalls(ctx context.Context, d *TaskStore, bindings map[str
 			if plan.Action == "use_result" {
 				if verifiedFileEffect(b, c, in.Evidence) {
 					data, _ := json.Marshal(map[string]any{"verified_current_effect": true, "path": in.Arguments["path"], "note": "Recovered by checking current file; original response unavailable"})
-					d.CompleteCall(c.ID, Response{ProtocolVersion: 1, CallID: c.ID, OK: true, Source: "recovery_verified", Result: data})
+					if err := d.CompleteCall(c.ID, Response{ProtocolVersion: 1, CallID: c.ID, OK: true, Source: "recovery_verified", Result: data}); err != nil {
+						return err
+					}
 				} else if evidence, valid := selectedEvidence(plan, in.Evidence); valid && (plan.Outcome == "succeeded" || plan.Outcome == "failed") && !(b.PluginID == builtinID && b.Tool.Name == "write_file") {
 					data, _ := json.Marshal(map[string]any{"recovered": true, "assessment": "model", "outcome": plan.Outcome, "conclusion": plan.Reason, "correlation": plan.Correlation, "evidence": evidence, "note": "Original response unavailable; conclusion inferred from the attached observations"})
 					result := Response{ProtocolVersion: 1, CallID: c.ID, OK: plan.Outcome == "succeeded", Source: "recovery_model", Result: data}
 					if !result.OK {
 						result.Error = &ToolError{Code: "RECOVERED_FAILURE", Message: plan.Reason}
 					}
-					d.CompleteCall(c.ID, result)
+					if err := d.CompleteCall(c.ID, result); err != nil {
+						return err
+					}
 				} else {
 					reason = "恢复结论缺少有效关联证据，或与内置文件核对结果不符；" + plan.Reason
 				}
@@ -183,7 +194,7 @@ func (a *Agent) recoverCalls(ctx context.Context, d *TaskStore, bindings map[str
 			continue
 		}
 		payload, _ := json.Marshal(map[string]any{"call_id": c.ID, "tool": c.Tool, "arguments": in.Arguments, "reason": reason, "evidence": in.Evidence, "options": []string{"retry", "skip", "pause"}, "warning": "重试可能重复产生副作用；跳过不代表已经成功。"})
-		if e := d.DB.Request(taskdb.Control{ID: controlID, TaskID: d.State.ID, Kind: "recovery", Step: d.State.CurrentStep.Number, Binding: c.Identity, Payload: payload}); e != nil {
+		if e := d.DB.RequestOwned(d.owner, taskdb.Control{ID: controlID, TaskID: d.State.ID, Kind: "recovery", Step: d.State.CurrentStep.Number, Binding: c.Identity, Payload: payload}); e != nil {
 			return e
 		}
 		d.State.Status, d.State.PauseReason, d.State.Error = "paused", "recovery_required", reason

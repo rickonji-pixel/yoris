@@ -1,9 +1,6 @@
 package webapp
 
-import (
-	"localharness/internal/taskdb"
-	"net/http"
-)
+import "net/http"
 
 // Deployment must poll ready before removing task files. This does not back up SQLite/workspaces.
 func (s *Server) drain(w http.ResponseWriter, r *http.Request) {
@@ -28,24 +25,27 @@ func (s *Server) drain(w http.ResponseWriter, r *http.Request) {
 		run.mu.Unlock()
 	}
 	s.mu.Unlock()
-	db, e := taskdb.Open(s.config.Store.Home)
-	if e != nil {
-		apiError(w, 500, e.Error())
-		return
-	}
-	defer db.Close()
 	var owned int
-	if e = db.QueryRow(`SELECT count(*) FROM tasks WHERE owner<>''`).Scan(&owned); e != nil {
+	if e := s.db.QueryRow(`SELECT count(*) FROM tasks WHERE owner<>''`).Scan(&owned); e != nil {
 		apiError(w, 500, e.Error())
 		return
 	}
 	if owned > active {
 		active = owned
 	}
-	var unarchived int
-	if e = db.QueryRow(`SELECT count(*) FROM tasks WHERE archive_status<>'archived' OR archived_revision<>reported_revision`).Scan(&unarchived); e != nil {
+	var unavailable int
+	query := `SELECT count(*) FROM tasks WHERE (reported_revision>0 OR status NOT IN ('failed','cancelled')) AND (archive_status<>'archived' OR archived_revision<>reported_revision)`
+	if s.db.IsMySQL() {
+		query = `SELECT count(*) FROM tasks t LEFT JOIN task_checkpoints c ON c.task_id=t.id AND c.revision=t.reported_revision WHERE c.task_id IS NULL`
+	}
+	if e := s.db.QueryRow(query).Scan(&unavailable); e != nil {
 		apiError(w, 500, e.Error())
 		return
 	}
-	reply(w, 200, map[string]any{"draining": draining, "active_tasks": active, "unarchived_tasks": unarchived, "ready": draining && active == 0 && unarchived == 0})
+	result := map[string]any{"draining": draining, "active_tasks": active, "unarchived_tasks": unavailable, "ready": draining && active == 0 && unavailable == 0}
+	if s.db.IsMySQL() {
+		// Keep unarchived_tasks as an alias for existing deployment scripts.
+		result["missing_checkpoints"] = unavailable
+	}
+	reply(w, 200, result)
 }

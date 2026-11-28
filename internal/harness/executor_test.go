@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"localharness/internal/sandbox"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sandbox"
 )
 
 func testExecutor(t *testing.T, workspace string, commands bool) (*Executor, *httptest.Server) {

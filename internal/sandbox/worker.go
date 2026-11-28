@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	toolspec "localharness/internal/tool"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 // Worker is only entered inside the fixed, read-only container image.

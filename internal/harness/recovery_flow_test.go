@@ -2,10 +2,10 @@ package harness
 
 import (
 	"context"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/recovery"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 	"encoding/json"
-	"localharness/internal/recovery"
-	"localharness/internal/taskdb"
-	"localharness/internal/taskstate"
 	"net/http"
 	"os"
 	"path/filepath"

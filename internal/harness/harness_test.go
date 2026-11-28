@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	toolspec "localharness/internal/tool"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 func fixture(t *testing.T, script string, confirm bool) (*Store, Binding) {

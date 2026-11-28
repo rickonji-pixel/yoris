@@ -1,8 +1,8 @@
-# 第三题：Local Plugin Agent Harness
+# yoris 使用指南
 
 当前宿主已接入标准 MCP stdio，以及自动通过 → 模型审核 → 人工兜底的审批链路。主任务与审批统一使用腾讯 TokenHub `ep-itcfepxk`，与恢复模型共用本服务 `config/service.local.json`（可由 HARNESS_CONFIG 指定）。HTTP 轮询游标、流式消息与人工确认继续使用原页面。
 
-编码工具现由独立执行器提供，默认使用 Docker 沙盒：当前目录直接读写、默认断网，内置文件/命令工具和本地 MCP 均在容器内运行。`exec_command` 仍需独立模型审核；新增 `request_permissions` 在审批通过后实际配置附加目录和受控联网。启动、具体变更命令与真实容器验收见 [SANDBOX.md](SANDBOX.md)，工具/协议见 [EXECUTOR.md](EXECUTOR.md)。当前源码已接入 SQLite 元信息、单 task 快照、COS 归档及模型辅助恢复，见 [RECOVERY.md](RECOVERY.md)。本机 8764 的旧沙盒进程尚未在本轮重启，不能据源码判断它已运行最新恢复逻辑。
+编码工具现由独立执行器提供，默认使用 Docker 沙盒：当前目录直接读写、默认断网，内置文件/命令工具和本地 MCP 均在容器内运行。`exec_command` 仍需独立模型审核；新增 `request_permissions` 在审批通过后实际配置附加目录和受控联网。启动、具体变更命令与真实容器验收见 [SANDBOX.md](SANDBOX.md)，工具/协议见 [EXECUTOR.md](EXECUTOR.md)。当前源码已接入 SQLite 元信息、单 task 快照、COS 归档、模型辅助恢复，以及 task 内上下文压缩和任务记忆，见 [RECOVERY.md](RECOVERY.md)。本机 8764 的旧沙盒进程尚未在本轮重启，不能据源码判断它已运行最新恢复逻辑。
 
 已新增 `harness start` / `sh scripts/start.sh` 统一启动：同机独立执行器、常驻基础沙盒、Web多任务；额外权限和第三方MCP继续隔离。传入 `--workspace` 和工作区外的 `--home`，可加 `--sandbox-cpus` / `--sandbox-memory`，完整示例见SANDBOX.md。原 `scripts/web.sh` 保留连接已有执行器/旧兼容模式的行为；本机后台服务使用 `scripts/start.sh`。
 
@@ -14,6 +14,21 @@
 
 已生成当前 macOS arm64 可执行文件 `outputs/harness`。需要 Python 3；自行构建需要 Go 1.25+，首次拉取 Go MCP SDK 依赖需要网络。内置 Python 服务不需要 pip 依赖。CLI 不监听端口；本机后台网页监听 `127.0.0.1:8764`。
 
+### 项目、会话和数据库
+
+网页左侧可新建项目或选择会话。首条消息自动创建会话；继续发送就在同一会话下新增任务。CLI 也走同一提交流程。
+
+```sh
+project_id=$(outputs/harness project-create '经营分析' | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+session_id=$(outputs/harness session-create '复购率口径' --project "$project_id" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+outputs/harness run '先梳理口径' --project "$project_id" --session "$session_id" --request-id "${session_id}-001"
+outputs/harness tasks --project "$project_id" --session "$session_id"
+```
+
+示例用前两步返回的编号提交任务。重发同一条消息沿用它的请求编号，新的一问换一个编号。使用 MySQL 时，先准备一个独立的 MySQL 8.4 数据库，给运行服务设置 `HARNESS_MYSQL_DSN`（Go MySQL 驱动连接串，例如 `user:password@tcp(127.0.0.1:3306)/harness`），再用同一环境启动网页或 CLI。首启安装表结构。默认 SQLite 用于保留现有本地安装；SQLite 的旧记录继续留在原库。当前版本和云端目标的差异见[云端上下文设计](CLOUD_AGENT_CONTEXT.md)。
+
+**已有 MySQL v1 库升级。** 在维护窗口先暂停接单，等待任务结束或保存检查点，停止所有连接该库的旧版网页和命令行进程，备份数据库。配置 `HARNESS_MYSQL_DSN` 后用新版运行 `outputs/harness projects`，它会核对工具参数并升级到 v2。可用 `SELECT version FROM taskdb_schema WHERE id=1` 确认结果为 2，再启动新版服务。迁移若中断可再次运行同一命令；若提示工具参数有分歧，按错误中的任务和调用编号核实旧数据后再试。要回退到旧程序，应配合恢复升级之前的数据库备份。
+
 ### 推荐：本地网页
 
 ```sh
@@ -24,6 +39,17 @@ sh scripts/service.sh restart
 ```
 
 打开 **http://127.0.0.1:8764**；默认工作区是当前项目，可直接安排读取代码、修改和运行测试。跨工作区访问或联网需由 Agent 调用权限工具，经审核后执行。网页显示动作、实际结果与审批，不默认展示协议封装/内部ID。插件查看/配置/启停与ZIP导入保持；Key仅加载到宿主，已有安装无需重新setup。通用发现验收见 [DISCOVERY_GUIDE.md](DISCOVERY_GUIDE.md)，原网页交互和历史证据见 [WEB_GUIDE.md](WEB_GUIDE.md) / [WEB_EVIDENCE.md](WEB_EVIDENCE.md)。
+
+本机的 8764 是已有的常驻进程。要试刚构建的版本，可以另外开一个临时工作区。终端打印的 `Local web` 就是这次实际监听的地址，按 Ctrl+C 结束该实例。
+
+```sh
+sh scripts/build.sh
+trial=$(mktemp -d)
+mkdir -p "$trial/workspace"
+sh scripts/start.sh --workspace "$trial/workspace" --home "$trial/runtime" --addr 127.0.0.1:0
+```
+
+全新安装需准备可用的 Docker 引擎，首次用 `sh scripts/build-sandbox.sh` 构建镜像。模型可通过环境变量 `HARNESS_MODEL_API_KEY`、`HARNESS_MODEL_BASE_URL` 和 `HARNESS_MODEL` 配置；已明确配置的本地服务文件按原有优先级生效。
 
 ### MCP 管理
 
@@ -174,7 +200,7 @@ sh scripts/test.sh
 
 `call` 的退出码 0 表示工具成功，失败为非零；`run` 的退出码 0 只表示模型正常结束，不保证用户目标成功，必须同时检查工具 ok/error 与最终说明。例如 FILE_EXISTS 或缺少工具时，模型可以正常说明未完成。模型可能产生不必要调用或对搜索结果过度推断，不保证其每句话无幻觉；可验证的执行事实以工具返回与实际产物为准。
 
-每次 run 有完整工具历史，但不保存跨任务对话。工具列表是启动快照，新装/启用工具在下一次 run 出现。审批后紧邻启动前重查 enabled、配置和清单：禁用返回 PLUGIN_DISABLED，快照变化返回 PLUGIN_CHANGED，需重新发起，不悄悄替换配置。等待输入不算进程已开始、不持注册表锁；不消除检查后极短并发窗口，不强行中断已启动进程。MCP只在任务内复用会话；没有插件商店、升级/卸载、上下文压缩、长期记忆或第五题依赖。
+每次 run 有完整工具历史，但不保存跨任务对话。工具列表是启动快照，新装/启用工具在下一次 run 出现。审批后紧邻启动前重查 enabled、配置和清单：禁用返回 PLUGIN_DISABLED，快照变化返回 PLUGIN_CHANGED，需重新发起，不悄悄替换配置。等待输入不算进程已开始、不持注册表锁；不消除检查后极短并发窗口，不强行中断已启动进程。MCP只在任务内复用会话；没有插件商店、升级/卸载、跨任务长期记忆或第五题依赖。已支持 task 内水位压缩、任务笔记和文件登记；配置、恢复及真实验收见 [Harness 关键设计笔记](HARNESS_KEY_POINTS.md#压缩的最短验收)。AGENTS.md 加载暂未实现。
 
 宿主仅按工具名拦截已拒绝工具的重试，不跨不同工具做业务意图比对；模型提示要求不绕过拒绝，但这不是全面防绕过或防提示注入保证。
 

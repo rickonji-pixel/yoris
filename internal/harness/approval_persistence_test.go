@@ -2,12 +2,13 @@ package harness
 
 import (
 	"context"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
 	"encoding/json"
-	"localharness/internal/taskdb"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -91,7 +92,21 @@ func TestHumanApprovalSurvivesProcessExit(t *testing.T) {
 }
 
 func TestShutdownKeepsPendingApproval(t *testing.T) {
+	t.Setenv("HARNESS_MYSQL_DSN", "")
 	s, _ := NewStore(t.TempDir(), "")
+	db, err := taskdb.Open(s.Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// A paused task must always expose a durable question to the next process.
+	_, err = db.Exec(`CREATE TRIGGER require_approval_before_pause BEFORE UPDATE OF status ON tasks
+		WHEN NEW.status='paused' AND NEW.pause_reason='approval' AND NOT EXISTS
+		(SELECT 1 FROM control_requests WHERE task_id=NEW.id AND kind='approval' AND applied=0)
+		BEGIN SELECT RAISE(ABORT,'pause without approval'); END`)
+	if err != nil {
+		t.Fatal(err)
+	}
 	r := crashRunner(s, "")
 	b := r.builtins["write_once"]
 	b.Approval = ApprovalReview
@@ -108,13 +123,67 @@ func TestShutdownKeepsPendingApproval(t *testing.T) {
 		t.Fatal("expected interruption")
 	}
 	state, e := LoadTaskState(s, "shutdown")
-	if e != nil || state.Status != "paused" || state.Call("wait").Status != "pending" {
+	if e != nil || state.Status != "paused" || state.PauseReason != "approval" || state.Call("wait").Status != "pending" {
 		t.Fatal(state, e)
 	}
-	db, _ := taskdb.Open(s.Home)
-	defer db.Close()
 	rows, e := db.Controls("shutdown")
 	if e != nil || len(rows) != 1 || rows[0].Decision != "" || rows[0].Applied {
 		t.Fatal(rows, e)
+	}
+}
+
+func TestDecisionWriteFailureKeepsApprovalPending(t *testing.T) {
+	t.Setenv("HARNESS_MYSQL_DSN", "")
+	store, err := NewStore(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := crashRunner(store, "")
+	b := r.builtins["write_once"]
+	b.Approval = ApprovalReview
+	r.builtins["write_once"] = b
+	r.Reviewer = func(context.Context, ReviewInput) Decision { return Decision{Action: Ask} }
+	r.Approve = func(_ context.Context, request ApprovalRequest) bool {
+		_, err := r.checkpoint.DB.Exec(`CREATE TRIGGER fail_decision BEFORE UPDATE OF decision ON control_requests BEGIN SELECT RAISE(ABORT,'test approval write failed'); END`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return true
+	}
+	client := testHTTP(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		reviewCalls(w, ToolCall{ID: "one", Type: "function", Function: FunctionCall{Name: "builtin__write_once", Arguments: "{}"}})
+	}))
+	_, err = (&Agent{TaskID: "approval-error", Client: &ModelClient{Key: "test", HTTP: client}, Runner: r}).Run(context.Background(), "write once")
+	if err == nil || !strings.Contains(err.Error(), "PERSISTENCE_ERROR") {
+		t.Fatal(err)
+	}
+	state, err := LoadTaskState(store, "approval-error")
+	if err != nil || len(state.Denied) != 0 || state.Call("one") == nil || state.Call("one").Status != "pending" {
+		t.Fatal(state, err)
+	}
+	if _, err = os.Stat(filepath.Join(store.Workspace, "marker")); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	db, err := taskdb.Open(store.Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	pending, err := db.Controls("approval-error")
+	if err != nil || len(pending) != 1 || pending[0].Decision != "" {
+		t.Fatal(pending, err)
+	}
+	if _, err = db.Exec("DROP TRIGGER fail_decision"); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Decide(pending[0].ID, state.ID, "approve"); err != nil {
+		t.Fatal(err)
+	}
+	r.Approve = func(context.Context, ApprovalRequest) bool { t.Error("asked twice"); return false }
+	client = testHTTP(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { reviewFinal(w, "done") }))
+	_, err = (&Agent{TaskID: state.ID, Resume: true, Client: &ModelClient{Key: "test", HTTP: client}, Runner: r}).Run(context.Background(), "")
+	marker, readErr := os.ReadFile(filepath.Join(store.Workspace, "marker"))
+	if err != nil || readErr != nil || string(marker) != "x" {
+		t.Fatal(string(marker), readErr, err)
 	}
 }

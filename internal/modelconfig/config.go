@@ -2,8 +2,8 @@
 package modelconfig
 
 import (
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/serviceconfig"
 	"fmt"
-	"localharness/internal/serviceconfig"
 	"net"
 	"net/url"
 	"os"

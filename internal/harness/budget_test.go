@@ -57,3 +57,32 @@ func TestExplicitTurnBudgetStopsAndKeepsCompletedFile(t *testing.T) {
 		t.Fatalf("aborted events=%d", aborted)
 	}
 }
+
+func TestProviderBudgetErrorCanResume(t *testing.T) {
+	t.Setenv("HARNESS_MYSQL_DSN", "")
+	store, err := NewStore(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	client := testHTTP(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		attempts++
+		if attempts == 1 {
+			http.Error(w, "PROVIDER_BUDGET_TEMPORARILY_LIMITED", 429)
+			return
+		}
+		reviewFinal(w, "ok")
+	}))
+	a := Agent{TaskID: "provider-budget", Client: &ModelClient{Key: "test", HTTP: client}, Runner: &Runner{Store: store}}
+	if _, err := a.Run(context.Background(), "test"); err == nil {
+		t.Fatal("accepted rate limit")
+	}
+	state, err := LoadTaskState(store, a.TaskID)
+	if err != nil || state.Status != "paused" || state.PauseReason != "interrupted" {
+		t.Fatal(state.Status, state.PauseReason, err)
+	}
+	a.Resume = true
+	if answer, err := a.Run(context.Background(), ""); err != nil || answer != "ok" {
+		t.Fatal(answer, err)
+	}
+}

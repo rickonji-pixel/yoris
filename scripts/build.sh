@@ -10,6 +10,9 @@ unset GOROOT
 "$GO_BIN" build -o .work/harness ./cmd/harness
 # The intermediate binary has compiled successfully; deliver that verified build.
 # Rename within this workspace instead of truncating a user's running binary.
-cp .work/harness .work/harness-release
-mv -f .work/harness-release outputs/harness
-printf 'Built: %s/outputs/harness\n' "$ROOT"
+cp .work/harness .work/yoris-release
+mv -f .work/yoris-release outputs/yoris
+# Existing launchers and packages use outputs/harness.
+ln -f outputs/yoris .work/harness-compat || cp outputs/yoris .work/harness-compat
+mv -f .work/harness-compat outputs/harness
+printf 'Built: %s/outputs/yoris\n' "$ROOT"

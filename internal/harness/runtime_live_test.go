@@ -2,10 +2,10 @@ package harness
 
 import (
 	"context"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/modelconfig"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 	"encoding/json"
 	"fmt"
-	"localharness/internal/modelconfig"
-	"localharness/internal/taskstate"
 	"os"
 	"path/filepath"
 	"testing"

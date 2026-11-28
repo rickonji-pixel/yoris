@@ -1,16 +1,17 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
 
-	"localharness/internal/approval"
-	"localharness/internal/recovery"
-	"localharness/internal/taskstate"
-	toolspec "localharness/internal/tool"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/approval"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/recovery"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 func (a *Agent) recoveryInput(d *TaskStore, c *taskstate.Call, b Binding, bindings map[string]Binding) recovery.Input {
@@ -57,7 +58,9 @@ func (a *Agent) recoveryInput(d *TaskStore, c *taskstate.Call, b Binding, bindin
 			continue
 		}
 		var e recovery.Evidence
-		if json.Unmarshal(raw, &e) != nil || e.OriginalAttempt != c.Attempts {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		if decoder.Decode(&e) != nil || e.OriginalAttempt != c.Attempts {
 			continue
 		}
 		if e.ID == "" {
@@ -117,7 +120,9 @@ func (a *Agent) runRecoveryProbe(ctx context.Context, d *TaskStore, parent *task
 			// An external tool's read-only claim does not justify replay after a crash.
 			result := Failure(p.Call.ID, "RECOVERY_PROBE_UNKNOWN", "上次核对调用已发出但结果未知，未自动重放；原调用仍需确认")
 			result.EffectsUnknown = true
-			d.CompleteCall(p.Call.ID, result)
+			if err := d.CompleteCall(p.Call.ID, result); err != nil {
+				return err
+			}
 			if err := d.Save(); err != nil {
 				return err
 			}
@@ -135,7 +140,7 @@ func (a *Agent) runRecoveryProbe(ctx context.Context, d *TaskStore, parent *task
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if result.Error != nil && (result.Error.Code == "PERSISTENCE_ERROR" || result.Error.Code == "RECOVERY_REQUIRED") {
+		if result.Error != nil && (result.Error.Code == "PERSISTENCE_ERROR" || result.Error.Code == "RECOVERY_REQUIRED" || result.Source == "host" && result.Error.Code == "TASK_CANCELLED") {
 			return fmt.Errorf("%s: %s", result.Error.Code, result.Error.Message)
 		}
 		// Runner deliberately leaves uncertain dispatch inflight. Record that as
@@ -143,7 +148,9 @@ func (a *Agent) runRecoveryProbe(ctx context.Context, d *TaskStore, parent *task
 		if p.Call.Status == "inflight" {
 			result.EffectsUnknown = true
 		}
-		d.CompleteCall(p.Call.ID, result)
+		if err := d.CompleteCall(p.Call.ID, result); err != nil {
+			return err
+		}
 		if err := d.Save(); err != nil {
 			return err
 		}

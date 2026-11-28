@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"localharness/internal/harness"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/harness"
 )
 
 func TestWebRestartResumeAndPrivateState(t *testing.T) {

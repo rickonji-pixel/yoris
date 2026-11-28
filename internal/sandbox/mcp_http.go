@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	mcpclient "localharness/internal/mcp"
-	toolspec "localharness/internal/tool"
+	mcpclient "e.coding.net/xverse-git/rickon-self/yoris/internal/mcp"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 type managedMCP struct {

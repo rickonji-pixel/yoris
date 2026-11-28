@@ -4,11 +4,11 @@ package recovery
 import (
 	"bytes"
 	"context"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/modelconfig"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 	"encoding/json"
 	"fmt"
 	"io"
-	"localharness/internal/modelconfig"
-	"localharness/internal/tool"
 	"net/http"
 	"strings"
 	"time"
@@ -93,6 +93,9 @@ func Advise(ctx context.Context, c modelconfig.Config, h *http.Client, in Input)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Key)
 	req.Header.Set("Content-Type", "application/json")
+	if e = modelconfig.RecordRequest(ctx, "recovery", body); e != nil {
+		return p, e
+	}
 	r, e := h.Do(req)
 	if e != nil {
 		return p, fmt.Errorf("recovery model unavailable")

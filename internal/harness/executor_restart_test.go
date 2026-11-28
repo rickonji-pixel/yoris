@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"localharness/internal/taskdb"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
 )
 
 func TestExecutorRestartResumesSavedResult(t *testing.T) {

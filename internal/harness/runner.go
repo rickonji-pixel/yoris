@@ -4,13 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"log/slog"
+	"os"
 	"reflect"
 	"time"
 
-	"localharness/internal/approval"
-	mcpclient "localharness/internal/mcp"
-	"localharness/internal/taskstate"
-	toolspec "localharness/internal/tool"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/approval"
+	mcpclient "e.coding.net/xverse-git/rickon-self/yoris/internal/mcp"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 type Event struct {
@@ -46,10 +50,51 @@ type Runner struct {
 	Emit            func(Event)
 }
 
+var toolLog = slog.New(slog.NewJSONHandler(os.Stderr, nil))
+
+// Limit individual log records. Large canonical results are available through
+// the receipt entry and its object reference even if the collector drops a log.
+func logValue(v any) any {
+	if v == nil {
+		return nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "invalid json"
+	}
+	if len(b) > 8192 {
+		return map[string]any{"bytes": len(b), "sha256": taskstate.Hash(b)}
+	}
+	return json.RawMessage(b)
+}
+
 // event 在配置了回调时转发运行事件；Emit 为空时静默忽略。
 func (r *Runner) event(e Event) {
 	if e.StepID == 0 {
 		e.StepID = r.StepID
+	}
+	if d := r.checkpoint; d != nil && d.DB != nil && d.DB.IsMySQL() && (e.Type == "tool_start" || e.Type == "tool_result" || e.Type == "tool_rejected") {
+		id := e.CallID
+		if id == "" && e.Response != nil {
+			id = e.Response.CallID
+		}
+		pos, attempt := -1, 0
+		if p := d.State.CurrentStep; p != nil {
+			for i, c := range p.Calls {
+				if c.ID == id {
+					pos = i + 1
+					attempt = c.Attempts
+					break
+				}
+			}
+			if p.RecoveryProbe != nil && p.RecoveryProbe.Call.ID == id {
+				attempt = p.RecoveryProbe.Call.Attempts
+			}
+		}
+		if e.Type == "tool_start" {
+			attempt++
+		}
+		toolLog.Info(e.Type, "session_id", d.State.SessionID, "task_id", d.State.ID, "step_no", e.StepID, "position_no", pos, "call_id", id, "attempt", attempt, "tool", e.Tool, "arguments", logValue(e.Arguments), "response", logValue(e.Response), "duration_ms", e.Milliseconds)
 	}
 	if r.Emit != nil {
 		r.Emit(e)
@@ -140,7 +185,7 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 	// Freeze the actual invocation before asking the user, not after their answer.
 	// 冻结顺序很关键：审批者看到的参数、配置与 workspace 必须就是最终执行的那一份。
 	workspace := r.Store.Workspace
-	if native != nil && r.executor != nil && b.Tool.Name != "current_time" {
+	if native != nil && r.executor != nil && b.Tool.Name != "current_time" && !isTaskTool(b.Tool.Name) {
 		workspace = r.executor.info.Workspace
 		p.Config = map[string]any{"execution_backend": r.executor.info.Backend, "executor_id": r.executor.info.ID, "executor_identity": r.executor.info.Identity, "executor_instance": r.executor.info.Instance}
 	}
@@ -225,20 +270,19 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 		}
 		return Failure(id, "USER_DENIED", "same tool and arguments were denied in this task; a revised request requires a new approval decision")
 	case Ask:
-		if r.checkpoint != nil {
-			r.checkpoint.State.Status = "paused"
-			r.checkpoint.State.PauseReason = "approval"
-			if e := r.checkpoint.Save(); e != nil {
-				return Failure(id, "PERSISTENCE_ERROR", e.Error())
-			}
-		}
 		approvalContext := &ApprovalContext{PluginID: p.Manifest.ID, Version: p.Manifest.Version, Workspace: invocation.Workspace, Config: approvalConfig(invocation.Config), Execution: r.executionContext(invocation, b, native != nil || peer != nil && peer.remote != nil)}
 		request := ApprovalRequest{Step: r.StepID, CallID: id, Tool: name, Arguments: invocation.Arguments, Context: approvalContext, Reason: decision.Reason}
 		r.event(Event{Type: "approval_required", CallID: id, Tool: name, Arguments: request.Arguments, Approval: approvalContext, Decision: &decision})
 		if r.Approve == nil {
 			return Failure(id, "APPROVAL_REQUIRED", "operation requires approval but no approver is configured")
 		}
-		approved := r.durableApprove(ctx, request, approvalBinding)
+		approved, err := r.durableApprove(ctx, request, approvalBinding)
+		if ctx.Err() != nil {
+			return Failure(id, "CANCELLED", ctx.Err().Error())
+		}
+		if err != nil {
+			return Failure(id, "PERSISTENCE_ERROR", err.Error())
+		}
 		if r.checkpoint != nil {
 			r.checkpoint.State.Status = "running"
 			r.checkpoint.State.PauseReason = ""
@@ -308,9 +352,10 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 				r.checkpoint.State.CurrentStep = &taskstate.Step{Number: r.StepID, Phase: "tools"}
 			}
 			raw, _ := json.Marshal(invocation.Arguments)
-			r.checkpoint.State.CurrentStep.Calls = append(r.checkpoint.State.CurrentStep.Calls, taskstate.Call{ID: id, Tool: name, Arguments: raw})
+			r.checkpoint.State.CurrentStep.Calls = append(r.checkpoint.State.CurrentStep.Calls, taskstate.Call{ID: id, Tool: name, Arguments: raw, Status: "pending"})
 			c = r.checkpoint.State.Call(id)
 		}
+		previous := *c
 		c.Status = "inflight"
 		c.Identity = identity
 		c.Invocation = &execution
@@ -319,8 +364,19 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 		if native != nil {
 			c.Semantics = toolspec.BuiltinSemantics(b.Tool.Name)
 		}
-		if err := r.checkpoint.Save(); err != nil {
+		if err := r.checkpoint.save(true); err != nil {
+			if errors.Is(err, taskdb.ErrDispatchCancelled) {
+				*c = previous
+				return Failure(id, "TASK_CANCELLED", err.Error())
+			}
 			return Failure(id, "PERSISTENCE_ERROR", err.Error())
+		}
+		// Persisting the intent can outlast the lease (e.g. a slow commit).
+		// A successor owns recovery of that intent; a stale caller must not send it.
+		if r.checkpoint.grant != nil {
+			if err := r.checkpoint.DB.CheckLease(callCtx, *r.checkpoint.grant); err != nil {
+				return Failure(id, "PERSISTENCE_ERROR", err.Error())
+			}
 		}
 	}
 	started = true // Execution can now produce effects.
@@ -338,7 +394,9 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 		if !response.OK && (response.Source == "host" || response.EffectsUnknown) {
 			return response
 		}
-		r.checkpoint.CompleteCall(id, response)
+		if err := r.checkpoint.CompleteCall(id, response); err != nil {
+			return Failure(id, "PERSISTENCE_ERROR", err.Error())
+		}
 		if err := r.checkpoint.Save(); err != nil {
 			return Failure(id, "PERSISTENCE_ERROR", err.Error())
 		}

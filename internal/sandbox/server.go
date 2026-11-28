@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	toolspec "localharness/internal/tool"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 type Info struct {

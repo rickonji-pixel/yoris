@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"localharness/internal/harness"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/harness"
 )
 
 // 上传上限略大于解压上限：ZIP 允许压缩后稍大（元数据），解压后仍受 4 MiB 约束。

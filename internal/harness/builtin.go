@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
-	toolspec "localharness/internal/tool"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 // 宿主保留命名空间；MCP 清单不可注册同名服务。
@@ -37,6 +37,11 @@ func (r *Runner) builtinRegistry() map[string]builtinTool {
 		}
 		for name, tool := range toolspec.Definitions(r.executor != nil && r.executor.info.Backend == "docker") {
 			r.builtins[name] = builtinTool{Tool: tool.Tool, Approval: tool.Approval, Execute: r.executeRemote}
+		}
+	}
+	if r.checkpoint != nil && r.checkpoint.State.Version >= 3 {
+		for name, tool := range r.taskTools() {
+			r.builtins[name] = tool
 		}
 	}
 	return r.builtins

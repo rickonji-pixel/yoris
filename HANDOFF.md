@@ -1,3 +1,33 @@
+## 2026-11-24 运行审查与真实交付验收
+
+修复了取消与完成并发时的状态冲突、审批写入失败误记拒绝、大整数恢复及网页展示、SQLite 取消后的补档和归档队列阻塞。修正新会话刷新串任务、返回活动会话时未接回事件、环境变量单独配置时启动失效，以及发布包缺少沙盒构建文件、示例插件沿用旧包。真实 Chrome、MySQL、SQLite、Docker 和真实 COS 读回均有验收。原 8764 常驻服务保留，隔离启动见[运行说明](outputs/README.md)。
+
+真实模型完成小型代码修复、同会话复述和 CSV 汇总。pflag 万行代码样本的业务修复正确，但新增测试错误，原任务和明确引导的跟进任务均耗尽预算，交付目录的全套测试未通过。全套回归日志在 `.work/full-review/`，独立工作区验收在 `.work/review-live-1124/`。
+
+## 2026-11-24 MySQL v2 精简与升级
+
+MySQL 从 13 表 82 列精简到 12 表 72 列。步骤通过任务与消息的步号查询；工具明细表在 `call_json.arguments` 保存一份调用参数；六个整份快照归档字段只留在 SQLite。字段、读写时机和上线操作见[表清单](outputs/CLOUD_AGENT_CONTEXT.md#mysql-inventory)与[升级说明](outputs/README.md)。
+
+已在真实 MySQL 8.4.11 上用旧程序制造有工具回执的暂停任务，再用新版升级、重发、换运行目录恢复并追问，工具共执行一次。完整项目回归和 MySQL Go 回归通过。模型回复为本机合成数据。现有后台服务和业务库未切换。
+
+## 2026-11-21 项目、会话与 MySQL 执行记录
+
+网页与 CLI 可建项目、开会话、连续提问和恢复任务；提交编号防止重复执行，同时发往同一会话的新任务返回冲突。配置 `HARNESS_MYSQL_DSN` 后原话、步骤、请求、工具回执、压缩版本及最新检查点入 MySQL；已完成问答可按项目跨会话搜索。既有 SQLite 安装升级项目层级。详见[实际读写与恢复顺序](outputs/CLOUD_AGENT_CONTEXT.md)与[验收用例](outputs/CLOUD_AGENT_CONTEXT.md#accept-projects)。
+
+独立 MySQL 实例、测试子进程和真实 Chrome 已验收；新测试中的模型与 COS 回包为合成数据。现有后台服务、用户工作区及历史任务未迁移到测试数据库。上线多用户需要增加身份/项目授权；自动领取、工作区换机恢复和附件正文索引另列在目标设计中。
+
+## 2026-11-09 上下文压缩、任务记忆与历史归档（已实现）
+
+后续参数调整：按用户要求改为 512K 窗口预留 8K、80%/30%；仅更新默认值与本地服务配置，压缩/恢复定向测试通过，二进制重建成功，未重复真实模型或 COS 调用。
+
+按用户授权先做不加载 AGENTS.md 的版本。新增 contextmgr 管输入估算、闭合 step 分组和摘要；state v3 区分活动 messages、task_memory、current_step、history_segments/objects。用户随后指定按 512K 窗口预留 8K，默认输入预算改为 504K、80% 触发、目标 30%（软目标）；摘要同用配置模型、计入 ModelCalls、不增加 step。当前总请求/工具/时间预算沿用原实现，未承诺无限长任务。
+
+文件引用由 Runtime 根据结构化 artifacts、内置写文件结果及模型显式登记保存；笔记更新不改旧前缀，下次压缩才刷新快照。大结果外置、旧历史不可变保存；先写历史再提交新 state，COS 先上传对象再覆盖 state。恢复直接使用压后的 messages，先处理原未完调用；v2 只允许任务工具增量签名迁移，其它环境变化仍拒绝。核心阅读：internal/contextmgr/context.go → internal/harness/compaction.go → task_tools.go/task_objects.go → internal/taskstate/context.go。设计正文、简短笔记、README 和恢复说明已同步。
+
+验收：完整 scripts/test.sh 通过（Go race/vet、53 Python、Node、真实 CLI/独立执行器；.work/context-regression.log）。新增连续压缩/模型中断恢复、摘要漏地址、记忆前缀稳定、摘要失败/取消/写盘失败、v2 迁移、依赖归档失败/对象损坏检查通过。真实 TokenHub 合成编码任务压缩 3 次、8 step、11 模型请求（含 3 次摘要）、4 文件登记；生成并运行 Python，独立复跑 PASS 42；删除临时本地 state/历史后从真实 COS 恢复通过（context-live.log）。该项为 trusted-host 临时执行器、固定测试审批器，只发送合成数据。
+
+真实 Colima/Docker 的文件/权限、MCP、任务恢复及共享容器进程清理通过（context-sandbox.log）；公网 example.com 的 Proxy CONNECT timeout 未解决，重启既有 DNS 适配服务后单项重跑仍失败（context-sandbox-network.log），不能声称容器整套全通过。未改网络实现，未用 mock 代替。没有做模型最大窗口压力测试或压缩提交瞬间断电实验。二进制已重建，8764 原进程未重启。源码尚未提交；保留此前 DESIGN 中完成判断与 AGENTS.md 后续讨论。复跑命令见 outputs/HARNESS_KEY_POINTS.md 的“压缩的最短验收”。
+
 ## 2026-11-09 可信内置语义与通用 MCP 恢复（已实现）
 
 用户确认：内置工具信任宿主语义，no_effect/idempotent直接回pending；外部MCP由恢复模型综合原调用、服务与全部工具定义寻找查询路径。本轮已实现，未写退款/邮件等逐业务恢复适配。独立恢复模型可多次inspect，再决定use_result/retry/wait/ask/skip；恢复业务结论标为recovery_model并附真实证据，保留内置write_file的recovery_verified核对。原参数重试仍走正常审批。

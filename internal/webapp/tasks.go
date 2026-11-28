@@ -2,7 +2,9 @@ package webapp
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -10,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"localharness/internal/harness"
-	"localharness/internal/taskdb"
-	"localharness/internal/taskstate"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/harness"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
 // pendingApproval 是一次待回答的审批；answered 防止同一审批被重复投递。
@@ -25,7 +27,8 @@ type pendingApproval struct {
 
 // run 是一个 Web 任务的内存状态，状态机为 running / waiting_approval / completed / failed / cancelled。
 type run struct {
-	dbHome                 string
+	taskScope
+	db                     *taskdb.DB
 	mu                     sync.Mutex
 	id, status, final, err string
 	goal                   string
@@ -41,13 +44,14 @@ type run struct {
 
 // runInput 是 POST /api/runs 的请求体：mode=agent 用 goal，mode=tool 用插件与工具。
 type runInput struct {
-	SessionID string         `json:"session_id"`
-	ResumeID  string         `json:"resume_id"`
-	Mode      string         `json:"mode"`
-	Goal      string         `json:"goal"`
-	PluginID  string         `json:"plugin_id"`
-	Tool      string         `json:"tool"`
-	Arguments map[string]any `json:"arguments"`
+	taskScope
+	ClientRequestID string         `json:"client_request_id"`
+	ResumeID        string         `json:"resume_id"`
+	Mode            string         `json:"mode"`
+	Goal            string         `json:"goal"`
+	PluginID        string         `json:"plugin_id"`
+	Tool            string         `json:"tool"`
+	Arguments       map[string]any `json:"arguments"`
 }
 
 // record 是 Runner 的事件回调：把事件追加进内存历史，并同步最终答案。
@@ -91,13 +95,7 @@ func (r *run) approve(ctx context.Context, request harness.ApprovalRequest) bool
 	approved := false
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	var db *taskdb.DB
-	if r.taskID != "" && request.RequestID != "" {
-		db, _ = taskdb.Open(r.dbHome)
-		if db != nil {
-			defer db.Close()
-		}
-	}
+	persisted := r.db != nil && request.RequestID != ""
 wait:
 	for {
 		select {
@@ -106,8 +104,8 @@ wait:
 		case approved = <-p.answer:
 			break wait
 		case <-ticker.C:
-			if db != nil {
-				c, e := db.Control(p.ID)
+			if persisted {
+				c, e := r.db.Control(p.ID)
 				if e == nil && c.Decision != "" {
 					approved = c.Decision == "approve"
 					break wait
@@ -124,16 +122,39 @@ wait:
 	return approved
 }
 
-// listRuns 只返回已有内存任务，不创建任务、不声称服务重启后还能恢复。
+// MySQL Agent runs belong to the shared queue. Direct tool runs belong to this process.
 func (s *Server) listRuns(w http.ResponseWriter, q *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	scope := queryScope(q)
+	if scope != (taskScope{}) {
+		var err error
+		scope, err = scope.resolve(s.db)
+		if err != nil {
+			hierarchyError(w, err)
+			return
+		}
+	}
 	items := []map[string]any{}
 	activeIDs := []string{}
+	if s.db.IsMySQL() {
+		rows, err := s.db.ListActiveTasks(scope.ProjectID, scope.SessionID)
+		if err != nil {
+			hierarchyError(w, err)
+			return
+		}
+		for _, t := range rows {
+			items = append(items, map[string]any{"id": t.ID, "goal": displayGoal(t.Goal), "status": t.Status, "created_at": t.Created, "task_id": t.ID, "project_id": t.ProjectID, "session_id": t.SessionID})
+			activeIDs = append(activeIDs, t.ID)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for i := len(s.order) - 1; i >= 0; i-- {
 		r := s.runs[s.order[i]]
+		if !scope.matches(r.ProjectID, r.SessionID) {
+			continue
+		}
 		r.mu.Lock()
-		items = append(items, map[string]any{"id": r.id, "goal": r.goal, "status": r.status, "created_at": r.createdAt, "task_id": r.taskID})
+		items = append(items, map[string]any{"id": r.id, "goal": r.goal, "status": r.status, "created_at": r.createdAt, "task_id": r.taskID, "project_id": r.ProjectID, "session_id": r.SessionID})
 		if !r.done {
 			activeIDs = append(activeIDs, r.id)
 		}
@@ -155,31 +176,61 @@ func (s *Server) startRun(w http.ResponseWriter, q *http.Request) {
 	if !body(w, q, &input) {
 		return
 	}
-	if input.SessionID != "" && !taskstate.ValidID.MatchString(input.SessionID) {
-		apiError(w, 400, "invalid session ID")
+	scope := queryScope(q)
+	if input.ProjectID == "" {
+		input.ProjectID = scope.ProjectID
+	}
+	if input.SessionID == "" {
+		input.SessionID = scope.SessionID
+	}
+	if !scope.matches(input.ProjectID, input.SessionID) {
+		apiError(w, 400, "请求中的项目或会话编号不一致")
 		return
 	}
-
-	if input.ResumeID != "" {
-		if input.Mode != "agent" {
-			apiError(w, 400, "only agent tasks can resume")
-			return
-		}
-		checkpoint, err := harness.LoadTaskState(s.config.Store, input.ResumeID)
-		if err != nil {
-			apiError(w, 400, err.Error())
-			return
-		}
-		input.Goal = checkpoint.Goal
+	if !input.valid() || (input.ClientRequestID != "" && !taskstate.ValidID.MatchString(input.ClientRequestID)) || (input.ResumeID != "" && !taskstate.ValidID.MatchString(input.ResumeID)) {
+		apiError(w, 400, "invalid project, session, task or client request ID")
+		return
+	}
+	if input.ResumeID != "" && input.Mode != "agent" {
+		apiError(w, 400, "only agent tasks can resume")
+		return
 	}
 	var binding harness.Binding
 	if input.Mode == "agent" {
 		// goal 是唯一必填内容；上限 16 KiB 防止把超长文本塞进模型上下文。
-		if strings.TrimSpace(input.Goal) == "" || (input.ResumeID == "" && len(input.Goal) > 16*1024) {
+		if input.ResumeID == "" && (strings.TrimSpace(input.Goal) == "" || len(input.Goal) > 16*1024) {
 			apiError(w, 400, "goal required, maximum 16 KiB")
 			return
 		}
+		if s.db.IsMySQL() {
+			s.enqueueRun(w, input)
+			return
+		}
 		if s.config.Client == nil {
+			if input.ResumeID == "" && input.ClientRequestID != "" {
+				scope, err := input.taskScope.resolve(s.db)
+				if err != nil {
+					hierarchyError(w, err)
+					return
+				}
+				if scope.ProjectID == "" {
+					scope.ProjectID = taskdb.DefaultProjectID
+				}
+				id, err := s.db.LookupSubmission(scope.ProjectID, scope.SessionID, input.ClientRequestID, input.Goal)
+				if err == nil {
+					task, err := s.db.Task(id)
+					if err != nil {
+						hierarchyError(w, err)
+						return
+					}
+					reply(w, 202, map[string]any{"id": id, "task_id": id, "session_id": task.SessionID, "project_id": task.ProjectID, "replay": true})
+					return
+				}
+				if !errors.Is(err, sql.ErrNoRows) {
+					hierarchyError(w, err)
+					return
+				}
+			}
 			apiError(w, 400, s.config.ModelError)
 			return
 		}
@@ -211,37 +262,50 @@ func (s *Server) startRun(w http.ResponseWriter, q *http.Request) {
 		apiError(w, 503, "server closing")
 		return
 	}
-	// Resuming the same persisted task twice would interleave its checkpoint writes.
-	if input.ResumeID != "" {
-		for _, existing := range s.runs {
-			existing.mu.Lock()
-			running := !existing.done && existing.taskID == input.ResumeID
-			existing.mu.Unlock()
-			if running {
+	runID := randomID()
+	r := &run{id: runID, taskScope: input.taskScope, goal: input.Goal, createdAt: time.Now(), status: "running", events: []json.RawMessage{}}
+	reserved := false
+	if input.Mode == "agent" {
+		r.db = s.db
+		row, replay, err := s.reserveRun(input, runID)
+		if err != nil {
+			s.mu.Unlock()
+			hierarchyError(w, err)
+			return
+		}
+		r.taskID = row.ID
+		r.taskScope = taskScope{row.ProjectID, row.SessionID}
+		r.goal = row.Goal
+		if input.ResumeID != "" && row.Revision > 0 {
+			r.goal = displayGoal(row.Goal)
+		}
+		if replay {
+			id := row.ID
+			if previous := s.latestRunLocked(row.ID); previous != nil {
+				id = previous.id
+			}
+			s.mu.Unlock()
+			reply(w, 202, runResponse(id, r, true))
+			return
+		}
+		reserved = input.ResumeID == "" || (row.Status == "queued" && row.Revision == 0)
+	} else {
+		r.goal = "使用工具：" + binding.Tool.Description
+		if r.taskScope != (taskScope{}) {
+			var err error
+			r.taskScope, err = r.taskScope.resolve(s.db)
+			if err != nil {
 				s.mu.Unlock()
-				apiError(w, 409, "this task is already running")
+				hierarchyError(w, err)
 				return
 			}
+		} else {
+			r.ProjectID = taskdb.DefaultProjectID
 		}
 	}
-	// Retain recent completed history, never evict a running/approval-waiting task.
 	s.pruneRunsLocked()
-
-	// 任务 ctx 继承服务 ctx，并叠加总超时（含审批等待）。
 	ctx, cancel := context.WithTimeout(s.ctx, s.config.Timeout)
-	goal := input.Goal
-	if input.Mode == "tool" {
-		goal = "使用工具：" + binding.Tool.Description
-	}
-	r := &run{id: randomID(), goal: goal, createdAt: time.Now(), status: "running", events: []json.RawMessage{}, cancel: cancel, ctx: ctx}
-	if input.Mode == "agent" {
-		taskID := r.id
-		if input.ResumeID != "" {
-			taskID = input.ResumeID
-		}
-		r.taskID = taskID
-		r.dbHome = s.config.Store.Home
-	}
+	r.ctx, r.cancel = ctx, cancel
 	s.runs[r.id] = r
 	s.order = append(s.order, r.id)
 	s.workers.Add(1)
@@ -260,12 +324,13 @@ func (s *Server) startRun(w http.ResponseWriter, q *http.Request) {
 		defer runner.Close()
 		var err error
 		if input.Mode == "agent" {
-			goal := s.withRuntimeContext(input.Goal)
-			taskID := r.id
-			if input.ResumeID != "" {
-				taskID = input.ResumeID
+			agent := &harness.Agent{
+				TaskID: r.taskID, SessionID: r.SessionID,
+				Reserved: reserved, Resume: input.ResumeID != "" && !reserved, Recover: true,
+				Client: s.config.Client, Runner: runner, PromptContext: s.runtimeContext(),
+				MaxTurns: s.config.MaxTurns, MaxCalls: s.config.MaxCalls,
 			}
-			_, err = (&harness.Agent{TaskID: taskID, Resume: input.ResumeID != "", Recover: true, SessionID: input.SessionID, Client: s.config.Client, Runner: runner, MaxTurns: s.config.MaxTurns, MaxCalls: s.config.MaxCalls}).Run(ctx, goal)
+			_, err = agent.Run(ctx, r.goal)
 		} else {
 			// 直接调用用 "web-<run id>" 作为 call_id，便于在事件流里追溯来源。
 			result := runner.Call(ctx, binding, input.Arguments, "web-"+r.id)
@@ -277,11 +342,17 @@ func (s *Server) startRun(w http.ResponseWriter, q *http.Request) {
 		runner.Close()
 		persistedStatus := ""
 		if r.taskID != "" {
-			if db, e := taskdb.Open(r.dbHome); e == nil {
-				if row, e := db.Task(r.taskID); e == nil {
-					persistedStatus = row.Status
+			if err != nil && reserved && !errors.Is(err, taskdb.ErrSessionBusy) {
+				status := "failed"
+				if ctx.Err() != nil {
+					status = "cancelled"
 				}
-				db.Close()
+				if cleanupErr := s.db.FinishQueued(r.taskID, status, err.Error()); cleanupErr != nil && !errors.Is(cleanupErr, taskdb.ErrConflict) {
+					err = fmt.Errorf("%w (release queued task: %v)", err, cleanupErr)
+				}
+			}
+			if row, e := s.db.Task(r.taskID); e == nil {
+				persistedStatus = row.Status
 			}
 		}
 		r.mu.Lock()
@@ -310,13 +381,145 @@ func (s *Server) startRun(w http.ResponseWriter, q *http.Request) {
 
 	}()
 
-	reply(w, 202, map[string]string{"id": r.id})
+	response := runResponse(r.id, r, false)
+	if input.ClientRequestID == "" {
+		// Legacy clients decode submission replies as a map of strings.
+		delete(response, "replay")
+	}
+	reply(w, 202, response)
 }
 
-// withRuntimeContext 在用户目标后追加宿主运行时说明；它只是相对路径基准，不是权限边界。
-func (s *Server) withRuntimeContext(goal string) string {
+func runResponse(id string, r *run, replay bool) map[string]any {
+	return map[string]any{"id": id, "task_id": r.taskID, "project_id": r.ProjectID, "session_id": r.SessionID, "replay": replay}
+}
+
+// The MySQL API only commits the submission. Independent workers consume it.
+func (s *Server) enqueueRun(w http.ResponseWriter, input runInput) {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		apiError(w, 503, "server closing")
+		return
+	}
+	var row taskdb.Task
+	var replay bool
+	var err error
+	if input.ResumeID != "" {
+		row, err = s.db.Task(input.ResumeID)
+		if err == nil && !input.matches(row.ProjectID, row.SessionID) {
+			err = sql.ErrNoRows
+		}
+		if err == nil {
+			if row.Status == "completed" {
+				replay = true
+			} else {
+				err = s.db.EnqueueResume(row.ID)
+			}
+		}
+	} else {
+		scope, e := input.taskScope.resolve(s.db)
+		if e != nil {
+			hierarchyError(w, e)
+			return
+		}
+		if scope.ProjectID == "" {
+			scope.ProjectID = taskdb.DefaultProjectID
+		}
+		id := randomID()
+		req := input.ClientRequestID
+		if req == "" {
+			req = id
+		}
+		var task string
+		task, replay, err = s.db.SubmitOrSteer(scope.ProjectID, scope.SessionID, id, req, input.Goal)
+		if err == nil {
+			row, err = s.db.Task(task)
+		}
+	}
+	if err != nil {
+		hierarchyError(w, err)
+		return
+	}
+	replyBody := map[string]any{"id": row.ID, "task_id": row.ID, "session_id": row.SessionID, "project_id": row.ProjectID}
+	if input.ClientRequestID != "" {
+		replyBody["replay"] = replay
+	}
+	reply(w, 202, replyBody)
+}
+
+// reserveRun is called under s.mu so concurrent requests cannot see a submission
+// before its in-memory worker is registered. The database serializes submissions across processes.
+func (s *Server) reserveRun(input runInput, id string) (taskdb.Task, bool, error) {
+	if input.ResumeID != "" {
+		row, err := s.db.Task(input.ResumeID)
+		if err != nil {
+			return row, false, err
+		}
+		if !input.matches(row.ProjectID, row.SessionID) {
+			return row, false, sql.ErrNoRows
+		}
+		for _, existing := range s.runs {
+			existing.mu.Lock()
+			busy := !existing.done && existing.taskID != "" && existing.SessionID == row.SessionID
+			existing.mu.Unlock()
+			if busy {
+				return row, false, taskdb.ErrSessionBusy
+			}
+		}
+		if row.Status == "completed" {
+			return row, true, nil
+		}
+		if row.Status == "cancelled" {
+			return row, false, taskdb.ErrConflict
+		}
+		return row, false, nil
+	}
+	scope, err := input.taskScope.resolve(s.db)
+	if err != nil {
+		return taskdb.Task{}, false, err
+	}
+	if scope.ProjectID == "" {
+		scope.ProjectID = taskdb.DefaultProjectID
+	}
+	requestID := input.ClientRequestID
+	if requestID == "" {
+		requestID = id
+	}
+	taskID, replay, err := s.db.Submit(scope.ProjectID, scope.SessionID, id, requestID, input.Goal)
+	if err != nil {
+		return taskdb.Task{}, false, err
+	}
+	row, err := s.db.Task(taskID)
+	return row, replay, err
+}
+
+// Caller holds s.mu. A resume may have a different live run ID.
+func (s *Server) latestRunLocked(taskID string) *run {
+	for i := len(s.order) - 1; i >= 0; i-- {
+		if r := s.runs[s.order[i]]; r.taskID == taskID {
+			return r
+		}
+	}
+	return nil
+}
+
+func (s *Server) runtimeContext() string {
 	data, _ := json.Marshal(map[string]string{"relative_path_base": s.config.Store.Workspace})
-	return goal + "\n\n[Host runtime context: " + string(data) + ". This is a relative-path base, NOT the host's global access boundary. Each available tool has its own capabilities, path contract and user-approved scope; do not impose this directory on other plugins. When a location is unknown, use available discovery tools before claiming files are absent or asking the user for an exact path. Follow tool contracts and actual results, never silently expand authorization. This context is not an additional task.]"
+	return "[Host runtime context: " + string(data) + ". This is a relative-path base, NOT the host's global access boundary. Each available tool has its own capabilities, path contract and user-approved scope; do not impose this directory on other plugins. When a location is unknown, use available discovery tools before claiming files are absent or asking the user for an exact path. Follow tool contracts and actual results, never silently expand authorization. This context is not an additional task.]"
+}
+
+func readCursor(w http.ResponseWriter, q *http.Request) (int, bool) {
+	after := 0
+	if raw := q.URL.Query().Get("after"); raw != "" {
+		var err error
+		after, err = strconv.Atoi(raw)
+		if err != nil || after < 0 {
+			apiError(w, 400, "invalid event cursor")
+			return 0, false
+		}
+	}
+	return after, true
 }
 
 // runRoute 处理 /api/runs/<id>：GET 增量拉取事件，POST 执行 cancel/approve。
@@ -326,12 +529,29 @@ func (s *Server) runRoute(w http.ResponseWriter, q *http.Request) {
 		apiError(w, 404, "invalid task route")
 		return
 	}
+	if len(parts) == 2 && parts[1] == "steering" && taskstate.ValidID.MatchString(parts[0]) {
+		s.olderSteering(w, q, parts[0])
+		return
+	}
 
 	s.mu.Lock()
 	r := s.runs[parts[0]]
 	s.mu.Unlock()
 	if r == nil {
+		if len(parts) == 1 && q.Method == http.MethodGet && taskstate.ValidID.MatchString(parts[0]) {
+			s.savedRun(w, q, parts[0])
+			return
+		}
+		if len(parts) == 2 && s.db.IsMySQL() && taskstate.ValidID.MatchString(parts[0]) {
+			s.savedRunAction(w, q, parts[0], parts[1])
+			return
+		}
 		apiError(w, 404, "task expired or unknown")
+		return
+	}
+
+	if !queryScope(q).matches(r.ProjectID, r.SessionID) {
+		hierarchyError(w, sql.ErrNoRows)
 		return
 	}
 
@@ -341,14 +561,9 @@ func (s *Server) runRoute(w http.ResponseWriter, q *http.Request) {
 		}
 
 		// after 是客户端已收到的事件序号，用于增量轮询而不是每次拉全量。
-		after := 0
-		if raw := q.URL.Query().Get("after"); raw != "" {
-			var err error
-			after, err = strconv.Atoi(raw)
-			if err != nil || after < 0 {
-				apiError(w, 400, "invalid event cursor")
-				return
-			}
+		after, ok := readCursor(w, q)
+		if !ok {
+			return
 		}
 
 		r.mu.Lock()
@@ -370,7 +585,7 @@ func (s *Server) runRoute(w http.ResponseWriter, q *http.Request) {
 		}
 
 		// done 只在事件已经追平时才为真，否则客户端会误以为任务结束而停止轮询。
-		data, _ := json.Marshal(map[string]any{"id": r.id, "goal": r.goal, "status": r.status, "events": r.events[after:end], "next": end, "pending": r.pending, "final": r.final, "error": r.err, "done": r.done && end == len(r.events)})
+		data, _ := json.Marshal(map[string]any{"id": r.id, "task_id": r.taskID, "project_id": r.ProjectID, "session_id": r.SessionID, "goal": r.goal, "status": r.status, "events": r.events[after:end], "next": end, "pending": r.pending, "final": r.final, "error": r.err, "done": r.done && end == len(r.events)})
 		r.mu.Unlock()
 		reply(w, 200, json.RawMessage(data))
 		return
@@ -382,18 +597,16 @@ func (s *Server) runRoute(w http.ResponseWriter, q *http.Request) {
 
 	switch parts[1] {
 	case "cancel":
-		var a struct{}
+		var a taskScope
 		if !body(w, q, &a) {
 			return
 		}
+		if !a.matches(r.ProjectID, r.SessionID) {
+			hierarchyError(w, sql.ErrNoRows)
+			return
+		}
 		if r.taskID != "" {
-			db, e := taskdb.Open(r.dbHome)
-			if e != nil {
-				apiError(w, 500, e.Error())
-				return
-			}
-			e = db.Cancel(r.taskID)
-			db.Close()
+			e := s.db.Cancel(r.taskID)
 			if e != nil {
 				apiError(w, 500, e.Error())
 				return
@@ -403,10 +616,15 @@ func (s *Server) runRoute(w http.ResponseWriter, q *http.Request) {
 		reply(w, 200, map[string]bool{"ok": true})
 	case "approve":
 		var a struct {
+			taskScope
 			ID      string `json:"approval_id"`
 			Approve *bool  `json:"approve"`
 		}
 		if !body(w, q, &a) {
+			return
+		}
+		if !a.matches(r.ProjectID, r.SessionID) {
+			hierarchyError(w, sql.ErrNoRows)
 			return
 		}
 		if a.Approve == nil {
@@ -423,18 +641,11 @@ func (s *Server) runRoute(w http.ResponseWriter, q *http.Request) {
 			return
 		}
 		if r.taskID != "" && r.pending.RequestID != "" {
-			db, e := taskdb.Open(r.dbHome)
-			if e != nil {
-				r.mu.Unlock()
-				apiError(w, 500, e.Error())
-				return
-			}
 			decision := "reject"
 			if *a.Approve {
 				decision = "approve"
 			}
-			e = db.Decide(a.ID, r.taskID, decision)
-			db.Close()
+			e := s.db.Decide(a.ID, r.taskID, decision)
 			if e != nil {
 				r.mu.Unlock()
 				apiError(w, 409, e.Error())

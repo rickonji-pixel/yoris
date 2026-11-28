@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"localharness/internal/sandbox"
-	toolspec "localharness/internal/tool"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sandbox"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 // Plain HTTP is limited to numeric loopback endpoints. Use TLS or an SSH tunnel across machines.

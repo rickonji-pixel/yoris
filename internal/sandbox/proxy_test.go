@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	toolspec "localharness/internal/tool"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 func TestPermissionSchemaAndProxyDestinations(t *testing.T) {

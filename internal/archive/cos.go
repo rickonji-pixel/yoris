@@ -4,11 +4,11 @@ package archive
 import (
 	"bytes"
 	"context"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/serviceconfig"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 	"fmt"
 	cos "github.com/tencentyun/cos-go-sdk-v5"
 	"io"
-	"localharness/internal/serviceconfig"
-	"localharness/internal/taskstate"
 	"net/http"
 	"net/url"
 	"strings"

@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"localharness/internal/harness"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/harness"
 )
 
 func TestZIPPreservesExecutableScriptMetadata(t *testing.T) {

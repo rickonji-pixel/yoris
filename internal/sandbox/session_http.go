@@ -5,7 +5,7 @@ import (
 	"io"
 	"net/http"
 
-	toolspec "localharness/internal/tool"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 func (e *Server) sandboxSessionHTTP(w http.ResponseWriter, r *http.Request) {

@@ -16,9 +16,9 @@ let server, browser;
   execFileSync('python3', ['-c', `
 import sqlite3,json,sys
 c=sqlite3.connect(sys.argv[1])
-c.execute("INSERT INTO sessions VALUES('saved-session','恢复测试','2026-11-08')")
+c.execute("INSERT INTO sessions(id,title,created_at) VALUES('saved-session','恢复测试','2026-11-08')")
 c.execute("INSERT INTO tasks(id,session_id,goal,status,pause_reason,updated_at) VALUES('saved-task','saved-session','合成恢复任务','paused','recovery_required','2026-11-08')")
-c.execute("INSERT INTO control_requests(id,task_id,kind,binding,step_no,payload,created_at) VALUES('saved-choice','saved-task','recovery','frozen',2,?,'2026-11-08')", (json.dumps({'tool':'external__notify','arguments':{'text':'synthetic notice'},'reason':'发送结果无法确认','warning':'重试可能重复发送'}),))
+c.execute("INSERT INTO control_requests(id,task_id,kind,binding,step_no,payload,created_at) VALUES('saved-choice','saved-task','recovery','frozen',2,?,'2026-11-08')", (json.dumps({'tool':'external__notify','arguments':{'text':'synthetic notice','order_id':9007199254740993},'reason':'发送结果无法确认','warning':'重试可能重复发送'}),))
 c.commit()
 `, path.join(work, 'state/runtime.sqlite')], {env});
   server = spawn(binary, [...common, 'serve', '--addr', '127.0.0.1:0'], {env, stdio: ['ignore', 'ignore', 'pipe']});
@@ -65,6 +65,7 @@ c.commit()
   const saved = page.locator('[data-task-id="saved-task"]');
   await saved.waitFor();
   assert.match(await saved.innerText(), /synthetic notice/);
+  assert.match(await saved.innerText(), /9007199254740993/);
   assert.equal(await saved.getByRole('button', {name:'继续任务', exact:true}).isDisabled(), true);
   await saved.getByRole('button', {name:'跳过（结果仍未知）', exact:true}).click();
   await page.waitForFunction(() => {

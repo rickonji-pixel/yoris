@@ -5,6 +5,7 @@
   const SESSION_KEY = 'harness03.run';
   const state = {
     token: '', bootstrap: null, plugins: [], run: null,
+    project: 'default', session: '', scopeVersion: 0, savedRequest: 0, saved: [], savedCursor: '',
     starting: false, cancelling: false, timer: null, polling: false,
     pollStopped: false, approvalDecision: null, preview: null,
     uploading: false, installing: false, fieldSequence: 0, pluginRequest: 0, tasks: [], activeID: '', taskRequest: 0
@@ -24,12 +25,15 @@
   const fieldNames = {root:'资料或保存目录',path:'路径',query:'查找关键词',limit:'最多返回条数',kind:'查找类型',filename:'文件名',content:'正文',text:'文本',prefix:'文本前缀',config:'执行设置',workspace:'相对路径基准',plugin_id:'插件',version:'版本',bytes:'字节数',matches:'匹配结果',entries:'目录内容',name:'名称',type:'类型',line:'行号',truncated:'结果已截断',scanned_files:'已扫描文件数'};
   function fieldName(key) { return Object.hasOwn(fieldNames,key) ? fieldNames[key] : key; }
   function readable(value) {
+    if (WireJSON.isRaw(value)) return WireJSON.display(value);
     if (Array.isArray(value)) return value.map(readable).join('\n\n');
     if (value && typeof value === 'object') return Object.entries(value).map(([key,item]) => `${fieldName(key)}：${readable(item)}`).join('\n');
     if (typeof value === 'boolean') return value ? '是' : '否';
     return value == null ? '（未提供）' : String(value);
   }
   function actionName(name) {
+    const taskActions = {builtin__task_memory_read: '查阅任务笔记', builtin__task_memory_update: '更新任务笔记', builtin__task_history_read: '查阅任务原文', builtin__history_search:'搜索项目历史', builtin__history_read:'读取历史原话'};
+    if (taskActions[name]) return taskActions[name];
     for (const plugin of state.plugins) for (const tool of plugin.manifest.tools || []) {
       if (`${plugin.manifest.id}__${tool.name}` === name) return `${plugin.manifest.name} · ${(tool.description || tool.name).split('。')[0]}`;
     }
@@ -66,15 +70,15 @@
       });
       const text = await response.text();
       let data;
-      try { data = text ? JSON.parse(text) : {}; }
-      catch (_) { throw new Error(`服务端返回了非 JSON 响应（HTTP ${response.status}）`); }
+      try { data = text ? WireJSON.parse(text) : {}; }
+      catch (error) { if (!(error instanceof SyntaxError)) throw error; throw new Error(`服务端返回了非 JSON 响应（HTTP ${response.status}）`); }
       // A run's error is a business outcome, not an unsuccessful HTTP request.
       if (!response.ok || (data && data.error && !options.runSnapshot)) {
         const err = new Error(`HTTP ${response.status} · ${errorText(data.error || response.statusText)}`);
         err.status = response.status;
         throw err;
       }
-      return data;
+      return options.page ? {rows:data, next:response.headers.get('X-Next-Cursor') || ''} : data;
     } catch (error) {
       if (error.name === 'AbortError') throw new Error('请求超时，执行状态未知。请重新同步，不要重复发起同一操作。');
       if (error instanceof TypeError) throw new Error('无法连接本地服务，请检查服务是否仍在运行。');
@@ -83,15 +87,120 @@
   }
 
   function active() { return Boolean(state.run && !state.run.done); }
+  function storageGet(key) {
+    try { return sessionStorage.getItem(key) || ''; } catch (_) { return ''; }
+  }
+  function storageSet(key, value) {
+    try { if (value) sessionStorage.setItem(key, value); else sessionStorage.removeItem(key); } catch (_) {}
+  }
+  function scopeQuery() {
+    const params = new URLSearchParams({project_id:state.project});
+    if (state.session) params.set('session_id',state.session);
+    return params.toString();
+  }
+  function fillSelect(select, rows, selected, placeholder) {
+    const options = rows.map(row => new Option(row.title || row.id, row.id));
+    if (placeholder) options.unshift(new Option(placeholder, ''));
+    select.replaceChildren(...options);
+    select.value = selected;
+  }
+  async function selectScope(project, session = '', rememberedRun = '') {
+    const generation = ++state.scopeVersion;
+    state.project = project; state.session = session; state.tasks = []; state.saved = []; state.savedCursor = ''; state.activeID = '';
+    state.taskRequest++; state.savedRequest++;
+    clearTask(); renderTranscript(); $('saved-tasks').replaceChildren();
+    $('goal').value = ''; $('session-picker').replaceChildren(new Option('新会话',''));
+    storageSet('harness03.project', project); storageSet('harness03.session', session);
+    try {
+      const list = await api('/api/sessions?project_id='+encodeURIComponent(project));
+      if (generation !== state.scopeVersion) return;
+      if (session && !list.some(s => s.id === session)) {
+        state.session = ''; storageSet('harness03.session','');
+      }
+      fillSelect($('session-picker'), list, state.session, '新会话');
+      await Promise.all([refreshTasks(),refreshSaved()]);
+      if (generation !== state.scopeVersion || state.starting || state.run) return;
+      const selected = state.tasks.find(t => t.id === rememberedRun && t.session_id === state.session)
+        || (state.session && state.tasks.find(t => t.session_id === state.session && t.id === state.activeID));
+      if (selected) attachRun(selected.id, true, selected.goal, selected.task_id || selected.id);
+    } catch (error) { if (generation === state.scopeVersion) message('history-error',error.message); }
+  }
+  async function loadProjects(preferred) {
+    const projects = await api('/api/projects');
+    const project = projects.some(p => p.id === preferred) ? preferred : 'default';
+    fillSelect($('project-picker'), projects, project);
+    return project;
+  }
+  function showSteering(box, taskID, page) {
+    const list = element('div');
+    box.replaceChildren(list);
+    box.hidden = !page?.messages?.length;
+    if (box.hidden) return;
+    const scope = scopeQuery();
+    function prependPage(batch) {
+      const rows = (batch.messages || []).map(item => {
+        const row = element('p', 'turn-question', item.text);
+        row.dataset.steerId = item.id;
+        return row;
+      });
+      list.prepend(...rows);
+      if (!batch.before) return;
+      const older = element('button','button small-button','查看更早的补充');
+      older.type = 'button';
+      list.prepend(older);
+      older.onclick = async () => {
+        older.disabled = true;
+        try {
+          const previous = await api('/api/runs/'+encodeURIComponent(taskID)+'/steering?'+scope+'&before='+encodeURIComponent(batch.before));
+          older.remove();
+          prependPage(previous);
+        } catch (error) {
+          older.disabled = false;
+          older.textContent = '重试加载更早的补充';
+          older.title = error.message;
+        }
+      };
+    }
+    box.prepend(element('small','muted','任务补充'));
+    prependPage(page);
+  }
+  function renderTranscript() {
+    const box = $('session-history');
+    box.replaceChildren();
+    if (state.session && state.savedCursor) box.append(earlierTurnsButton());
+    if (state.session) for (const t of state.saved) {
+      if (t.session_id !== state.session) continue;
+      if (state.run && state.run.taskID === t.id) break;
+      const turn = element('article');
+      turn.dataset.taskId = t.id;
+      turn.append(element('p','turn-question',t.goal));
+      if (t.steering?.messages?.length) {
+        const box = element('div');
+        showSteering(box, t.id, t.steering);
+        turn.append(box);
+      }
+      if (t.final) {
+        const answer = element('div','turn-answer');
+        HarnessRender.renderMarkdown(answer,t.final); turn.append(answer);
+      } else {
+        const labels = {failed:'执行失败',paused:'已暂停',cancelled:'已停止',running:'执行中',queued:'等待执行'};
+        turn.append(element('small','muted',labels[t.status] || t.status));
+      }
+      box.append(turn);
+    }
+    box.hidden = !box.children.length;
+    if (!state.run) $('welcome').hidden = !box.hidden;
+  }
   function busy() { return state.starting; }
   function syncControls() {
     const ready = Boolean(state.token);
     const occupied = busy();
-    $('goal').disabled = !ready || occupied || !state.bootstrap.model_ready;
-    $('ask').disabled = !ready || occupied || !state.bootstrap.model_ready || !$('goal').value.trim();
+    $('goal').disabled = !ready || occupied || !(state.bootstrap.model_ready || state.bootstrap.queued_workers);
+    $('ask').disabled = !ready || occupied || !(state.bootstrap.model_ready || state.bootstrap.queued_workers) || !$('goal').value.trim();
     $('ask').hidden = false;
     $('ask').setAttribute('aria-label', state.starting ? '正在提交任务' : '发送任务');
     $('new-task').disabled = !ready || occupied;
+    for (const id of ['project-picker','session-picker','add-project']) $(id).disabled = !ready || occupied;
     $('cancel').hidden = !active();
     $('cancel').disabled = !active() || state.cancelling;
     $('cancel').setAttribute('aria-label', state.cancelling ? '正在停止任务' : '停止任务');
@@ -121,9 +230,14 @@
       const status = element('span', `task-state ${task.status}`);
       const title = element('span', 'task-title', task.goal || '工具任务');
       button.append(status, title);
-      button.addEventListener('click', () => {
+      button.addEventListener('click', async () => {
         if (state.starting) return;
-        if (!state.run || state.run.id !== task.id) attachRun(task.id, true, task.goal);
+        if (task.session_id && task.session_id !== state.session) {
+          const project = state.project;
+          await selectScope(project, task.session_id);
+          if (state.project !== project || state.session !== task.session_id) return;
+        }
+        if (!state.run || state.run.id !== task.id) attachRun(task.id, true, task.goal,task.task_id || task.id);
         closeSidebar();
       });
       $('task-list').append(button);
@@ -133,12 +247,12 @@
   async function refreshTasks() {
     const request = ++state.taskRequest;
     try {
-      const result = await api('/api/runs');
+      const result = await api('/api/runs?'+scopeQuery());
       if (request !== state.taskRequest) return;
       if (!Array.isArray(result.tasks)) throw new Error('任务列表读取失败');
       state.tasks = result.tasks; state.activeID = result.active_id || '';
       renderTasks(); message('history-error', '');
-    } catch (error) { message('history-error', error.message); }
+    } catch (error) { if (request === state.taskRequest) message('history-error', error.message); }
   }
   function openSettings() { if (!$('settings-dialog').open) $('settings-dialog').showModal(); }
   function closeSidebar() { $('sidebar').classList.remove('open'); $('sidebar-backdrop').hidden = true; }
@@ -156,6 +270,7 @@
     state.cancelling = false;
     state.pollStopped = false;
     $('timeline').replaceChildren();
+    $('run-steering').replaceChildren(); $('run-steering').hidden = true;
     $('timeline-empty').hidden = false;
     $('welcome').hidden = false; $('conversation').hidden = true; $('activity').hidden = true;
     $('approval').hidden = true;
@@ -169,10 +284,11 @@
     persistRun();
     renderTasks();
   }
-  function attachRun(id, recovering = false, goal = '') {
+  function attachRun(id, recovering = false, goal = '', taskID = id) {
     clearTask();
     // Replaying from cursor 0 restores the entire timeline, not stale local data.
-    state.run = { id, cursor: 0, done: false, pending: null, eventCount: 0, modelRequests: 0, messageNodes: new Map(), toolNodes: new Map(), terminalHandled: false };
+    state.run = { id, taskID, cursor: 0, done: false, pending: null, eventCount: 0, modelRequests: 0, messageNodes: new Map(), toolNodes: new Map(), terminalHandled: false };
+    renderTranscript();
     showGoal(goal);
     $('chat-scroll').scrollTop = 0;
     $('run-id').textContent = recovering ? '正在恢复本次任务' : '任务已开始';
@@ -188,14 +304,34 @@
     message('global-error', '');
     syncControls();
     try {
+      payload.project_id = state.project;
+      payload.session_id = payload.session_id || state.session;
+      const fresh = payload.mode === 'agent' && !payload.resume_id;
+      if (fresh) {
+        const identity = JSON.stringify([payload.project_id,payload.session_id,payload.goal]);
+        let pending;
+        try { pending = JSON.parse(storageGet('harness03.submission')); } catch (_) {}
+        if (!pending || pending.identity !== identity) pending = {identity,id:crypto.randomUUID()};
+        storageSet('harness03.submission',JSON.stringify(pending));
+        payload.client_request_id = pending.id;
+      }
       const result = await api('/api/runs', { method: 'POST', body: payload });
       if (!result.id || typeof result.id !== 'string') throw new Error('服务端未返回有效任务 ID；不能确认任务已创建。');
+      if (fresh) storageSet('harness03.submission','');
+      if (payload.mode === 'agent' && result.session_id && result.session_id !== state.session) {
+        await selectScope(state.project, result.session_id);
+      }
       state.activeID = result.id;
-      attachRun(result.id, false, payload.goal || `使用工具：${actionName(payload.plugin_id + '__' + payload.tool)}`);
+      if (!active() || state.run.id !== result.id) attachRun(result.id, false, payload.goal || `使用工具：${actionName(payload.plugin_id + '__' + payload.tool)}`,result.task_id || result.id);
+      else if (fresh) {
+        state.pollStopped = false;
+        clearTimeout(state.timer);
+        poll();
+      }
       $('goal').value = ''; $('goal').rows = 2;
       if ($('settings-dialog').open) $('settings-dialog').close();
       closeSidebar();
-      refreshTasks();
+      refreshTasks(); refreshSaved();
     } catch (error) {
       message('global-error', `${error.message}${error.status === 409 ? ' 该任务可能已经在运行，请从任务列表查看；本次没有重复启动。' : ''}`);
     } finally {
@@ -205,6 +341,22 @@
   }
 
   function renderEvent(event, run) {
+    if (event.type === 'context_compacting' || event.type === 'context_compacted') {
+      $('activity').hidden = false;
+      $('activity-text').textContent = event.type === 'context_compacting' ? '正在整理任务上下文…' : '上下文已整理，继续执行…';
+      return;
+    }
+    if (event.type === 'worker_resumed') {
+      for (const node of run.messageNodes.values()) {
+        if (!node.complete) {
+          node.complete = true;
+          node.heading.textContent = '已中断 · 任务已恢复';
+          node.item.classList.add('has-error');
+        }
+      }
+      return;
+    }
+    if (event.type === 'model_usage') return;
     if (event.type === 'model_request') {
       run.modelRequests++;
       $('activity').hidden = false; $('activity-text').textContent = '正在思考…';
@@ -216,7 +368,7 @@
       if (!node) {
         const item = element('li', 'event event-assistant');
         const title = element('div', 'message-label');
-        title.append(element('span', 'mini-mark', 'h'), element('span', '', 'Harness'));
+        title.append(element('span', 'mini-mark', 'y'), element('span', '', 'yoris'));
         const heading = element('span', 'message-heading', '生成中');
         const body = element('div', 'event-message');
         title.append(heading); item.append(title, body);
@@ -236,7 +388,8 @@
       return;
     }
     if (event.tool) {
-      const id = event.call_id || (event.response && event.response.call_id) || `${event.step_id || 0}:${event.tool}`;
+      const call = event.call_id || (event.response && event.response.call_id) || event.tool;
+      const id = `${event.step_id || 0}:${call}`;
       let node = run.toolNodes.get(id);
       if (!node) {
         const item = element('li', 'event event-tool');
@@ -301,9 +454,13 @@
     const scroll = $('chat-scroll');
     const follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 130;
     if (snapshot.goal) showGoal(snapshot.goal);
+    if (snapshot.steering) {
+      showSteering($('run-steering'),run.taskID,snapshot.steering);
+      run.lastSteering = snapshot.steering.messages?.at(-1)?.id || '';
+    }
     for (const event of snapshot.events) renderEvent(event, run);
     run.cursor = snapshot.next; run.done = snapshot.done === true;
-    const labels = { running: '进行中', waiting_approval: '等待确认', completed: '已完成', failed: '执行失败', cancelled: '已停止', paused: '已暂停' };
+    const labels = { queued: '等待执行', running: '进行中', waiting_approval: '等待确认', completed: '已完成', failed: '执行失败', cancelled: '已停止', paused: '已暂停' };
     $('run-id').textContent = `本次任务 · ${run.eventCount} 项进展`;
     $('run-status').textContent = labels[snapshot.status] || '同步中';
     $('run-status').className = `badge ${snapshot.status === 'waiting_approval' ? 'warning' : snapshot.status === 'failed' ? 'error' : active() ? 'active' : ''}`;
@@ -323,7 +480,10 @@
       $('run-error').textContent = snapshot.error ? errorText(snapshot.error) : '';
       $('error-details').hidden = !snapshot.error;
       state.cancelling = false;
-      if (!run.terminalHandled) { run.terminalHandled = true; refreshPlugins(); refreshTasks(); }
+      if (snapshot.final && ![...run.messageNodes.values()].some(node => node.complete && node.text === snapshot.final)) {
+        renderEvent({type:'final', message_id:'saved-final', message:snapshot.final}, run);
+      }
+      if (!run.terminalHandled) { run.terminalHandled = true; refreshPlugins(); refreshTasks(); refreshSaved(); }
     }
     syncControls();
     if (follow) scroll.scrollTop = scroll.scrollHeight;
@@ -337,7 +497,7 @@
     const run = state.run;
     state.polling = true;
     try {
-      const snapshot = await api(`/api/runs/${encodeURIComponent(run.id)}?after=${run.cursor}`, { runSnapshot: true });
+      const snapshot = await api(`/api/runs/${encodeURIComponent(run.id)}?after=${run.cursor}&last_steering=${encodeURIComponent(run.lastSteering || '')}&${scopeQuery()}`, { runSnapshot: true });
       if (state.run !== run) return;
       if (snapshot.id !== run.id) throw new Error('任务 ID 不匹配，已停止同步以避免串任务。');
       showSnapshot(snapshot, run);
@@ -378,7 +538,7 @@
     $('reject').disabled = true;
     $('approval-feedback').textContent = '提交决定中…';
     try {
-      await api(`/api/runs/${encodeURIComponent(run.id)}/approve`, {
+      await api(`/api/runs/${encodeURIComponent(run.id)}/approve?${scopeQuery()}`, {
         method: 'POST', body: { approval_id: approvalID, approve }
       });
       if (state.run === run) $('approval-feedback').textContent = `已发送${approve ? '批准' : '拒绝'}，等待服务端结果…`;
@@ -403,7 +563,7 @@
     syncControls();
     if (run.pending) renderApproval(run.pending);
     try {
-      await api(`/api/runs/${encodeURIComponent(run.id)}/cancel`, { method: 'POST', body: {} });
+      await api(`/api/runs/${encodeURIComponent(run.id)}/cancel?${scopeQuery()}`, { method: 'POST', body: {} });
       if (state.run === run) {
         state.pollStopped = false;
         clearTimeout(state.timer);
@@ -432,17 +592,17 @@
       input.append(new Option('请选择', ''));
       if (enumValues.length) {
         enumValues.forEach((value, index) => input.append(new Option(printable(value), String(index))));
-        const selected = enumValues.findIndex((value) => value === current);
+        const selected = enumValues.findIndex((value) => JSON.stringify(value) === JSON.stringify(current));
         if (selected >= 0) input.value = String(selected);
       } else {
         input.append(new Option('是', 'true'), new Option('否', 'false'));
-        if (typeof current === 'boolean') input.value = String(current);
+        if (typeof current === 'boolean') input.value = WireJSON.display(current);
       }
     } else if (property.type === 'string') {
       input = element(toolField ? 'textarea' : 'input');
       if (toolField) input.rows = 2;
       else input.type = 'text';
-      if (current !== undefined) input.value = String(current);
+      if (current !== undefined) input.value = WireJSON.display(current);
     } else if (!['number', 'integer'].includes(property.type)) {
       input = element('textarea'); input.rows = 3; input.placeholder = '请输入 JSON';
       if (current !== undefined) input.value = JSON.stringify(current);
@@ -450,7 +610,7 @@
       input = element('input');
       input.type = 'number';
       input.step = property.type === 'integer' ? '1' : 'any';
-      if (current !== undefined) input.value = String(current);
+      if (current !== undefined) input.value = WireJSON.display(current);
     }
     input.id = id;
     input.name = key;
@@ -476,12 +636,9 @@
         value = raw;
       } else if (property.type === 'number' || property.type === 'integer') {
         if (raw.trim() === '') throw new Error(`${key}：请输入数字。`);
-        value = Number(raw);
-        if (!Number.isFinite(value) || (property.type === 'integer' && !Number.isSafeInteger(value))) {
-          throw new Error(`${key}：请输入${property.type === 'integer' ? '安全范围内的整数' : '有限数字'}。`);
-        }
+        value = WireJSON.number(raw);
       } else {
-        try { value = JSON.parse(raw); } catch (_) { throw new Error(`${key}：请输入合法 JSON。`); }
+        try { value = WireJSON.parse(raw); } catch (error) { throw new Error(`${key}：${error.message}`); }
       }
       return { value };
     }
@@ -605,7 +762,7 @@
         if (!plugin.enabled || busy()) return;
         let argumentsObject = Object.create(null);
         try {
-          if (rawMode) { argumentsObject = JSON.parse(rawInput.value); if (!argumentsObject || Array.isArray(argumentsObject) || typeof argumentsObject !== 'object') throw new Error('参数必须是 JSON 对象。'); }
+          if (rawMode) { argumentsObject = WireJSON.parse(rawInput.value); if (!argumentsObject || WireJSON.isRaw(argumentsObject) || Array.isArray(argumentsObject) || typeof argumentsObject !== 'object') throw new Error('参数必须是 JSON 对象。'); }
           for (const [key, field] of fields) {
             const parsed = field.read(true);
             if (!parsed.omitted) argumentsObject[key] = parsed.value;
@@ -697,7 +854,26 @@
   });
   $('new-task').addEventListener('click', () => {
     if (busy()) return;
-    clearTask(); $('goal').value = ''; $('goal').rows = 2; $('goal').focus(); closeSidebar();
+    selectScope(state.project); $('goal').rows = 2; $('goal').focus(); closeSidebar();
+  });
+  $('project-picker').addEventListener('change',event => selectScope(event.target.value));
+  $('session-picker').addEventListener('change',event => selectScope(state.project,event.target.value));
+  $('add-project').addEventListener('click',() => {
+    $('project-title').value = ''; message('project-error',''); $('project-dialog').showModal(); $('project-title').focus();
+  });
+  $('dismiss-project').addEventListener('click',() => $('project-dialog').close());
+  $('project-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const title = $('project-title').value.trim(); if (!title) return;
+    const button = event.currentTarget.querySelector('[type=submit]');
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const created = await api('/api/projects',{method:'POST',body:{title}});
+      await loadProjects(created.id); await selectScope(created.id);
+      $('project-dialog').close(); $('goal').focus();
+    } catch (error) { message('project-error',error.message); }
+    finally { button.disabled = false; }
   });
   $('goal').addEventListener('input', () => {
     $('goal').rows = Math.min(6, Math.max(2, $('goal').value.split('\n').length)); syncControls();
@@ -739,12 +915,26 @@
     if (!document.hidden && active() && !state.pollStopped) poll();
   });
 
-  async function refreshSaved() {
+  function earlierTurnsButton() {
+    const button = element('button','button small-button','查看更早的任务');
+    button.type = 'button';
+    button.onclick = () => { button.disabled = true; refreshSaved(true); };
+    return button;
+  }
+  async function refreshSaved(older = false) {
     const box = $('saved-tasks');
     if (!box) return;
+    const request = ++state.savedRequest;
     try {
-      const tasks = await api('/api/tasks');
+      const before = older === true && state.savedCursor;
+      const page = await api('/api/tasks?'+scopeQuery()+(before ? '&before='+encodeURIComponent(before) : ''), {page:true});
+      if (request !== state.savedRequest) return;
+      state.saved = before ? [...page.rows,...state.saved] : page.rows;
+      state.savedCursor = page.next;
+      const tasks = state.saved;
+      renderTranscript();
       box.replaceChildren();
+      if (state.savedCursor) box.append(earlierTurnsButton());
       const labels = {running:'未结束', completed:'已完成', paused:'已暂停', cancelled:'已取消', failed:'失败', queued:'等待执行'};
       for (const task of tasks) {
         const card = element('div', 'panel');
@@ -756,13 +946,24 @@
           card.append(details);
         } else if (task.status !== 'cancelled') {
           const button = element('button', '', '继续任务');
-          button.disabled = task.blocked || (task.controls || []).some(c => !c.decision) || busy()
+          button.disabled = task.blocked || (task.controls || []).some(c => ['approval','recovery'].includes(c.kind) && !c.decision) || busy()
             || state.tasks.some(r => r.task_id === task.id && ['running', 'waiting_approval'].includes(r.status));
-          button.onclick = () => startRun({mode:'agent', resume_id:task.id, goal:task.goal});
+          button.onclick = () => startRun({mode:'agent', resume_id:task.id, session_id:task.session_id, goal:task.goal});
           card.append(button);
         }
+        if (task.status === 'paused' || task.status === 'queued') {
+          const stop = element('button','','停止任务');
+          stop.onclick = async () => {
+            stop.disabled = true;
+            try {
+              await api('/api/task-controls',{method:'POST',body:{project_id:state.project,session_id:task.session_id,task_id:task.id,decision:'cancel'}});
+              await refreshSaved();
+            } catch (error) { stop.disabled = false; message('global-error',error.message); }
+          };
+          card.append(stop);
+        }
         for (const control of task.controls || []) {
-          if (task.status === 'cancelled' || control.decision || control.applied || control.kind === 'cancel') continue;
+          if (task.status === 'cancelled' || control.decision || control.applied || !['approval','recovery'].includes(control.kind)) continue;
           const panel = element('div', 'panel');
           const payload = control.payload || {};
           panel.append(element('p', '', payload.reason || '需要确认后才能继续'));
@@ -777,7 +978,7 @@
             button.onclick = async () => {
               button.disabled = true;
               try {
-                await api('/api/task-controls', {method:'POST', body:{task_id:task.id, request_id:control.id, decision}});
+                await api('/api/task-controls', {method:'POST', body:{project_id:state.project,session_id:task.session_id,task_id:task.id, request_id:control.id, decision}});
                 await refreshSaved();
               } catch (e) { button.disabled = false; message('global-error', e.message); }
             };
@@ -789,7 +990,7 @@
         if (task.archive_status === 'uploading') card.append(element('small', '', '归档尚未完成，本地状态仍保留。'));
         box.append(card);
       }
-    } catch (e) { box.textContent = e.message; }
+    } catch (e) { if (request === state.savedRequest) { box.textContent = e.message; renderTranscript(); } }
   }
   $('refresh-saved').addEventListener('click',refreshSaved);
   async function initialize() {
@@ -803,13 +1004,11 @@
       $('budget').textContent = `最多 ${bootstrap.max_turns} 次分析、${bootstrap.max_calls} 次操作，${bootstrap.timeout}`;
       $('connection').textContent = '已连接本地服务';
       $('connection').className = 'connection active';
-      message('model-note', bootstrap.model_ready ? '' : '智能分析尚未配置。请按启动说明在本机配置模型服务，勿把密钥填在问题里；现在仍可管理插件和直接使用能力。');
+      message('model-note', (bootstrap.model_ready || bootstrap.queued_workers) ? '' : '智能分析尚未配置。请按启动说明在本机配置模型服务，勿把密钥填在问题里；现在仍可管理插件和直接使用能力。');
       syncControls();
-      await Promise.all([refreshPlugins(), refreshTasks()]);
-      let saved;
-      try { saved = sessionStorage.getItem(SESSION_KEY); } catch (_) { /* No restoration available. */ }
-      const resumeID = saved || state.activeID;
-      if (resumeID) attachRun(resumeID, true, (state.tasks.find(task => task.id === resumeID) || {}).goal || '');
+      const saved = storageGet(SESSION_KEY);
+      const project = await loadProjects(storageGet('harness03.project'));
+      await Promise.all([refreshPlugins(), selectScope(project,storageGet('harness03.session'),saved)]);
     } catch (error) {
       $('connection').textContent = '连接失败';
       $('connection').className = 'connection error';

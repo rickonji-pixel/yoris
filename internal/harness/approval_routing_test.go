@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"localharness/internal/approval"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/approval"
 )
 
 func TestBuiltinAutomaticRouteAndHardChecks(t *testing.T) {

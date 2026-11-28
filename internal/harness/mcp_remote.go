@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"localharness/internal/sandbox"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sandbox"
 )
 
 func (r *Runner) startSandboxMCP(ctx context.Context, p Plugin) (*mcpPeer, error) {

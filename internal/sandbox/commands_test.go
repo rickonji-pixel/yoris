@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	toolspec "localharness/internal/tool"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 func TestCompletedCommandsDoNotBlockNewTasks(t *testing.T) {

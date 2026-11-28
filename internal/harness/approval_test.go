@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"localharness/internal/approval"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/approval"
 )
 
 // 只修改临时测试安装副本，不修改真实插件配置。

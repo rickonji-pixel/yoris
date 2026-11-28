@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	mcpclient "localharness/internal/mcp"
-	"localharness/internal/sandbox"
-	toolspec "localharness/internal/tool"
+	mcpclient "e.coding.net/xverse-git/rickon-self/yoris/internal/mcp"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sandbox"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 type mcpPeer struct {

@@ -222,7 +222,10 @@ class PluginTests(unittest.TestCase):
         content = "# 第三题待办\n\n- 真实插件读写\n"
         result = self.ok("reports", self.request("save", {"filename": "待办.md", "content": content}))
         target = self.reports / "待办.md"
-        self.assertEqual(result, {"path": str(target), "bytes": len(content.encode("utf-8"))})
+        self.assertEqual(result, {
+            "path": str(target), "bytes": len(content.encode("utf-8")),
+            "artifacts": [{"location": str(target), "description": "生成的报告文件"}],
+        })
         self.assertEqual(target.read_text(encoding="utf-8"), content)
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
 

@@ -14,8 +14,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	mcpclient "localharness/internal/mcp"
-	toolspec "localharness/internal/tool"
+	mcpclient "e.coding.net/xverse-git/rickon-self/yoris/internal/mcp"
+	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 func safeLocalPath(p string) bool {

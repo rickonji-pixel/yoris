@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"localharness/internal/modelconfig"
-	"localharness/internal/recovery"
-	"localharness/internal/taskstate"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/modelconfig"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/recovery"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
 // Real stdio MCP with intentionally non-special tool names. Recovery has no
@@ -241,7 +241,10 @@ func TestRecoveryMCPInspectionApprovalAndEvidenceGuards(t *testing.T) {
 }
 
 func TestRecoveryBuiltinSemanticsAreTrusted(t *testing.T) {
-	for _, name := range []string{"read_file", "stop_command", "write_file", "exec_command"} {
+	for name, trusted := range map[string]bool{
+		"read_file": true, "stop_command": true, "history_search": true,
+		"history_read": true, "session_files": true, "write_file": false, "exec_command": false,
+	} {
 		t.Run(name, func(t *testing.T) {
 			s, _ := NewStore(t.TempDir(), "")
 			d, e := OpenTask(s, "trusted", false)
@@ -254,7 +257,6 @@ func TestRecoveryBuiltinSemanticsAreTrusted(t *testing.T) {
 			calls := 0
 			model := recoveryPlanClient(t, []string{`{"action":"ask","reason":"无核对证据"}`}, func(recovery.Input) { calls++ })
 			e = (&Agent{Client: model, Runner: r}).recoverCalls(context.Background(), d, map[string]Binding{"builtin__" + name: {PluginID: builtinID, Tool: Tool{Name: name}}})
-			trusted := name == "read_file" || name == "stop_command"
 			if trusted && (e != nil || calls != 0 || d.State.Call("c").Status != "pending") {
 				t.Fatal(e, calls, d.State)
 			}

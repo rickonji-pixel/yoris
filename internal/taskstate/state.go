@@ -2,14 +2,14 @@
 package taskstate
 
 import (
-	"bytes"
 	"crypto/sha256"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 	"encoding/json"
 	"fmt"
 	"io"
-	"localharness/internal/tool"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"time"
 )
@@ -62,24 +62,31 @@ type RecoveryProbe struct {
 	Call         Call   `json:"call"`
 }
 type State struct {
-	Version        int             `json:"schema_version"`
-	Revision       int64           `json:"revision"`
-	ID             string          `json:"task_id"`
-	SessionID      string          `json:"session_id"`
-	Goal           string          `json:"goal"`
-	Signature      string          `json:"environment_signature"`
-	Status         string          `json:"status"`
-	PauseReason    string          `json:"pause_reason,omitempty"`
-	Error          string          `json:"error,omitempty"`
-	Messages       []Message       `json:"messages"`
-	CurrentStep    *Step           `json:"current_step"`
-	CompletedSteps int             `json:"completed_steps"`
-	Calls          int             `json:"tool_calls"`
-	Successful     int             `json:"successful_calls"`
-	ModelCalls     int             `json:"model_calls"`
-	Denied         map[string]bool `json:"denied,omitempty"`
-	Uncertain      map[string]bool `json:"uncertain,omitempty"`
-	Updated        time.Time       `json:"updated"`
+	AppliedRecoveryID string          `json:"-"`
+	SteeringIDs       []string        `json:"-"`
+	Version           int             `json:"schema_version"`
+	Revision          int64           `json:"revision"`
+	ID                string          `json:"task_id"`
+	SessionID         string          `json:"session_id"`
+	Goal              string          `json:"goal"`
+	Signature         string          `json:"environment_signature"`
+	Status            string          `json:"status"`
+	PauseReason       string          `json:"pause_reason,omitempty"`
+	Error             string          `json:"error,omitempty"`
+	PriorMessages     int             `json:"prior_messages,omitempty"` // bounded earlier user/assistant pairs in the stable prefix
+	Messages          []Message       `json:"messages"`
+	Context           *Context        `json:"context,omitempty"`
+	Memory            Memory          `json:"task_memory,omitempty"`
+	Objects           []Object        `json:"objects,omitempty"`
+	History           []History       `json:"history_segments,omitempty"`
+	CurrentStep       *Step           `json:"current_step"`
+	CompletedSteps    int             `json:"completed_steps"`
+	Calls             int             `json:"tool_calls"`
+	Successful        int             `json:"successful_calls"`
+	ModelCalls        int             `json:"model_calls"`
+	Denied            map[string]bool `json:"denied,omitempty"`
+	Uncertain         map[string]bool `json:"uncertain,omitempty"`
+	Updated           time.Time       `json:"updated"`
 }
 
 func (s *State) Call(id string) *Call {
@@ -124,7 +131,7 @@ func Decode(b []byte, id string) (State, error) {
 	if e != nil {
 		return s, e
 	}
-	if s.Version != 2 || s.ID != id || !ValidID.MatchString(id) {
+	if (s.Version != 2 && s.Version != 3) || s.ID != id || !ValidID.MatchString(id) {
 		return s, fmt.Errorf("incompatible checkpoint: legacy v1 requires explicit migration, never auto replay")
 	}
 	if !ValidID.MatchString(s.SessionID) || s.Revision < 0 || s.CompletedSteps < 0 || s.ModelCalls < 0 || s.Calls < 0 || s.Successful < 0 || s.Successful > s.Calls {
@@ -172,7 +179,22 @@ func Decode(b []byte, id string) (State, error) {
 	if s.Uncertain == nil {
 		s.Uncertain = map[string]bool{}
 	}
+	if err := s.ValidateContext(); err != nil {
+		return s, err
+	}
 	return s, nil
+}
+
+// JournalArguments keeps model input that can be embedded in a checkpoint.
+// Keep the original wire string in the assistant message even when it was
+// malformed, so the runtime can return an ordinary invalid-arguments result.
+func JournalArguments(wire string) json.RawMessage {
+	raw := json.RawMessage(wire)
+	var value json.RawMessage
+	if err := tool.DecodeStrict(raw, &value); err != nil {
+		return json.RawMessage("null")
+	}
+	return raw
 }
 
 // ValidateResume verifies the protocol reference before Agent indexes the saved assistant batch.
@@ -193,14 +215,13 @@ func (s *State) ValidateResume() error {
 		if tc.ID != c.ID || tc.Function.Name != c.Tool {
 			return fmt.Errorf("checkpoint call binding mismatch")
 		}
-		var expected, actual any
-		_ = json.Unmarshal([]byte(tc.Function.Arguments), &expected) // invalid model JSON is saved as null and rejected before dispatch
-		if e := json.Unmarshal(c.Arguments, &actual); e != nil {
-			return fmt.Errorf("checkpoint call arguments are invalid")
+		// DecodeStrict keeps integer identifiers exact and ignores JSON object
+		// member order, including old checkpoints that reserialized arguments.
+		var want, got any
+		if err := tool.DecodeStrict([]byte(tc.Function.Arguments), &want); err != nil {
+			want = nil // malformed model input was journaled as null
 		}
-		want, _ := json.Marshal(expected)
-		got, _ := json.Marshal(actual)
-		if !bytes.Equal(want, got) {
+		if err := tool.DecodeStrict(c.Arguments, &got); err != nil || !reflect.DeepEqual(want, got) {
 			return fmt.Errorf("checkpoint call arguments differ from model batch")
 		}
 		if c.Status == "done" {
