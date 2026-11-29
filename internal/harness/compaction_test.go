@@ -285,7 +285,7 @@ func TestLargeResultSavedBeforeContextReplacement(t *testing.T) {
 }
 
 func TestHistoricalReadPagesAreNotExternalizedAgain(t *testing.T) {
-	for _, name := range []string{"history_search", "history_read", "session_files"} {
+	for _, name := range []string{"history_read", "session_files"} {
 		t.Run(name, func(t *testing.T) {
 			store := TaskStore{contextConfig: contextmgr.Config{ToolResultBytes: 1024}, dir: t.TempDir()}
 			result, _ := json.Marshal(map[string]any{"text": strings.Repeat("原文", 700), "next_offset": 1400})

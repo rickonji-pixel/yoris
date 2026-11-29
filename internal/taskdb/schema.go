@@ -11,20 +11,42 @@ import (
 	"path/filepath"
 	"time"
 
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/archive"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/serviceconfig"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
 	"github.com/go-sql-driver/mysql"
 	"modernc.org/sqlite"
 )
 
 type DB struct {
 	*sql.DB
-	mysql bool
+	mysql   bool
+	reader  ArchiveReader
+	content ContentStore
 }
 
 func (d *DB) IsMySQL() bool { return d.mysql }
 
 func Open(home string) (*DB, error) {
 	if dsn := os.Getenv("HARNESS_MYSQL_DSN"); dsn != "" {
-		return openMySQL(dsn)
+		d, err := openMySQL(dsn, home)
+		if err != nil {
+			return nil, err
+		}
+		cfg, err := serviceconfig.Load()
+		if err != nil {
+			d.Close()
+			return nil, err
+		}
+		cloud, err := archive.New(cfg.COS)
+		if err != nil {
+			d.Close()
+			return nil, err
+		}
+		if cloud != nil {
+			d.SetArchiveReader(&sessionarchive.Files{Root: home, Prefix: cfg.COS.Prefix, Store: cloud})
+		}
+		return d, nil
 	}
 	if err := os.MkdirAll(home, 0700); err != nil {
 		return nil, err
@@ -32,6 +54,11 @@ func Open(home string) (*DB, error) {
 	path, err := filepath.Abs(filepath.Join(home, "runtime.sqlite"))
 	if err != nil {
 		return nil, err
+	}
+	// SQLite expects file:///C:/... on Windows, not percent-encoded backslashes.
+	path = filepath.ToSlash(path)
+	if len(path) >= 2 && path[1] == ':' {
+		path = "/" + path
 	}
 	u := url.URL{Scheme: "file", Path: path}
 	raw, err := sql.Open("sqlite", u.String()+"?_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)&_txlock=immediate")
@@ -129,7 +156,7 @@ PRAGMA user_version=1;`)
 	return tx.Commit()
 }
 
-func openMySQL(dsn string) (*DB, error) {
+func openMySQL(dsn, home string) (*DB, error) {
 	cfg, err := mysql.ParseDSN(dsn)
 	if err != nil || cfg.DBName == "" {
 		return nil, errors.New("HARNESS_MYSQL_DSN must specify a valid MySQL connection and database")
@@ -145,7 +172,9 @@ func openMySQL(dsn string) (*DB, error) {
 		raw.Close()
 		return nil, err
 	}
-	return &DB{DB: raw, mysql: true}, nil
+	db := &DB{DB: raw, mysql: true}
+	db.SetArchiveReader(&sessionarchive.Files{Root: home})
+	return db, nil
 }
 
 var mysqlTables = []string{
@@ -153,12 +182,12 @@ var mysqlTables = []string{
 	`CREATE TABLE IF NOT EXISTS projects(id VARCHAR(128) PRIMARY KEY,title TEXT NOT NULL,created_at VARCHAR(32) NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS sessions(id VARCHAR(128) PRIMARY KEY,project_id VARCHAR(128) NOT NULL,title TEXT NOT NULL,created_at VARCHAR(32) NOT NULL,
 		INDEX session_project(project_id,created_at), FOREIGN KEY(project_id) REFERENCES projects(id))`,
-	`CREATE TABLE IF NOT EXISTS tasks(id VARCHAR(128) PRIMARY KEY,session_id VARCHAR(128) NOT NULL,session_seq BIGINT NOT NULL,goal LONGTEXT NOT NULL,status VARCHAR(32) NOT NULL,
+	`CREATE TABLE IF NOT EXISTS tasks(id VARCHAR(128) PRIMARY KEY,session_id VARCHAR(128) NOT NULL,session_seq BIGINT NOT NULL,goal VARCHAR(71) NOT NULL,status VARCHAR(32) NOT NULL,
 		pause_reason TEXT NOT NULL DEFAULT (''),step BIGINT NOT NULL DEFAULT 0,phase VARCHAR(64) NOT NULL DEFAULT '',owner VARCHAR(255) NOT NULL DEFAULT '',
 		lease_epoch BIGINT NOT NULL DEFAULT 0,lease_until DATETIME(6) NULL, INDEX task_queue(status,lease_until,created_at,id),
 		reported_revision BIGINT NOT NULL DEFAULT 0,error LONGTEXT NOT NULL DEFAULT (''),created_at VARCHAR(32) NOT NULL,updated_at VARCHAR(32) NOT NULL,
 		UNIQUE KEY task_sequence(session_id,session_seq), INDEX tasks_updated(updated_at), INDEX tasks_created(created_at,id), FOREIGN KEY(session_id) REFERENCES sessions(id))`,
 	`CREATE TABLE IF NOT EXISTS control_requests(id VARCHAR(512) PRIMARY KEY,task_id VARCHAR(128) NOT NULL,kind VARCHAR(32) NOT NULL,binding LONGTEXT NOT NULL,
 		step_no BIGINT NOT NULL DEFAULT 0,payload JSON NOT NULL,decision VARCHAR(32) NOT NULL DEFAULT '',applied TINYINT NOT NULL DEFAULT 0,created_at VARCHAR(32) NOT NULL,INDEX control_task(task_id,kind,applied))`,
-	`CREATE TABLE IF NOT EXISTS task_submissions(id VARCHAR(255) PRIMARY KEY,project_id VARCHAR(128) NOT NULL,requested_session VARCHAR(128) NOT NULL,goal LONGTEXT NOT NULL,task_id VARCHAR(128) NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS task_submissions(id VARCHAR(255) PRIMARY KEY,project_id VARCHAR(128) NOT NULL,requested_session VARCHAR(128) NOT NULL,goal CHAR(64) NOT NULL,task_id VARCHAR(128) NOT NULL)`,
 }

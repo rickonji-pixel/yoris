@@ -14,7 +14,7 @@ func TestMySQLInheritClosedPartOfInterruptedTask(t *testing.T) {
 	if dsn == "" {
 		t.Skip("requires isolated MySQL")
 	}
-	db, err := openMySQL(dsn)
+	db, err := openMySQL(dsn, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func TestMySQLInheritClosedPartOfInterruptedTask(t *testing.T) {
 			role, text string
 		}{{1, 0, "assistant", "closed"}, {1, -1, "user", "never-answered"}, {2, 0, "assistant", "unclosed tool"}}
 		for _, m := range msgs {
-			if err = insertEntry(tx, id, m.step, m.pos, taskstate.Message{Role: m.role, Content: &m.text}); err != nil {
+			if err = db.insertEntry(tx, id, m.step, m.pos, taskstate.Message{Role: m.role, Content: &m.text}); err != nil {
 				tx.Rollback()
 				t.Fatal(err)
 			}

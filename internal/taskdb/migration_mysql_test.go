@@ -2,7 +2,6 @@ package taskdb
 
 import (
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -64,8 +63,8 @@ func TestMySQLSchemaMigration(t *testing.T) {
 	const marker = "SELECT version FROM taskdb_schema WHERE id=1"
 	checkCurrent := func() {
 		t.Helper()
-		checkInt(marker, 3)
-		checkInt(tables, 11)
+		checkInt(marker, mysqlSchemaVersion)
+		checkInt(tables, 13)
 		checkInt(tables+" AND table_name='steps'", 0)
 		checkInt(legacyColumns, 0)
 	}
@@ -83,85 +82,24 @@ func TestMySQLSchemaMigration(t *testing.T) {
 
 	openTogether()
 	checkCurrent()
-	exec("UPDATE taskdb_schema SET version=1")
-	exec(`ALTER TABLE tasks ADD archive_key TEXT NOT NULL DEFAULT (''), ADD archived_revision BIGINT NOT NULL DEFAULT 0,
-		ADD archive_hash VARCHAR(128) NOT NULL DEFAULT '', ADD archive_status VARCHAR(32) NOT NULL DEFAULT 'local',
-		ADD upload_revision BIGINT NOT NULL DEFAULT 0, ADD upload_hash VARCHAR(128) NOT NULL DEFAULT ''`)
-	exec(`CREATE TABLE steps(task_id VARCHAR(128) NOT NULL,step_no INT NOT NULL,phase VARCHAR(16) NOT NULL,PRIMARY KEY(task_id,step_no))`)
-	exec(`CREATE TABLE tool_calls(task_id VARCHAR(128), step_no INT,call_key CHAR(64),provider_call_id TEXT,tool_name TEXT,status VARCHAR(16),arguments_json LONGBLOB,call_json LONGBLOB)`)
-	if _, _, err := db.Submit(DefaultProjectID, "", "old-task", "req", "旧任务"); err != nil {
-		t.Fatal(err)
+	checkInt(columns+" AND (table_name='entries' AND column_name IN ('content','protocol_json') OR table_name='objects' AND column_name='body')", 0)
+	exec("ALTER TABLE entries ADD content LONGTEXT")
+	exec("INSERT INTO entries(session_id,context_seq,message_hash,task_id,step_no,position_no,role,byte_size,content) VALUES('old',1,REPEAT('a',64),'legacy',0,0,'user',8,'original')")
+	for _, v := range []int{1, 2, 3, 4} {
+		exec("UPDATE taskdb_schema SET version=?", v)
+		if err := initMySQL(raw); err == nil || !strings.Contains(err.Error(), "offline externalization") {
+			t.Fatalf("v%d accepted: %v", v, err)
+		}
+		checkInt(marker, v)
+		checkInt("SELECT COUNT(*) FROM entries WHERE content='original'", 1)
 	}
-	exec("INSERT INTO steps VALUES('old-task',1,'tools')")
-	original := json.RawMessage(`{ "nested": [9007199254740993, "<标签>", "\u4e2d\n\""] }`)
-	call, err := json.Marshal(map[string]any{"arguments": original, "call_id": "c", "status": "done"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	exec(`INSERT INTO tool_calls(task_id,step_no,call_key,provider_call_id,tool_name,status,arguments_json,call_json)
-		VALUES('old-task',1,'key','c','tool','done',?,?)`, strings.Replace(string(original), "9007199254740993", "9007199254740992", 1), call)
-	if err := initMySQL(raw); err == nil || !strings.Contains(err.Error(), "arguments_json differs") {
-		t.Fatalf("expected conflicting arguments to stop migration, got %v", err)
-	}
-	checkInt(marker, 1)
-	checkInt(legacyColumns, 7)
-	checkInt("SELECT COUNT(*) FROM steps", 1)
-	exec("UPDATE tool_calls SET arguments_json=?", []byte(original))
-
-	openTogether()
-	checkCurrent()
-	checkInt(tables+" AND table_name='tool_calls'", 0)
-	s, err := db.RuntimeCheckpoint("old-task")
-	if err != nil || s.Goal != "旧任务" {
-		t.Fatalf("lost checkpoint: goal=%q err=%v", s.Goal, err)
-	}
-	id, _, err := db.Submit(DefaultProjectID, "", "new-task", "req", "旧任务")
-	if err != nil || id != "old-task" {
-		t.Fatalf("lost submission: id=%q err=%v", id, err)
-	}
-
-	// A v1 upgrade can lose its connection between its ALTERs and the marker.
-	exec("UPDATE taskdb_schema SET version=1")
-	exec("ALTER TABLE tasks ADD archive_status VARCHAR(32) NOT NULL DEFAULT 'local'")
-	if err := initMySQL(raw); err != nil {
-		t.Fatal(err)
-	}
-	checkCurrent()
-
-	// A legacy first install may stop after creating some v1 tables, before
-	// creating the remaining runtime tables or inserting its version marker.
 	exec("DELETE FROM taskdb_schema")
-	exec("ALTER TABLE tasks ADD archive_status VARCHAR(32) NOT NULL DEFAULT 'local'")
-	exec("DROP TABLE context_views")
-	if err := initMySQL(raw); err != nil {
-		t.Fatal(err)
+	if err := initMySQL(raw); err == nil || !strings.Contains(err.Error(), "legacy unversioned") {
+		t.Fatal("unmarked legacy install accepted", err)
 	}
-	checkCurrent()
-	// Reproduce the real v2 shapes, including data written before message sequence numbers.
-	exec("UPDATE taskdb_schema SET version=2")
-	exec("ALTER TABLE entries DROP INDEX session_context,DROP INDEX session_message,DROP COLUMN session_id,DROP COLUMN context_seq,DROP COLUMN message_hash")
-	exec("DROP TABLE context_views")
-	exec("CREATE TABLE context_views(task_id VARCHAR(128),version INT,first_step INT,last_step INT,object_id CHAR(64), summary LONGTEXT,memory_view LONGTEXT,PRIMARY KEY(task_id,version))")
-	exec("INSERT INTO context_views VALUES('old-task',1,1,1,'old-history-archive','earlier summary','earlier refs')")
-	exec("ALTER TABLE model_attempts CHANGE input_refs request_body LONGBLOB NOT NULL")
-	body := []byte(`{"messages":[{"role":"user","content":"旧任务"}],"model":"test","tools":[]}`)
-	exec("INSERT INTO model_attempts(task_id,step_no,purpose,revision,request_body,created_at) VALUES('old-task',1,'main',0,?,?)", body, now())
-	openTogether()
-	checkCurrent()
-	checkInt("SELECT COUNT(*) FROM objects WHERE task_id='old-task' AND kind='legacy_view'", 1)
-	checkInt("SELECT COUNT(*) FROM context_views", 0)
-	checkInt("SELECT COUNT(*) FROM entries WHERE task_id='old-task' AND context_seq=1 AND session_id<>''", 1)
-	var aid int64
-	if err = db.QueryRow("SELECT id FROM model_attempts WHERE task_id='old-task'").Scan(&aid); err != nil {
-		t.Fatal(err)
-	}
-	replayed, err := db.AttemptBody(aid)
-	if err != nil || string(replayed) != string(body) {
-		t.Fatal("migration lost model input", string(replayed), err)
-	}
-	exec("UPDATE taskdb_schema SET version=4")
-	if err := initMySQL(raw); err == nil || !strings.Contains(err.Error(), "unsupported MySQL task schema version 4") {
+	checkInt("SELECT COUNT(*) FROM entries WHERE content='original'", 1)
+	exec("INSERT INTO taskdb_schema(id,version) VALUES(1,6)")
+	if err := initMySQL(raw); err == nil || !strings.Contains(err.Error(), "unsupported MySQL task schema version 6") {
 		t.Fatalf("future schema accepted: %v", err)
 	}
-	checkInt(marker, 4)
 }

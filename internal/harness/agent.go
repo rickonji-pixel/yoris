@@ -370,6 +370,10 @@ func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr err
 				runErr = fmt.Errorf("checkpoint final save: %w", e)
 				return
 			}
+			if disk.sessionLoop != nil {
+				// The committed final checkpoint already woke the session archiver.
+				return
+			}
 			archiveCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
 			if e := disk.ArchiveNow(archiveCtx); e != nil {
@@ -438,7 +442,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr err
 					continue
 				}
 				beforeSessionFiles = append(beforeSessionFiles, tool)
-				if name == "builtin__history_search" || name == "builtin__history_read" {
+				if name == "builtin__history_read" {
 					continue
 				}
 				beforeHistory = append(beforeHistory, tool)
@@ -472,6 +476,12 @@ func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr err
 				a.Runner.event(Event{Type: "final", Message: *last.Content})
 				return *last.Content, nil
 			}
+		}
+		if disk.State.RecoveryNotice != "" {
+			messages = append(messages, disk.State.RecoveredMessages...)
+			disk.State.RecoveredMessages = nil
+			messages = append(messages, textMessage("user", disk.State.RecoveryNotice))
+			disk.State.RecoveryNotice = ""
 		}
 		if e := disk.CheckControl(); e != nil {
 			checkpointStarted = true

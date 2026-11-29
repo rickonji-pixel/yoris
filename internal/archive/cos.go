@@ -9,6 +9,7 @@ import (
 	"fmt"
 	cos "github.com/tencentyun/cos-go-sdk-v5"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"strings"
@@ -42,9 +43,24 @@ func (c *COS) Put(ctx context.Context, key string, b []byte) error {
 	}
 	return nil
 }
+
+// Delete is intentionally optional on Store. Session archive GC only calls it
+// for a superseded snapshot key whose session and generation have been checked.
+func (c *COS) Delete(ctx context.Context, key string) error {
+	if _, err := c.client.Object.Delete(ctx, key); err != nil {
+		return fmt.Errorf("COS snapshot cleanup failed: %w", err)
+	}
+	return nil
+}
 func (c *COS) Get(ctx context.Context, key string) ([]byte, error) {
 	r, e := c.client.Object.Get(ctx, key, nil)
 	if e != nil {
+		if cos.IsNotFoundError(e) {
+			return nil, fmt.Errorf("COS object missing: %w", fs.ErrNotExist)
+		}
+		if r != nil && r.Response != nil && (r.StatusCode == http.StatusForbidden || r.StatusCode == http.StatusUnauthorized) {
+			return nil, fmt.Errorf("COS object read denied: %w", fs.ErrPermission)
+		}
 		return nil, fmt.Errorf("COS download failed: %w", e)
 	}
 	defer r.Body.Close()

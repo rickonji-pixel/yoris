@@ -1,40 +1,60 @@
 package taskdb
 
-import "database/sql"
+import (
+	"context"
+	"database/sql"
+)
 
 type PriorTurn struct{ ID, Question, Answer string }
 
-// OlderCompleted limits both row count and text fetched from MySQL. SQLite
-// keeps its protocol history in local checkpoints, so it supplies only IDs.
 func (d *DB) OlderCompleted(task string) ([]PriorTurn, error) {
-	const scope = ` FROM tasks self JOIN tasks t ON t.session_id=self.session_id AND t.session_seq<self.session_seq `
-	const recent = ` WHERE self.id=? AND t.status='completed' ORDER BY t.session_seq DESC LIMIT 4`
-	query := "SELECT t.id,'',''" + scope + recent
-	if d.IsMySQL() {
-		query = "SELECT t.id,LEFT(t.goal,513),LEFT(e.content,1025)" + scope +
-			` JOIN entries e ON e.task_id=t.id AND e.step_no=t.step AND e.position_no=0 AND e.role='assistant' AND e.content IS NOT NULL ` + recent
-	}
-	rows, err := d.Query(query, task)
+	rows, err := d.Query("SELECT t.id FROM tasks self JOIN tasks t ON t.session_id=self.session_id AND t.session_seq<self.session_seq WHERE self.id=? AND t.status='completed' ORDER BY t.session_seq DESC LIMIT 4", task)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var turns []PriorTurn
 	for rows.Next() {
-		var turn PriorTurn
-		if err = rows.Scan(&turn.ID, &turn.Question, &turn.Answer); err != nil {
+		var x PriorTurn
+		if err = rows.Scan(&x.ID); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		turns = append(turns, turn)
+		turns = append(turns, x)
 	}
-	return turns, rows.Err()
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	if d.mysql {
+		for i := range turns {
+			row, e := d.Task(turns[i].ID)
+			if e != nil {
+				return nil, e
+			}
+			turns[i].Question = row.Goal
+			turns[i].Answer, e = d.FinalAnswer(row.ID)
+			if e != nil {
+				return nil, e
+			}
+		}
+	}
+	return turns, nil
 }
-
 func (d *DB) FinalAnswer(id string) (string, error) {
-	if !d.IsMySQL() {
+	if !d.mysql {
 		return "", sql.ErrNoRows
 	}
-	var answer string
-	err := d.QueryRow(`SELECT e.content FROM tasks t JOIN entries e ON e.task_id=t.id AND e.step_no=t.step AND e.position_no=0 WHERE t.id=? AND t.status='completed' AND e.role='assistant' AND e.content IS NOT NULL`, id).Scan(&answer)
-	return answer, err
+	var step int
+	if err := d.QueryRow("SELECT step FROM tasks WHERE id=? AND status='completed'", id).Scan(&step); err != nil {
+		return "", err
+	}
+	m, err := d.ReadEntry(context.Background(), id, step, 0)
+	if err != nil {
+		return "", err
+	}
+	if m.Content == nil {
+		return "", nil
+	}
+	return *m.Content, nil
 }

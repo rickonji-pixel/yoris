@@ -17,10 +17,10 @@ import (
 func installRuntimeSchema(ctx context.Context, conn *sql.Conn) error {
 	for _, ddl := range []string{
 		`task_checkpoints(task_id VARCHAR(128) PRIMARY KEY,revision BIGINT NOT NULL,payload LONGBLOB NOT NULL)`,
-		`entries(session_id VARCHAR(128) NOT NULL,context_seq BIGINT NOT NULL,message_hash CHAR(64) NOT NULL, task_id VARCHAR(128) NOT NULL,step_no INT NOT NULL,position_no INT NOT NULL,role VARCHAR(16) NOT NULL,content LONGTEXT,protocol_json LONGBLOB NOT NULL,PRIMARY KEY(task_id,step_no,position_no), UNIQUE KEY session_context(session_id,context_seq), KEY session_message(session_id,message_hash), FULLTEXT KEY ft_entries_content (content) WITH PARSER ngram)`,
+		`entries(session_id VARCHAR(128) NOT NULL,context_seq BIGINT NOT NULL,message_hash CHAR(64) NOT NULL, task_id VARCHAR(128) NOT NULL,step_no INT NOT NULL,position_no INT NOT NULL,role VARCHAR(16) NOT NULL,byte_size BIGINT NOT NULL,artifact_id CHAR(64) NULL,confirmed_missing TINYINT NOT NULL DEFAULT 0,PRIMARY KEY(task_id,step_no,position_no), UNIQUE KEY session_context(session_id,context_seq), KEY session_message(session_id,message_hash))`,
 		`model_attempts(id BIGINT PRIMARY KEY AUTO_INCREMENT,task_id VARCHAR(128) NOT NULL,step_no INT NOT NULL,purpose VARCHAR(16) NOT NULL,revision BIGINT NOT NULL,input_refs LONGBLOB NOT NULL,created_at VARCHAR(32) NOT NULL,INDEX(task_id,step_no,id))`,
-		`context_views(session_id VARCHAR(128) PRIMARY KEY,version INT NOT NULL,covered_through_seq BIGINT NOT NULL,summary LONGTEXT NOT NULL,memory_view LONGTEXT NOT NULL)`,
-		`objects(task_id VARCHAR(128) NOT NULL,object_id CHAR(64) NOT NULL,kind VARCHAR(32) NOT NULL,byte_size BIGINT NOT NULL,storage_key TEXT NOT NULL,body LONGBLOB,PRIMARY KEY(task_id,object_id))`,
+		`context_views(session_id VARCHAR(128) PRIMARY KEY,version INT NOT NULL,covered_through_seq BIGINT NOT NULL,summary CHAR(64) NOT NULL,memory_view CHAR(64) NOT NULL)`,
+		`objects(task_id VARCHAR(128) NOT NULL,object_id CHAR(64) NOT NULL,kind VARCHAR(32) NOT NULL,byte_size BIGINT NOT NULL,storage_key TEXT NOT NULL,body_sha CHAR(64),archived TINYINT NOT NULL DEFAULT 0, KEY pending_body(task_id,archived,body_sha),PRIMARY KEY(task_id,object_id))`,
 	} {
 		if _, err := conn.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+ddl+" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"); err != nil {
 			return err
@@ -29,8 +29,8 @@ func installRuntimeSchema(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
-func insertInitialRuntime(tx *sql.Tx, s taskstate.State) error {
-	payload, err := json.Marshal(s)
+func (d *DB) insertInitialRuntime(tx *sql.Tx, s taskstate.State) error {
+	payload, err := d.encodeCheckpoint(tx, s, false)
 	if err != nil {
 		return err
 	}
@@ -39,7 +39,7 @@ func insertInitialRuntime(tx *sql.Tx, s taskstate.State) error {
 		return err
 	}
 	if s.Goal != "" {
-		return insertEntry(tx, s.ID, 0, 0, taskstate.Message{Role: "user", Content: &s.Goal})
+		return d.insertEntry(tx, s.ID, 0, 0, taskstate.Message{Role: "user", Content: &s.Goal})
 	}
 	return nil
 }
@@ -48,11 +48,23 @@ func updateInitialRuntimeStatus(tx *sql.Tx, taskID, status, reason string) error
 	if err := tx.QueryRow(`SELECT payload FROM task_checkpoints WHERE task_id=? FOR UPDATE`, taskID).Scan(&payload); err != nil {
 		return err
 	}
-	s, err := readCheckpoint(tx, payload, taskID)
-	if err != nil {
+	var compact compactCheckpoint
+	if err := json.Unmarshal(payload, &compact); err != nil {
 		return err
 	}
+	s := compact.State
+	var err error
+	if s.ID == "" {
+		s, err = taskstate.Decode(payload, taskID)
+		if err != nil {
+			return err
+		}
+	} else if s.ID != taskID {
+		return fmt.Errorf("checkpoint task mismatch")
+	}
 	prev := s.Revision
+	// A task failed before its first execution keeps revision zero so a direct
+	// retry can still claim it. Its accepted messages have not changed.
 	if prev > 0 {
 		s.Revision++
 		if err = changed(tx.Exec(`UPDATE tasks SET reported_revision=? WHERE id=? AND reported_revision=?`, s.Revision, taskID, prev)); err != nil {
@@ -60,7 +72,15 @@ func updateInitialRuntimeStatus(tx *sql.Tx, taskID, status, reason string) error
 		}
 	}
 	s.Status, s.Error, s.Updated = status, reason, time.Now().UTC()
-	payload, err = encodeCheckpoint(tx, s)
+	if status == "paused" {
+		s.PauseReason = "recovery"
+	}
+	if compact.State.ID != "" {
+		compact.State = s
+		payload, err = json.Marshal(compact)
+	} else {
+		payload, err = json.Marshal(s)
+	}
 	if err != nil {
 		return err
 	}
@@ -68,6 +88,24 @@ func updateInitialRuntimeStatus(tx *sql.Tx, taskID, status, reason string) error
 }
 
 func (d *DB) RuntimeCheckpoint(id string) (taskstate.State, error) {
+	return d.runtimeCheckpoint(id, -1, nil, false)
+}
+func (d *DB) RuntimeCheckpointWithMessages(id string, revision int64, messages []taskstate.Message) (taskstate.State, error) {
+	if revision < 0 {
+		return taskstate.State{}, fmt.Errorf("invalid snapshot revision")
+	}
+	return d.runtimeCheckpoint(id, revision, messages, false)
+}
+
+// A previously published snapshot may be older than the authoritative checkpoint.
+// Its messages are a hash-checked read cache, never an execution state to replay.
+func (d *DB) RuntimeCheckpointFromPreviousMessages(id string, revision int64, messages []taskstate.Message) (taskstate.State, error) {
+	if revision < 0 {
+		return taskstate.State{}, fmt.Errorf("invalid snapshot revision")
+	}
+	return d.runtimeCheckpoint(id, revision, messages, true)
+}
+func (d *DB) runtimeCheckpoint(id string, expected int64, supplied []taskstate.Message, previous bool) (taskstate.State, error) {
 	var payload []byte
 	var revision int64
 	var session, status string
@@ -80,7 +118,10 @@ func (d *DB) RuntimeCheckpoint(id string) (taskstate.State, error) {
 	if err != nil {
 		return taskstate.State{}, err
 	}
-	s, err := readCheckpoint(tx, payload, id)
+	if expected >= 0 && (expected > revision || !previous && revision != expected) {
+		return taskstate.State{}, ErrConflict
+	}
+	s, err := d.readCheckpoint(context.Background(), tx, payload, id, supplied, previous)
 	if err == nil && (s.Revision != revision || s.SessionID != session || s.Status != status && status != "running" && status != "queued") {
 		err = fmt.Errorf("task checkpoint metadata differs from task row")
 	}
@@ -115,7 +156,11 @@ type RuntimeObject struct {
 
 func (d *DB) RuntimeObject(task, id string) (RuntimeObject, error) {
 	var o RuntimeObject
-	err := d.QueryRow(`SELECT object_id,kind,byte_size,storage_key,body FROM objects WHERE task_id=? AND object_id=?`, task, id).Scan(&o.ID, &o.Kind, &o.Size, &o.Key, &o.Data)
+	var sha *string
+	err := d.QueryRow(`SELECT object_id,kind,byte_size,storage_key,body_sha FROM objects WHERE task_id=? AND object_id=?`, task, id).Scan(&o.ID, &o.Kind, &o.Size, &o.Key, &sha)
+	if err == nil && sha != nil {
+		o.Data, err = d.content.GetContent(context.Background(), *sha)
+	}
 	return o, err
 }
 
@@ -133,7 +178,7 @@ func (d *DB) RecordAttempt(ctx context.Context, task, owner string, rev int64, s
 	if err = checkCancellation(tx, task, ErrDispatchCancelled); err != nil {
 		return err
 	}
-	refs, err := encodeRequest(tx, session, task, body)
+	refs, err := d.encodeRequest(tx, session, task, body)
 	if err != nil {
 		return err
 	}
@@ -143,7 +188,7 @@ func (d *DB) RecordAttempt(ctx context.Context, task, owner string, rev int64, s
 	return tx.Commit()
 }
 
-func insertEntry(tx *sql.Tx, id string, step, pos int, m taskstate.Message) error {
+func (d *DB) insertEntry(tx *sql.Tx, id string, step, pos int, m taskstate.Message) error {
 	b, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -168,30 +213,31 @@ func insertEntry(tx *sql.Tx, id string, step, pos int, m taskstate.Message) erro
 	if err = tx.QueryRow("SELECT COALESCE(MAX(context_seq),0)+1 FROM entries WHERE session_id=?", session).Scan(&seq); err != nil {
 		return err
 	}
-	// Keep the searchable body in content exactly once. All other protocol fields
-	// retain their native types, including raw tool arguments and reasoning details.
-	extra := m
-	extra.Content = nil
-	fields, err := json.Marshal(extra)
+	sha, err := d.content.PutContent(context.Background(), b)
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO entries(session_id,context_seq,message_hash,task_id,step_no,position_no,role,content,protocol_json) VALUES(?,?,?,?,?,?,?,?,?)`, session, seq, h, id, step, pos, m.Role, m.Content, fields)
-	return err
-}
-
-func entryMessage(fields []byte, content *string) (taskstate.Message, error) {
-	var m taskstate.Message
-	if err := json.Unmarshal(fields, &m); err != nil {
-		return m, err
+	if sha != h {
+		return fmt.Errorf("external content store returned an incorrect hash")
 	}
-	m.Content = content
-	return m, nil
+	var artifact any
+	if m.Role == "tool" && m.Content != nil {
+		var ref struct {
+			Result struct {
+				ID string `json:"object_id"`
+			} `json:"result"`
+		}
+		if json.Unmarshal([]byte(*m.Content), &ref) == nil && taskstate.ObjectID.MatchString(ref.Result.ID) {
+			artifact = ref.Result.ID
+		}
+	}
+	_, err = tx.Exec(`INSERT INTO entries(session_id,context_seq,message_hash,task_id,step_no,position_no,role,byte_size,artifact_id) VALUES(?,?,?,?,?,?,?,?,?)`, session, seq, h, id, step, pos, m.Role, len(b), artifact)
+	return err
 }
 
 var diagnosticLog = slog.New(slog.NewJSONHandler(os.Stderr, nil))
 
-func saveCall(tx *sql.Tx, id string, step, pos int, c *taskstate.Call) error {
+func (d *DB) saveCall(tx *sql.Tx, id string, step, pos int, c *taskstate.Call) error {
 	if c.Status != "done" {
 		return nil
 	}
@@ -215,7 +261,7 @@ func saveCall(tx *sql.Tx, id string, step, pos int, c *taskstate.Call) error {
 		return err
 	}
 	content := string(b)
-	return insertEntry(tx, id, step, pos, taskstate.Message{Role: "tool", ToolCallID: c.ID, Content: &content})
+	return d.insertEntry(tx, id, step, pos, taskstate.Message{Role: "tool", ToolCallID: c.ID, Content: &content})
 }
 
 func (d *DB) SaveRuntime(s taskstate.State, owner string, objects map[string]RuntimeObject, dispatch bool) error {
@@ -237,7 +283,7 @@ func (d *DB) SaveRuntime(s taskstate.State, owner string, objects map[string]Run
 	if s.CurrentStep != nil {
 		step, phase = s.CurrentStep.Number, s.CurrentStep.Phase
 	}
-	if err = changed(tx.Exec(`UPDATE tasks SET goal=?,status=?,pause_reason=?,step=?,phase=?,reported_revision=?,error=?,updated_at=? WHERE id=? AND owner=? AND (lease_until IS NULL OR lease_until>UTC_TIMESTAMP(6)) AND reported_revision=? AND session_id=?`, s.Goal, s.Status, s.PauseReason, step, phase, s.Revision, s.Error, now(), s.ID, owner, s.Revision-1, s.SessionID)); err != nil {
+	if err = changed(tx.Exec(`UPDATE tasks SET status=?,pause_reason=?,step=?,phase=?,reported_revision=?,error=?,updated_at=? WHERE id=? AND owner=? AND (lease_until IS NULL OR lease_until>UTC_TIMESTAMP(6)) AND reported_revision=? AND session_id=?`, s.Status, s.PauseReason, step, phase, s.Revision, s.Error, now(), s.ID, owner, s.Revision-1, s.SessionID)); err != nil {
 		return err
 	}
 	if dispatch {
@@ -246,28 +292,39 @@ func (d *DB) SaveRuntime(s taskstate.State, owner string, objects map[string]Run
 		}
 	}
 	for _, o := range objects {
-		if _, err = tx.Exec(`INSERT INTO objects(task_id,object_id,kind,byte_size,storage_key,body) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE object_id=VALUES(object_id)`, s.ID, o.ID, o.Kind, o.Size, o.Key, o.Data); err != nil {
+		var sha any
+		if o.Data != nil {
+			k, e := d.content.PutContent(context.Background(), o.Data)
+			if e != nil {
+				return e
+			}
+			if k != o.ID {
+				return fmt.Errorf("object digest mismatch")
+			}
+			sha = k
+		}
+		if _, err = tx.Exec(`INSERT INTO objects(task_id,object_id,kind,byte_size,storage_key,body_sha) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE object_id=VALUES(object_id)`, s.ID, o.ID, o.Kind, o.Size, o.Key, sha); err != nil {
 			return err
 		}
 	}
 	if s.Goal != "" && s.Revision == 1 {
-		if err = insertEntry(tx, s.ID, 0, 0, taskstate.Message{Role: "user", Content: &s.Goal}); err != nil {
+		if err = d.insertEntry(tx, s.ID, 0, 0, taskstate.Message{Role: "user", Content: &s.Goal}); err != nil {
 			return err
 		}
 	}
 	if p := s.CurrentStep; p != nil && p.Phase == "tools" {
 		if p.AssistantIndex >= 0 && p.AssistantIndex < len(s.Messages) && s.Messages[p.AssistantIndex].Role == "assistant" {
-			if err = insertEntry(tx, s.ID, step, 0, s.Messages[p.AssistantIndex]); err != nil {
+			if err = d.insertEntry(tx, s.ID, step, 0, s.Messages[p.AssistantIndex]); err != nil {
 				return err
 			}
 		}
 		for i := range p.Calls {
-			if err = saveCall(tx, s.ID, step, i+1, &p.Calls[i]); err != nil {
+			if err = d.saveCall(tx, s.ID, step, i+1, &p.Calls[i]); err != nil {
 				return err
 			}
 		}
 		if p.RecoveryProbe != nil {
-			if err = saveCall(tx, s.ID, step, -1, &p.RecoveryProbe.Call); err != nil {
+			if err = d.saveCall(tx, s.ID, step, -1, &p.RecoveryProbe.Call); err != nil {
 				return err
 			}
 		}
@@ -277,13 +334,13 @@ func (d *DB) SaveRuntime(s taskstate.State, owner string, objects map[string]Run
 			return err
 		}
 	}
-	if err = consumeSteering(tx, s); err != nil {
+	if err = d.consumeSteering(tx, s); err != nil {
 		return err
 	}
-	if err = publishSessionView(tx, s); err != nil {
+	if err = d.publishSessionView(tx, s); err != nil {
 		return err
 	}
-	payload, err := encodeCheckpoint(tx, s)
+	payload, err := d.encodeCheckpoint(tx, s, dispatch)
 	if err != nil {
 		return err
 	}

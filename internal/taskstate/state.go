@@ -3,7 +3,6 @@ package taskstate
 
 import (
 	"crypto/sha256"
-	"e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +11,9 @@ import (
 	"reflect"
 	"regexp"
 	"time"
+
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/filecommit"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 var ValidID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
@@ -81,6 +83,9 @@ type State struct {
 	History           []History       `json:"history_segments,omitempty"`
 	CurrentStep       *Step           `json:"current_step"`
 	CompletedSteps    int             `json:"completed_steps"`
+	RecoveredMessages []Message       `json:"-"`                          // verified suffix while the system prompt is being reconstructed
+	LastEffectStep    *int            `json:"last_effect_step,omitempty"` // nil predates tracking or no dispatch has happened
+	RecoveryNotice    string          `json:"-"`                          // inserted once into the next model input after cold-tail loss
 	Calls             int             `json:"tool_calls"`
 	Successful        int             `json:"successful_calls"`
 	ModelCalls        int             `json:"model_calls"`
@@ -262,21 +267,7 @@ func AtomicWrite(path string, b []byte) error {
 	if e != nil {
 		return e
 	}
-	if e = os.Rename(f.Name(), path); e != nil {
-		return e
-	}
-	for _, p := range []string{dir, filepath.Dir(dir)} {
-		d, e := os.Open(p)
-		if e != nil {
-			return e
-		}
-		e = d.Sync()
-		d.Close()
-		if e != nil {
-			return e
-		}
-	}
-	return nil
+	return filecommit.Replace(f.Name(), path)
 }
 func Save(path string, s *State) error {
 	s.Revision++

@@ -2,6 +2,7 @@
 package taskdb
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -154,6 +155,13 @@ func (d *DB) scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		fields = append(fields, &t.Key, &t.ArchivedRevision, &t.Hash, &t.ArchiveStatus, &t.UploadRevision, &t.UploadHash)
 	}
 	e := row.Scan(fields...)
+	if e == nil && d.mysql {
+		t.Goal, e = d.resolveGoal(context.Background(), t.Goal)
+		if e != nil && (t.PauseReason == "input_unavailable" || t.PauseReason == "input_retry") {
+			// Operators must still see the reason and be able to cancel or resume.
+			t.Goal, e = "", nil
+		}
+	}
 	return t, e
 }
 func (d *DB) Task(id string) (Task, error) {
@@ -234,6 +242,10 @@ func (d *DB) RequestOwned(owner string, c Control) error {
 	if !d.mysql {
 		return d.Request(c)
 	}
+	payload, err := d.storedControlPayload(c)
+	if err != nil {
+		return err
+	}
 	tx, err := d.Begin()
 	if err != nil {
 		return err
@@ -242,7 +254,7 @@ func (d *DB) RequestOwned(owner string, c Control) error {
 	if err = lockControlOwner(tx, c.TaskID, owner); err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO control_requests(id,task_id,kind,binding,step_no,payload,created_at) VALUES(?,?,?,?,?,?,?)`+d.keepExisting(), c.ID, c.TaskID, c.Kind, c.Binding, c.Step, string(c.Payload), now())
+	_, err = tx.Exec(`INSERT INTO control_requests(id,task_id,kind,binding,step_no,payload,created_at) VALUES(?,?,?,?,?,?,?)`+d.keepExisting(), c.ID, c.TaskID, c.Kind, c.Binding, c.Step, payload, now())
 	if err != nil {
 		return err
 	}
@@ -270,7 +282,11 @@ func lockControlOwner(tx *sql.Tx, id, owner string) error {
 }
 
 func (d *DB) Request(c Control) error {
-	_, e := d.Exec(`INSERT INTO control_requests(id,task_id,kind,binding,step_no,payload,created_at) VALUES(?,?,?,?,?,?,?)`+d.keepExisting(), c.ID, c.TaskID, c.Kind, c.Binding, c.Step, string(c.Payload), now())
+	payload, e := d.storedControlPayload(c)
+	if e != nil {
+		return e
+	}
+	_, e = d.Exec(`INSERT INTO control_requests(id,task_id,kind,binding,step_no,payload,created_at) VALUES(?,?,?,?,?,?,?)`+d.keepExisting(), c.ID, c.TaskID, c.Kind, c.Binding, c.Step, payload, now())
 	if e != nil {
 		return e
 	}
@@ -311,7 +327,9 @@ func (d *DB) Control(id string) (Control, error) {
 	var c Control
 	var p string
 	e := d.QueryRow(`SELECT id,task_id,kind,binding,step_no,payload,decision,applied FROM control_requests WHERE id=?`, id).Scan(&c.ID, &c.TaskID, &c.Kind, &c.Binding, &c.Step, &p, &c.Decision, &c.Applied)
-	c.Payload = json.RawMessage(p)
+	if e == nil {
+		c.Payload, e = d.resolvedControlPayload(c, p)
+	}
 	return c, e
 }
 func (d *DB) Controls(task string) ([]Control, error) {
@@ -327,7 +345,10 @@ func (d *DB) Controls(task string) ([]Control, error) {
 		if e = rows.Scan(&c.ID, &c.TaskID, &c.Kind, &c.Binding, &c.Step, &p, &c.Decision, &c.Applied); e != nil {
 			return nil, e
 		}
-		c.Payload = json.RawMessage(p)
+		c.Payload, e = d.resolvedControlPayload(c, p)
+		if e != nil {
+			return nil, e
+		}
 		out = append(out, c)
 	}
 	return out, rows.Err()

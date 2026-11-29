@@ -15,29 +15,26 @@ func (d *DB) SessionCut(ctx context.Context, task string, lower int64, count int
 		return 0, false, fmt.Errorf("empty compression cut")
 	}
 	var seq, goal int64
-	var wire []byte
-	var content *string
-	err := d.QueryRowContext(ctx, `SELECT e.context_seq,e.protocol_json,e.content,g.context_seq FROM tasks self
+	var hash string
+	err := d.QueryRowContext(ctx, `SELECT e.context_seq,e.message_hash,g.context_seq FROM tasks self
  JOIN entries g ON g.task_id=self.id AND g.step_no=0 AND g.position_no=0
  JOIN entries e ON e.session_id=self.session_id AND e.context_seq>?
- JOIN tasks src ON src.id=e.task_id AND (src.id=self.id OR (src.session_seq<self.session_seq AND `+inheritedEntry+`))
- WHERE self.id=? ORDER BY e.context_seq LIMIT 1 OFFSET ?`, lower, task, count-1).Scan(&seq, &wire, &content, &goal)
+ JOIN tasks src ON src.id=e.task_id AND (src.id=self.id OR (src.session_seq<self.session_seq AND `+inheritedEntry+` AND `+noInheritedGap+`))
+ WHERE self.id=? ORDER BY e.context_seq LIMIT 1 OFFSET ?`, lower, lower, task, count-1).Scan(&seq, &hash, &goal)
 	if err != nil {
 		return 0, false, err
 	}
-	actual, err := entryMessage(wire, content)
+	b, err := json.Marshal(last)
 	if err != nil {
 		return 0, false, err
 	}
-	a, _ := json.Marshal(actual)
-	b, _ := json.Marshal(last)
-	if string(a) != string(b) {
+	if taskstate.Hash(b) != hash {
 		return 0, false, fmt.Errorf("compression cut does not match persisted protocol")
 	}
 	return seq, seq >= goal, nil
 }
 
-const artifactScope = ` FROM tasks self JOIN tasks src ON src.session_id=self.session_id AND src.session_seq<=self.session_seq JOIN objects o ON o.task_id=src.id WHERE self.id=? AND o.kind='tool_result' AND (src.id=self.id OR src.status='completed' OR EXISTS(SELECT 1 FROM entries e WHERE e.task_id=src.id AND e.role='tool' AND ` + inheritedEntry + ` AND JSON_UNQUOTE(JSON_EXTRACT(e.content,'$.result.object_id'))=o.object_id))`
+const artifactScope = ` FROM tasks self JOIN tasks src ON src.session_id=self.session_id AND src.session_seq<=self.session_seq JOIN objects o ON o.task_id=src.id WHERE self.id=? AND o.kind='tool_result' AND (src.id=self.id OR src.status='completed' OR EXISTS(SELECT 1 FROM entries e WHERE e.task_id=src.id AND e.role='tool' AND ` + inheritedEntry + ` AND e.artifact_id=o.object_id))`
 
 type FileRef struct {
 	Task string `json:"task_id"`
@@ -83,7 +80,11 @@ func (d *DB) SessionArtifacts(ctx context.Context, task, source string, offset i
 }
 func (d *DB) SessionArtifact(ctx context.Context, task, source, id string) (RuntimeObject, error) {
 	var o RuntimeObject
-	err := d.QueryRowContext(ctx, "SELECT o.object_id,o.kind,o.byte_size,o.storage_key,o.body"+artifactScope+" AND src.id=? AND o.object_id=?", task, source, id).Scan(&o.ID, &o.Kind, &o.Size, &o.Key, &o.Data)
+	var hash *string
+	err := d.QueryRowContext(ctx, "SELECT o.object_id,o.kind,o.byte_size,o.storage_key,o.body_sha"+artifactScope+" AND src.id=? AND o.object_id=?", task, source, id).Scan(&o.ID, &o.Kind, &o.Size, &o.Key, &hash)
+	if err == nil && hash != nil {
+		o.Data, err = d.content.GetContent(ctx, *hash)
+	}
 	return o, err
 }
 

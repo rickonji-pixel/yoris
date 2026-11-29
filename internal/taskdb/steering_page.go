@@ -1,8 +1,8 @@
 package taskdb
 
 import (
+	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -57,8 +57,10 @@ func (d *DB) SteeringPreviews(tasks []Task) (map[string]SteeringPage, error) {
 		if err := rows.Scan(&task, &item.ID, &payload, &total); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(payload, &item); err != nil {
+		if text, err := d.steeringText(context.Background(), payload); err != nil {
 			return nil, err
+		} else {
+			item.Text = text
 		}
 		page := out[task]
 		if len(page.Messages) == 0 && total > steeringPageSize {
@@ -98,8 +100,10 @@ func (d *DB) SteeringPage(task, before string) (SteeringPage, error) {
 		if err := rows.Scan(&item.ID, &payload); err != nil {
 			return page, err
 		}
-		if err := json.Unmarshal(payload, &item); err != nil {
+		if text, err := d.steeringText(context.Background(), payload); err != nil {
 			return page, err
+		} else {
+			item.Text = text
 		}
 		page.Messages = append(page.Messages, item)
 	}

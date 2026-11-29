@@ -4,6 +4,7 @@ package taskdb
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -24,10 +25,14 @@ type compactCheckpoint struct {
 	ReceiptsByEntry bool   `json:"receipts_by_entry,omitempty"`
 	ProbeResult     string `json:"probe_result,omitempty"`
 
-	State   taskstate.State `json:"state"`
-	Refs    []messageRef    `json:"messages,omitempty"`
-	Summary string          `json:"summary,omitempty"`
-	Memory  string          `json:"memory,omitempty"`
+	GoalRef       string            `json:"goal_ref,omitempty"`
+	TaskMemoryRef string            `json:"task_memory_ref,omitempty"`
+	RecoveryRefs  map[string]string `json:"recovery_refs,omitempty"`
+	CallRefs      map[string]string `json:"call_refs,omitempty"`
+	State         taskstate.State   `json:"state"`
+	Refs          []messageRef      `json:"messages,omitempty"`
+	Summary       string            `json:"summary,omitempty"`
+	Memory        string            `json:"memory,omitempty"`
 }
 
 // Keep private reference fragments in a separate hash domain from user-visible artifacts.
@@ -37,22 +42,43 @@ func inputObjectID(b []byte) string {
 	h.Write(b)
 	return hex.EncodeToString(h.Sum(nil))
 }
-func objectBytes(tx *sql.Tx, task string, b []byte) (string, error) {
+func (d *DB) objectBytes(tx *sql.Tx, task string, b []byte) (string, error) {
 	h := inputObjectID(b)
-	var exists int
-	err := tx.QueryRow("SELECT 1 FROM objects WHERE task_id=? AND object_id=?", task, h).Scan(&exists)
+	var archived int
+	err := tx.QueryRow("SELECT archived FROM objects WHERE task_id=? AND object_id=?", task, h).Scan(&archived)
 	if err == nil {
+		if archived == 2 {
+			if _, err = d.content.PutContent(context.Background(), b); err != nil {
+				return "", err
+			}
+			_, err = tx.Exec("UPDATE objects SET archived=0 WHERE task_id=? AND object_id=? AND archived=2", task, h)
+			if err != nil {
+				return "", err
+			}
+		}
 		return h, nil
 	}
 	if err != sql.ErrNoRows {
 		return "", err
 	}
-	_, err = tx.Exec("INSERT INTO objects(task_id,object_id,kind,byte_size,storage_key,body) VALUES(?,?,'model_input',?,'',?)", task, h, len(b), b)
+	sha, err := d.content.PutContent(context.Background(), b)
+	if err != nil {
+		return "", err
+	}
+	_, err = tx.Exec("INSERT INTO objects(task_id,object_id,kind,byte_size,storage_key,body_sha) VALUES(?,?,'model_input',?,'',?)", task, h, len(b), sha)
 	return h, err
 }
-func refBytes(tx *sql.Tx, task, object string) ([]byte, error) {
-	var b []byte
-	if err := tx.QueryRow("SELECT body FROM objects WHERE task_id=? AND object_id=? AND kind='model_input'", task, object).Scan(&b); err != nil {
+func refBytes(content ContentStore, tx *sql.Tx, task, object string) ([]byte, error) {
+	var sha string
+	var archived int
+	if err := tx.QueryRow("SELECT body_sha,archived FROM objects WHERE task_id=? AND object_id=? AND kind='model_input'", task, object).Scan(&sha, &archived); err != nil {
+		return nil, err
+	}
+	b, err := content.GetContent(context.Background(), sha)
+	if archived == 1 {
+		err = publishedError(sha, err)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if inputObjectID(b) != object {
@@ -60,7 +86,7 @@ func refBytes(tx *sql.Tx, task, object string) ([]byte, error) {
 	}
 	return b, nil
 }
-func encodeRefs(tx *sql.Tx, session, task string, msgs []json.RawMessage) ([]messageRef, error) {
+func (d *DB) encodeRefs(tx *sql.Tx, session, task string, msgs []json.RawMessage) ([]messageRef, error) {
 	if len(msgs) == 0 {
 		return nil, nil
 	}
@@ -108,7 +134,7 @@ func encodeRefs(tx *sql.Tx, session, task string, msgs []json.RawMessage) ([]mes
 		// original cannot be inferred, freeze its bytes without attributing it to a guessed row.
 		n := seqs[h]
 		if n == 0 {
-			k, err := objectBytes(tx, task, msgs[i])
+			k, err := d.objectBytes(tx, task, msgs[i])
 			if err != nil {
 				return nil, err
 			}
@@ -123,11 +149,15 @@ func encodeRefs(tx *sql.Tx, session, task string, msgs []json.RawMessage) ([]mes
 	}
 	return refs, nil
 }
-func decodeRefs(tx *sql.Tx, session, task string, refs []messageRef) ([]json.RawMessage, error) {
+func (entries *entryReader) decodeRefs(ctx context.Context, tx *sql.Tx, session, task string, refs []messageRef) ([]json.RawMessage, error) {
 	var msgs []json.RawMessage
 	for _, r := range refs {
 		if r.Object != "" {
-			b, err := refBytes(tx, task, r.Object)
+			if b, ok := entries.objects[r.Object]; ok {
+				msgs = append(msgs, b)
+				continue
+			}
+			b, err := refBytes(entries.content, tx, task, r.Object)
 			if err != nil {
 				return nil, err
 			}
@@ -137,16 +167,15 @@ func decodeRefs(tx *sql.Tx, session, task string, refs []messageRef) ([]json.Raw
 		if r.Start <= 0 || r.End < r.Start {
 			return nil, fmt.Errorf("invalid entry range")
 		}
-		rows, err := tx.Query("SELECT context_seq,protocol_json,content FROM entries WHERE session_id=? AND context_seq BETWEEN ? AND ? ORDER BY context_seq", session, r.Start, r.End)
+		rows, err := tx.QueryContext(ctx, "SELECT e.context_seq,"+archiveColumns+" FROM entries e "+archiveJoin+" WHERE e.session_id=? AND e.context_seq BETWEEN ? AND ? ORDER BY e.context_seq", session, r.Start, r.End)
 		if err != nil {
 			return nil, err
 		}
 		next := r.Start
 		for rows.Next() {
 			var n int64
-			var b []byte
-			var content *string
-			if err = rows.Scan(&n, &b, &content); err != nil {
+			var row storedEntry
+			if err = rows.Scan(row.scan(&n)...); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -154,7 +183,7 @@ func decodeRefs(tx *sql.Tx, session, task string, refs []messageRef) ([]json.Raw
 				rows.Close()
 				return nil, fmt.Errorf("missing entry %d", next)
 			}
-			m, e := entryMessage(b, content)
+			m, e := entries.message(ctx, session, n, row)
 			if e != nil {
 				rows.Close()
 				return nil, e
@@ -178,7 +207,7 @@ func decodeRefs(tx *sql.Tx, session, task string, refs []messageRef) ([]json.Raw
 	}
 	return msgs, nil
 }
-func encodeCheckpoint(tx *sql.Tx, s taskstate.State) ([]byte, error) {
+func (d *DB) encodeCheckpoint(tx *sql.Tx, s taskstate.State, dispatch bool) ([]byte, error) {
 	parts := make([]json.RawMessage, len(s.Messages))
 	for i, m := range s.Messages {
 		b, err := json.Marshal(m)
@@ -187,32 +216,68 @@ func encodeCheckpoint(tx *sql.Tx, s taskstate.State) ([]byte, error) {
 		}
 		parts[i] = b
 	}
-	refs, err := encodeRefs(tx, s.SessionID, s.ID, parts)
+	refs, err := d.encodeRefs(tx, s.SessionID, s.ID, parts)
 	if err != nil {
 		return nil, err
 	}
 	s.Messages = nil
 	c := compactCheckpoint{State: s, Refs: refs}
+	if s.Goal != "" {
+		b, e := json.Marshal(taskstate.Message{Role: "user", Content: &s.Goal})
+		if e != nil {
+			return nil, e
+		}
+		c.GoalRef, err = d.content.PutContent(context.Background(), b)
+		if err != nil {
+			return nil, err
+		}
+		c.State.Goal = ""
+	}
+	if s.Memory.Notes != "" || len(s.Memory.Artifacts) > 0 {
+		b, e := json.Marshal(s.Memory)
+		if e != nil {
+			return nil, e
+		}
+		c.TaskMemoryRef, err = d.objectBytes(tx, s.ID, b)
+		if err != nil {
+			return nil, err
+		}
+		c.State.Memory = taskstate.Memory{}
+		for _, a := range s.Memory.Artifacts {
+			c.State.Memory.Artifacts = append(c.State.Memory.Artifacts, taskstate.Artifact{ID: a.ID, Location: a.Location})
+		}
+	}
 	if p := s.CurrentStep; p != nil {
 		frozen := *p
 		frozen.Calls = append([]taskstate.Call(nil), p.Calls...)
+		c.CallRefs = make(map[string]string)
+		c.RecoveryRefs = make(map[string]string)
 		for i := range frozen.Calls {
-			if frozen.Calls[i].Status == "done" {
-				frozen.Calls[i].Result = nil
+			call := &frozen.Calls[i]
+			if err = d.freezeCall(tx, s.ID, call, &c, dispatch); err != nil {
+				return nil, err
+			}
+			if call.Status == "done" {
+				call.Result = nil
 				c.ReceiptsByEntry = true
 			}
 		}
-		if p.RecoveryProbe != nil && p.RecoveryProbe.Call.Result != nil {
+		if p.RecoveryProbe != nil {
 			probe := *p.RecoveryProbe
-			b, e := json.Marshal(probe.Call.Result)
-			if e != nil {
-				return nil, e
+			if err = d.freezeCall(tx, s.ID, &probe.Call, &c, dispatch); err != nil {
+				return nil, err
 			}
-			c.ProbeResult, e = objectBytes(tx, s.ID, b)
-			if e != nil {
-				return nil, e
+			if probe.Call.Result != nil {
+				b, e := json.Marshal(probe.Call.Result)
+				if e != nil {
+					return nil, e
+				}
+				c.ProbeResult, e = d.objectBytes(tx, s.ID, b)
+				if e != nil {
+					return nil, e
+				}
+				probe.Call.Result = nil
 			}
-			probe.Call.Result = nil
 			frozen.RecoveryProbe = &probe
 		}
 		c.State.CurrentStep = &frozen
@@ -220,14 +285,14 @@ func encodeCheckpoint(tx *sql.Tx, s taskstate.State) ([]byte, error) {
 	if s.Context != nil {
 		rc := *s.Context
 		if rc.SessionSummary != "" {
-			c.Summary, err = objectBytes(tx, s.ID, []byte(rc.SessionSummary))
+			c.Summary, err = d.objectBytes(tx, s.ID, []byte(rc.SessionSummary))
 			if err != nil {
 				return nil, err
 			}
 			rc.SessionSummary = ""
 		}
 		if rc.SessionMemory != "" {
-			c.Memory, err = objectBytes(tx, s.ID, []byte(rc.SessionMemory))
+			c.Memory, err = d.objectBytes(tx, s.ID, []byte(rc.SessionMemory))
 			if err != nil {
 				return nil, err
 			}
@@ -241,7 +306,7 @@ func encodeCheckpoint(tx *sql.Tx, s taskstate.State) ([]byte, error) {
 	}
 	return b, err
 }
-func readCheckpoint(tx *sql.Tx, payload []byte, id string) (taskstate.State, error) {
+func (d *DB) readCheckpoint(ctx context.Context, tx *sql.Tx, payload []byte, id string, supplied []taskstate.Message, previous bool) (taskstate.State, error) {
 	var c compactCheckpoint
 	if err := json.Unmarshal(payload, &c); err != nil {
 		return c.State, err
@@ -252,17 +317,66 @@ func readCheckpoint(tx *sql.Tx, payload []byte, id string) (taskstate.State, err
 	if id != c.State.ID {
 		return taskstate.State{}, fmt.Errorf("checkpoint task mismatch")
 	}
-	msgs, err := decodeRefs(tx, c.State.SessionID, id, c.Refs)
-	if err != nil {
-		return taskstate.State{}, err
+	entries := entryReader{source: d.reader, content: d.content}
+	if previous {
+		if err := entries.seed(supplied); err != nil {
+			return c.State, err
+		}
 	}
-	for _, b := range msgs {
-		var m taskstate.Message
-		if err = json.Unmarshal(b, &m); err != nil {
+	if err := d.restoreCallInputs(tx, &c, false); err != nil {
+		return c.State, err
+	}
+	if c.GoalRef != "" {
+		m, e := readMessage(ctx, d.content, c.GoalRef)
+		if e != nil {
+			return c.State, publishedError(c.GoalRef, e)
+		}
+		if m.Content == nil {
+			return c.State, fmt.Errorf("missing task goal")
+		}
+		c.State.Goal = *m.Content
+	}
+	if c.TaskMemoryRef != "" {
+		b, e := refBytes(d.content, tx, id, c.TaskMemoryRef)
+		if e != nil {
+			return c.State, e
+		}
+		if e = json.Unmarshal(b, &c.State.Memory); e != nil {
+			return c.State, e
+		}
+	}
+	for call, ref := range c.RecoveryRefs {
+		v := c.State.Call(call)
+		if v == nil {
+			return c.State, fmt.Errorf("unknown recovery evidence")
+		}
+		b, e := refBytes(d.content, tx, id, ref)
+		if e != nil {
+			return c.State, e
+		}
+		if e = json.Unmarshal(b, &v.Recovery); e != nil {
+			return c.State, e
+		}
+	}
+	if supplied != nil && !previous {
+		if err := verifyMessages(ctx, tx, c.State.SessionID, c.Refs, supplied); err != nil {
+			return c.State, err
+		}
+		c.State.Messages = supplied
+	} else {
+		msgs, err := entries.decodeRefs(ctx, tx, c.State.SessionID, id, c.Refs)
+		if err != nil {
 			return taskstate.State{}, err
 		}
-		c.State.Messages = append(c.State.Messages, m)
+		for _, b := range msgs {
+			var m taskstate.Message
+			if err = json.Unmarshal(b, &m); err != nil {
+				return taskstate.State{}, err
+			}
+			c.State.Messages = append(c.State.Messages, m)
+		}
 	}
+	var err error
 	if p := c.State.CurrentStep; p != nil {
 		if c.ReceiptsByEntry {
 			for i := range p.Calls {
@@ -270,19 +384,27 @@ func readCheckpoint(tx *sql.Tx, payload []byte, id string) (taskstate.State, err
 				if call.Status != "done" {
 					continue
 				}
-				var b []byte
-				if err = tx.QueryRow("SELECT content FROM entries WHERE task_id=? AND step_no=? AND position_no=? AND role='tool'", id, p.Number, i+1).Scan(&b); err != nil {
+				var seq int64
+				var row storedEntry
+				if err = tx.QueryRowContext(ctx, "SELECT e.context_seq,"+archiveColumns+" FROM entries e "+archiveJoin+" WHERE e.task_id=? AND e.step_no=? AND e.position_no=? AND e.role='tool'", id, p.Number, i+1).Scan(row.scan(&seq)...); err != nil {
 					return c.State, err
 				}
+				m, err := entries.message(ctx, c.State.SessionID, seq, row)
+				if err != nil {
+					return c.State, err
+				}
+				if m.Content == nil {
+					return c.State, fmt.Errorf("missing tool receipt at %d", seq)
+				}
 				var r tool.Response
-				if err = json.Unmarshal(b, &r); err != nil {
+				if err = json.Unmarshal([]byte(*m.Content), &r); err != nil {
 					return c.State, err
 				}
 				call.Result = &r
 			}
 		}
 		if c.ProbeResult != "" {
-			b, e := refBytes(tx, id, c.ProbeResult)
+			b, e := refBytes(d.content, tx, id, c.ProbeResult)
 			if e != nil {
 				return c.State, e
 			}
@@ -296,14 +418,14 @@ func readCheckpoint(tx *sql.Tx, payload []byte, id string) (taskstate.State, err
 	}
 	if rc := c.State.Context; rc != nil {
 		if c.Summary != "" {
-			b, e := refBytes(tx, id, c.Summary)
+			b, e := refBytes(d.content, tx, id, c.Summary)
 			if e != nil {
 				return taskstate.State{}, e
 			}
 			rc.SessionSummary = string(b)
 		}
 		if c.Memory != "" {
-			b, e := refBytes(tx, id, c.Memory)
+			b, e := refBytes(d.content, tx, id, c.Memory)
 			if e != nil {
 				return taskstate.State{}, e
 			}
@@ -326,7 +448,7 @@ type requestManifest struct {
 
 // The recorder receives compact json.Marshal output. Keep the exact envelope
 // bytes around the messages array, including tool definitions and model options.
-func encodeRequest(tx *sql.Tx, session, task string, body []byte) ([]byte, error) {
+func (d *DB) encodeRequest(tx *sql.Tx, session, task string, body []byte) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	if _, err := dec.Token(); err != nil {
 		return nil, err
@@ -350,11 +472,11 @@ func encodeRequest(tx *sql.Tx, session, task string, body []byte) ([]byte, error
 		stop := int(dec.InputOffset())
 		start := stop - len(value)
 		shape := append(bytes.Clone(body[:start]), body[stop:]...)
-		obj, e := objectBytes(tx, task, shape)
+		obj, e := d.objectBytes(tx, task, shape)
 		if e != nil {
 			return nil, e
 		}
-		refs, e := encodeRefs(tx, session, task, msgs)
+		refs, e := d.encodeRefs(tx, session, task, msgs)
 		if e != nil {
 			return nil, e
 		}
@@ -378,11 +500,12 @@ func (d *DB) AttemptBody(id int64) ([]byte, error) {
 	if err = json.Unmarshal(raw, &m); err != nil {
 		return nil, err
 	}
-	shape, err := refBytes(tx, task, m.Shape)
+	shape, err := refBytes(d.content, tx, task, m.Shape)
 	if err != nil {
 		return nil, err
 	}
-	msgs, err := decodeRefs(tx, session, task, m.Messages)
+	entries := entryReader{source: d.reader, content: d.content}
+	msgs, err := entries.decodeRefs(context.Background(), tx, session, task, m.Messages)
 	if err != nil {
 		return nil, err
 	}

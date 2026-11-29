@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
 )
 
 var ErrLeaseLost = errors.New("task execution lease is no longer valid")
@@ -40,18 +42,31 @@ func (d *DB) ClaimNext(ctx context.Context, workerID string, ttl time.Duration) 
 		err = find("status='paused' AND lease_until<=UTC_TIMESTAMP(6)")
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		err = find("status='queued' AND lease_until IS NULL AND owner=''")
+		ready := "status='queued' AND (lease_until IS NULL OR lease_until<=UTC_TIMESTAMP(6)) AND owner=''"
+		if files, ok := d.content.(*sessionarchive.Files); ok && files.Store != nil {
+			// A fresh task may run elsewhere. Its preceding turns' bodies must
+			// be readable remotely before it enters the model loop.
+			ready += ` AND (reported_revision>0 OR NOT EXISTS(
+                SELECT 1 FROM tasks prior JOIN entries e ON e.task_id=prior.id
+                WHERE prior.session_id=tasks.session_id AND prior.session_seq<tasks.session_seq AND e.archive_first IS NULL))
+                AND NOT EXISTS(SELECT 1 FROM tasks prior JOIN objects o ON o.task_id=prior.id
+                WHERE prior.session_id=tasks.session_id AND prior.session_seq<tasks.session_seq AND o.archived=0 AND o.body_sha IS NOT NULL)`
+		}
+		err = find(ready)
 	}
 	if err != nil {
 		return Lease{}, err
 	}
 	l.Epoch++
 	l.Owner = workerID + "/" + fmt.Sprint(l.Epoch) + "/" + rand.Text()
-	_, err = tx.ExecContext(ctx, "UPDATE tasks SET status='running',owner=?,lease_epoch=?,lease_until=TIMESTAMPADD(MICROSECOND,?,UTC_TIMESTAMP(6)),updated_at=? WHERE id=?", l.Owner, l.Epoch, ttl.Microseconds(), now(), l.TaskID)
+	_, err = tx.ExecContext(ctx, "UPDATE tasks SET status='running',pause_reason='',error='',owner=?,lease_epoch=?,lease_until=TIMESTAMPADD(MICROSECOND,?,UTC_TIMESTAMP(6)),updated_at=? WHERE id=?", l.Owner, l.Epoch, ttl.Microseconds(), now(), l.TaskID)
 	if err != nil {
 		return Lease{}, err
 	}
-	return l, tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return Lease{}, err
+	}
+	return d.loadClaimedInput(ctx, l, ttl, false)
 }
 
 const activeLease = "id=? AND owner=? AND lease_epoch=? AND lease_until>UTC_TIMESTAMP(6)"
@@ -188,7 +203,7 @@ func migrateWorkerQueue(ctx context.Context, conn *sql.Conn) error {
 type Steering struct{ ID, Text string }
 
 func (d *DB) PendingSteering(taskID string) ([]Steering, error) {
-	rows, err := d.Query(`SELECT id,JSON_UNQUOTE(JSON_EXTRACT(payload,'$.text')) FROM control_requests WHERE task_id=? AND kind='steer' AND applied=0 ORDER BY created_at,id`, taskID)
+	rows, err := d.Query(`SELECT id,payload FROM control_requests WHERE task_id=? AND kind='steer' AND applied=0 ORDER BY created_at,id`, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -197,6 +212,10 @@ func (d *DB) PendingSteering(taskID string) ([]Steering, error) {
 	for rows.Next() {
 		var s Steering
 		if err = rows.Scan(&s.ID, &s.Text); err != nil {
+			return nil, err
+		}
+		s.Text, err = d.steeringText(context.Background(), []byte(s.Text))
+		if err != nil {
 			return nil, err
 		}
 		result = append(result, s)
@@ -228,7 +247,10 @@ func (d *DB) ClaimResolution(ctx context.Context, id string) (Lease, error) {
 	if _, err = tx.ExecContext(ctx, "UPDATE tasks SET owner=?,lease_epoch=?,lease_until=TIMESTAMPADD(MINUTE,1,UTC_TIMESTAMP(6)) WHERE id=?", l.Owner, l.Epoch, id); err != nil {
 		return Lease{}, err
 	}
-	return l, tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return Lease{}, err
+	}
+	return d.loadClaimedInput(ctx, l, time.Minute, true)
 }
 
 // Called under the task row lock after a control decision or worker release.

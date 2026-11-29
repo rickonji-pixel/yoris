@@ -9,12 +9,15 @@ import (
 	"testing"
 	"time"
 
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 	"github.com/go-sql-driver/mysql"
 )
 
 // A global queue must be tested against its own database, so another test's
 // pending tasks cannot be claimed. The DSN opts in to creating a sibling DB.
-func TestMySQLQueueLeaseAndGuidance(t *testing.T) {
+func isolatedQueueDSN(t *testing.T) string {
+	t.Helper()
 	dsn := os.Getenv("TASKDB_MIGRATION_TEST_MYSQL_DSN")
 	if dsn == "" {
 		t.Skip("set TASKDB_MIGRATION_TEST_MYSQL_DSN for isolated queue tests")
@@ -27,23 +30,29 @@ func TestMySQLQueueLeaseAndGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Close()
+	t.Cleanup(func() { admin.Close() })
 	name := fmt.Sprintf("qa_taskqueue_%d", time.Now().UnixNano())
 	if _, err = admin.Exec("CREATE DATABASE " + name); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		if _, err := admin.Exec("DROP DATABASE " + name); err != nil {
 			t.Error(err)
 		}
-	}()
+	})
 	cfg.DBName = name
-	a, err := openMySQL(cfg.FormatDSN())
+	return cfg.FormatDSN()
+}
+
+func TestMySQLQueueLeaseAndGuidance(t *testing.T) {
+	dsn := isolatedQueueDSN(t)
+	home := t.TempDir()
+	a, err := openMySQL(dsn, home)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	b, err := openMySQL(cfg.FormatDSN())
+	b, err := openMySQL(dsn, home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,4 +286,110 @@ func TestMySQLQueueLeaseAndGuidance(t *testing.T) {
 			t.Fatal("running direct job reclaimed", err)
 		}
 	})
+}
+
+func TestMySQLQueuedFollowupWaitsForDurablePredecessor(t *testing.T) {
+	dsn := isolatedQueueDSN(t)
+	ctx := context.Background()
+	store := archiveTestObjects{}
+	open := func() (*DB, *sessionarchive.Files) {
+		home := t.TempDir()
+		db, err := openMySQL(dsn, home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		f := &sessionarchive.Files{Root: home, Store: store, Prefix: "qa/queue-gate"}
+		db.SetArchiveReader(f)
+		return db, f
+	}
+	src, files := open()
+	cold, _ := open()
+	const id = "predecessor"
+	const followup = "followup"
+	const question = "first question"
+	const next = "follow-up question"
+	const answer = "first answer"
+	if _, _, err := src.Submit(DefaultProjectID, "", id, id, question); err != nil {
+		t.Fatal(err)
+	}
+	l, err := src.ClaimNext(ctx, "prior-worker", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := src.RuntimeCheckpoint(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, a := question, answer
+	s.Messages = []taskstate.Message{{Role: "user", Content: &q}, {Role: "assistant", Content: &a}}
+	s.CurrentStep = &taskstate.Step{Number: 1, Phase: "tools", AssistantIndex: 1}
+	s.Revision++
+	s.Status = "running"
+	s.Memory.Notes = "auxiliary state to upload"
+	// Simulate the get-file path which uploads larger tool output directly to COS.
+	ref := taskstate.Object{ID: taskstate.Hash([]byte("bulk")), Kind: "tool_result", Size: 4}
+	if err = store.Put(ctx, "qa/tool-output", []byte("bulk")); err != nil {
+		t.Fatal(err)
+	}
+	s.Objects = []taskstate.Object{ref}
+	if err = src.SaveRuntime(s, l.Owner, map[string]RuntimeObject{ref.ID: {Object: ref, Key: "qa/tool-output"}}, false); err != nil {
+		t.Fatal(err)
+	}
+	s.CurrentStep = nil
+	s.CompletedSteps = 1
+	s.Status = "completed"
+	s.Revision++
+	if err = src.SaveRuntime(s, l.Owner, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = src.Submit(DefaultProjectID, l.SessionID, followup, followup, next); err != nil {
+		t.Fatal(err)
+	}
+	blocked := func() {
+		t.Helper()
+		if x, e := cold.ClaimNext(ctx, "cold", time.Minute); !errors.Is(e, sql.ErrNoRows) {
+			t.Fatalf("claimed before predecessor was durable: %+v %v", x, e)
+		}
+	}
+	blocked()
+	waiting, err := cold.Task(followup)
+	if err != nil || waiting.Error == "" || waiting.Status != "queued" {
+		t.Fatalf("archive wait was not visible: %+v %v", waiting, err)
+	}
+	page, err := src.ArchiveEntries(ctx, l.SessionID, 0, 2)
+	if err != nil || len(page) != 2 {
+		t.Fatal(len(page), err)
+	}
+	part, err := files.PutSegment(ctx, l.SessionID, page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = src.PublishSegment(ctx, l.SessionID, part); err != nil {
+		t.Fatal(err)
+	}
+	blocked()
+	deps, err := src.PendingContent(ctx, l.SessionID, 32)
+	if err != nil || len(deps) == 0 {
+		t.Fatal(deps, err)
+	}
+	if err = files.ArchiveContents(ctx, deps); err != nil {
+		t.Fatal(err)
+	}
+	if err = src.MarkContentArchived(ctx, l.SessionID, deps); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := cold.ClaimNext(ctx, "cold", time.Minute)
+	if err != nil || claim.TaskID != followup || claim.Goal != next {
+		t.Fatal(claim, err)
+	}
+
+	running, err := cold.Task(followup)
+	if err != nil || running.Error != "" || running.Status != "running" {
+		t.Fatalf("stale archive wait after claim: %+v %v", running, err)
+	}
+	_, prior, err := cold.SessionTail(followup)
+	if err != nil || len(prior) != 2 || *prior[0].Message.Content != question || *prior[1].Message.Content != answer {
+		t.Fatal(prior, err)
+	}
 }

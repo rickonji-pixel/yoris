@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionpersist"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -29,7 +30,10 @@ type Registry struct {
 }
 
 // Store 把 workspace（相对路径基准）与 home（registry 与插件安装位置）都保存为绝对路径。
-type Store struct{ Workspace, Home string }
+type Store struct {
+	Workspace, Home string
+	sessionArchives *sessionpersist.Loop
+}
 
 // Binding 是模型侧工具名（命名空间__工具）解析后的绑定；不承载可信审批权限。
 type Binding struct {

@@ -47,6 +47,7 @@ Usage (run from the project directory):
   yoris decide <task-id> <request-id> approve|reject|retry|skip
   yoris cancel <task-id>
   yoris archive <task-id>
+  yoris session-log --project <id> --session <id> [first-seq last-seq]
   yoris start --home <outside-workspace> [--sandbox-cpus 4] [--sandbox-memory 8g]
   yoris worker [--id NAME] [--slots 2] [--lease 30s] [--poll 250ms]
   yoris serve [--addr 127.0.0.1:8763]
@@ -239,7 +240,7 @@ func execute(ctx context.Context, args []string) (runErr error) {
 	}
 	var db *taskdb.DB
 	switch args[0] {
-	case "projects", "sessions", "project-create", "session-create", "tasks", "controls", "decide", "cancel", "archive", "resolve", "resume", "run":
+	case "projects", "sessions", "project-create", "session-create", "session-log", "tasks", "controls", "decide", "cancel", "archive", "resolve", "resume", "run":
 		db, err = taskdb.Open(store.Home)
 		if err != nil {
 			return err
@@ -267,6 +268,21 @@ func execute(ctx context.Context, args []string) (runErr error) {
 		}
 	}
 	switch args[0] {
+	case "session-log":
+		if o.project == "" || o.session == "" || (len(args) != 1 && len(args) != 3) {
+			return fmt.Errorf("usage: yoris session-log --project <id> --session <id> [first-seq last-seq]")
+		}
+		first, last := int64(1), int64(0)
+		if len(args) == 3 {
+			var err error
+			if first, err = strconv.ParseInt(args[1], 10, 64); err != nil {
+				return err
+			}
+			if last, err = strconv.ParseInt(args[2], 10, 64); err != nil {
+				return err
+			}
+		}
+		return db.WriteSessionLog(ctx, o.project, o.session, first, last, os.Stdout)
 	case "projects", "sessions":
 		if len(args) != 1 {
 			return fmt.Errorf("usage: harness %s", args[0])
@@ -349,9 +365,7 @@ func execute(ctx context.Context, args []string) (runErr error) {
 			return fmt.Errorf("usage: harness archive <task-id>")
 		}
 		if db.IsMySQL() {
-			// MySQL commits the restart image with each update. Verify it without claiming the task.
-			_, err := db.RuntimeCheckpoint(args[1])
-			return err
+			return harness.ArchiveSessionForTask(ctx, store, db, args[1])
 		}
 		t, e := harness.OpenArchiveTask(store, args[1])
 		if e != nil {

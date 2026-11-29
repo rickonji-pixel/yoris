@@ -29,6 +29,12 @@ func Run(ctx context.Context, db *taskdb.DB, c Config) error {
 	if !db.IsMySQL() || c.Store == nil || c.Client == nil || c.ID == "" || c.Slots < 1 || c.Slots > 256 || c.Lease < time.Second || c.Poll <= 0 || c.Timeout <= 0 {
 		return fmt.Errorf("worker requires MySQL, model, store, ID, 1–256 slots, lease >= 1s and positive poll/timeout")
 	}
+	store, stopArchive, err := harness.WithSessionArchiveWorker(ctx, c.Store, db)
+	if err != nil {
+		return err
+	}
+	defer stopArchive()
+	c.Store = store
 	var slots sync.WaitGroup
 	for i := 0; i < c.Slots; i++ {
 		slots.Add(1)

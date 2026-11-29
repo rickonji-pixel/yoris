@@ -3,18 +3,15 @@
 package taskdb
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/go-sql-driver/mysql"
 )
 
-const mysqlSchemaVersion = 3
+const mysqlSchemaVersion = 5
 
 func mysqlVersion(ctx context.Context, conn *sql.Conn) (int, error) {
 	var version int
@@ -55,6 +52,20 @@ func initMySQL(db *sql.DB) error {
 	if err != nil || version == mysqlSchemaVersion {
 		return err
 	}
+	if version != 0 {
+		return fmt.Errorf("MySQL v%d keeps message bodies in SQL; offline externalization required before v5; source data has not been modified", version)
+	}
+	// A previous installation may have left tables without a published version.
+	// Refuse old shapes before running any v5 DDL.
+	for _, v := range [][2]string{{"entries", "content"}, {"objects", "body"}, {"model_attempts", "request_body"}, {"tasks", "archive_status"}} {
+		existing, e := hasColumn(ctx, conn, v[0], v[1])
+		if e != nil {
+			return e
+		}
+		if existing {
+			return fmt.Errorf("legacy unversioned MySQL data requires offline migration")
+		}
+	}
 	if version == 0 {
 		for _, stmt := range mysqlTables {
 			if _, err = conn.ExecContext(ctx, stmt+" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"); err != nil {
@@ -68,95 +79,9 @@ func initMySQL(db *sql.DB) error {
 			return err
 		}
 	}
-	// A v1 installer may have created old tables without publishing its marker.
-	if err = migrateMySQLToV2(ctx, conn); err != nil {
-		return fmt.Errorf("migrating MySQL task schema to v2: %w", err)
-	}
-	if err = migrateWorkerQueue(ctx, conn); err != nil {
-		return fmt.Errorf("migrating worker queue: %w", err)
-	}
-	if err = migrateContext(ctx, conn); err != nil {
-		return fmt.Errorf("migrating context: %w", err)
+	if err = migrateSessionArchive(ctx, conn); err != nil {
+		return fmt.Errorf("install session archive: %w", err)
 	}
 	_, err = conn.ExecContext(ctx, "INSERT INTO taskdb_schema(id,version) VALUES(1,?) ON DUPLICATE KEY UPDATE version=?", mysqlSchemaVersion, mysqlSchemaVersion)
 	return err
-}
-
-func migrateMySQLToV2(ctx context.Context, conn *sql.Conn) error {
-	rows, err := conn.QueryContext(ctx, `SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.columns
-		WHERE TABLE_SCHEMA=DATABASE() AND (
-		 (TABLE_NAME='tasks' AND COLUMN_NAME IN ('archive_key','archived_revision','archive_hash','archive_status','upload_revision','upload_hash'))
-		 OR (TABLE_NAME='tool_calls' AND COLUMN_NAME='arguments_json')
-		 OR (TABLE_NAME='steps' AND COLUMN_NAME='step_no'))`)
-	if err != nil {
-		return err
-	}
-	var taskColumns []string
-	var arguments, steps bool
-	defer rows.Close()
-	for rows.Next() {
-		var table, column string
-		if err = rows.Scan(&table, &column); err != nil {
-			return err
-		}
-		switch table {
-		case "tasks":
-			taskColumns = append(taskColumns, "DROP COLUMN "+column)
-		case "tool_calls":
-			arguments = true
-		case "steps":
-			steps = true
-		}
-	}
-	if err = rows.Err(); err != nil {
-		return err
-	}
-	if arguments {
-		if err = checkLegacyArguments(ctx, conn); err != nil {
-			return err
-		}
-		if _, err = conn.ExecContext(ctx, "ALTER TABLE tool_calls DROP COLUMN arguments_json"); err != nil {
-			return err
-		}
-	}
-	if len(taskColumns) > 0 {
-		if _, err = conn.ExecContext(ctx, "ALTER TABLE tasks "+strings.Join(taskColumns, ", ")); err != nil {
-			return err
-		}
-	}
-	if steps {
-		_, err = conn.ExecContext(ctx, "DROP TABLE steps")
-	}
-	return err
-}
-
-// v1 encoded the entire call with json.Marshal and stored the original argument
-// bytes separately. Apply that same encoding to compare without floating-point
-// conversion, preserving numbers, key order and duplicate keys.
-func checkLegacyArguments(ctx context.Context, conn *sql.Conn) error {
-	rows, err := conn.QueryContext(ctx, "SELECT task_id,step_no,call_key,arguments_json,call_json FROM tool_calls")
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var task, key string
-		var step int
-		var original, raw []byte
-		if err = rows.Scan(&task, &step, &key, &original, &raw); err != nil {
-			return err
-		}
-		var call struct {
-			Arguments json.RawMessage `json:"arguments"`
-		}
-		if err = json.Unmarshal(raw, &call); err != nil || call.Arguments == nil {
-			return fmt.Errorf("tool call %s/%d/%s: call_json lacks valid arguments", task, step, key)
-		}
-		encoded, err := json.Marshal(json.RawMessage(original))
-		stored, encodeErr := json.Marshal(call.Arguments)
-		if err != nil || encodeErr != nil || !bytes.Equal(encoded, stored) {
-			return fmt.Errorf("tool call %s/%d/%s: arguments_json differs from call_json.arguments", task, step, key)
-		}
-	}
-	return rows.Err()
 }

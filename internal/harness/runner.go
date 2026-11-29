@@ -364,7 +364,22 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 		if native != nil {
 			c.Semantics = toolspec.BuiltinSemantics(b.Tool.Name)
 		}
+		previousEffect := r.checkpoint.State.LastEffectStep
+		stepNumber := r.checkpoint.State.CurrentStep.Number
+		effectStep := 0
+		if previousEffect != nil {
+			effectStep = *previousEffect
+		} else if r.checkpoint.State.Calls > 0 {
+			// A checkpoint created before effect tracking has no proof about
+			// earlier calls. Retain a conservative recovery boundary.
+			effectStep = stepNumber
+		}
+		if c.Semantics != "no_effect" {
+			effectStep = max(effectStep, stepNumber)
+		}
+		r.checkpoint.State.LastEffectStep = &effectStep
 		if err := r.checkpoint.save(true); err != nil {
+			r.checkpoint.State.LastEffectStep = previousEffect
 			if errors.Is(err, taskdb.ErrDispatchCancelled) {
 				*c = previous
 				return Failure(id, "TASK_CANCELLED", err.Error())

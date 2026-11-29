@@ -242,7 +242,7 @@ func TestRecoveryMCPInspectionApprovalAndEvidenceGuards(t *testing.T) {
 
 func TestRecoveryBuiltinSemanticsAreTrusted(t *testing.T) {
 	for name, trusted := range map[string]bool{
-		"read_file": true, "stop_command": true, "history_search": true,
+		"read_file": true, "stop_command": true,
 		"history_read": true, "session_files": true, "write_file": false, "exec_command": false,
 	} {
 		t.Run(name, func(t *testing.T) {

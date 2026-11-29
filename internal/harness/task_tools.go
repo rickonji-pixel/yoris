@@ -12,7 +12,7 @@ import (
 )
 
 func isTaskTool(name string) bool {
-	return name == "session_files" || name == "task_memory_read" || name == "task_memory_update" || name == "task_history_read" || name == "history_search" || name == "history_read"
+	return name == "session_files" || name == "task_memory_read" || name == "task_memory_update" || name == "task_history_read" || name == "history_read"
 }
 func (r *Runner) taskTools() map[string]builtinTool {
 	makeTool := func(name, description, schema string, write bool, execute func(context.Context, Invocation) (any, error)) builtinTool {
@@ -152,14 +152,7 @@ func (r *Runner) taskTools() map[string]builtinTool {
 			end := min(len(chars), args.Offset+4096)
 			return map[string]any{"text": string(chars[args.Offset:end]), "next_offset": end, "has_more": end < len(chars)}, nil
 		})
-		tools["history_search"] = makeTool("history_search", "按关键词检索本项目其他已完成任务的提问与最终答复，每个任务一条摘录，最多五条。返回可用于 history_read 的原文位置。多个关键词以空格分隔。", `{"type":"object","properties":{"query":{"type":"string","minLength":2,"maxLength":128}},"required":["query"],"additionalProperties":false}`, false, func(ctx context.Context, in Invocation) (any, error) {
-			var a struct {
-				Query string `json:"query"`
-			}
-			decodeTaskArgs(in, &a)
-			return r.checkpoint.DB.SearchProjectHistory(ctx, r.checkpoint.State.ID, a.Query)
-		})
-		tools["history_read"] = makeTool("history_read", "按 history_search 的位置读取本项目已完成任务的原话，每页最多1200字。offset 从0开始，按字符计。", `{"type":"object","properties":{"task_id":{"type":"string"},"step":{"type":"integer","minimum":0},"position":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0}},"required":["task_id","step","position"],"additionalProperties":false}`, false, func(ctx context.Context, in Invocation) (any, error) {
+		tools["history_read"] = makeTool("history_read", "按已知的 task_id、step 和 position 读取本项目已完成任务的原话，每页最多1200字。offset 从0开始，按字符计。", `{"type":"object","properties":{"task_id":{"type":"string"},"step":{"type":"integer","minimum":0},"position":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0}},"required":["task_id","step","position"],"additionalProperties":false}`, false, func(ctx context.Context, in Invocation) (any, error) {
 			var a struct {
 				taskdb.Citation
 				Offset int `json:"offset"`

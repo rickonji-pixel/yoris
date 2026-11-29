@@ -138,6 +138,12 @@ func (d *DB) lockSession(tx *sql.Tx, session string) (string, error) {
 	err := tx.QueryRow(q, session).Scan(&project)
 	return project, err
 }
+func (d *DB) defaultSessionTitle(goal string) string {
+	if d.mysql {
+		return "新会话"
+	}
+	return sessionTitle(goal)
+}
 func sessionTitle(goal string) string {
 	title := []rune(goal)
 	if len(title) > 100 {
@@ -213,13 +219,13 @@ func newestTurn(tx *sql.Tx, session, id string) error {
 	return nil
 }
 
-func insertTask(tx *sql.Tx, s taskstate.State) error {
+func (d *DB) insertTask(tx *sql.Tx, s taskstate.State, goalRef string) error {
 	var seq int64
 	if err := tx.QueryRow("SELECT COALESCE(MAX(session_seq),0)+1 FROM tasks WHERE session_id=?", s.SessionID).Scan(&seq); err != nil {
 		return err
 	}
 	ts := now()
-	_, err := tx.Exec("INSERT INTO tasks(id,session_id,session_seq,goal,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)", s.ID, s.SessionID, seq, s.Goal, s.Status, ts, ts)
+	_, err := tx.Exec("INSERT INTO tasks(id,session_id,session_seq,goal,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)", s.ID, s.SessionID, seq, goalRef, s.Status, ts, ts)
 	return conflictOnDuplicate(err)
 }
 
@@ -242,7 +248,7 @@ func lookupSubmission(db submissionQuery, project, session, requestID, goal stri
 // LookupSubmission lets an offline model server return the durable acknowledgement
 // for an earlier accepted request without accepting new work.
 func (d *DB) LookupSubmission(project, session, requestID, goal string) (string, error) {
-	return lookupSubmission(d, project, session, requestID, goal)
+	return lookupSubmission(d, project, session, requestID, d.submissionDigest(goal))
 }
 
 // Submit reserves a task and its turn in the same commit. A request ID identifies
@@ -258,15 +264,30 @@ func (d *DB) SubmitOrSteer(project, session, id, requestID, goal string) (string
 }
 
 func (d *DB) submit(project, session, id, requestID, goal string, steer bool) (string, bool, error) {
+	// A retry of an acknowledged submission does not depend on object storage.
+	if requestID != "" {
+		old, e := d.LookupSubmission(project, session, requestID, goal)
+		if e == nil {
+			return old, true, nil
+		}
+		if !errors.Is(e, sql.ErrNoRows) {
+			return "", false, e
+		}
+	}
+	// Keep the object upload outside the session transaction.
+	goalRef, err := d.storeGoal(context.Background(), goal)
+	if err != nil {
+		return "", false, err
+	}
 	tx, err := d.beginAdmission()
 	if err != nil {
 		return "", false, err
 	}
 	defer tx.Rollback()
 	if requestID != "" {
-		_, err = tx.Exec("INSERT INTO task_submissions(id,project_id,requested_session,goal,task_id) VALUES(?,?,?,?,?)", requestID, project, session, goal, id)
+		_, err = tx.Exec("INSERT INTO task_submissions(id,project_id,requested_session,goal,task_id) VALUES(?,?,?,?,?)", requestID, project, session, d.submissionDigest(goal), id)
 		if errors.Is(conflictOnDuplicate(err), ErrConflict) {
-			original, err := lookupSubmission(tx, project, session, requestID, goal)
+			original, err := lookupSubmission(tx, project, session, requestID, d.submissionDigest(goal))
 			return original, err == nil, err
 		}
 		if err != nil {
@@ -275,7 +296,7 @@ func (d *DB) submit(project, session, id, requestID, goal string, steer bool) (s
 	}
 	if session == "" {
 		session = "session-" + rand.Text()
-		r, err := tx.Exec("INSERT INTO sessions(id,title,project_id,created_at) SELECT ?,?,id,? FROM projects WHERE id=?", session, sessionTitle(goal), now(), project)
+		r, err := tx.Exec("INSERT INTO sessions(id,title,project_id,created_at) SELECT ?,?,id,? FROM projects WHERE id=?", session, d.defaultSessionTitle(goal), now(), project)
 		if err != nil {
 			return "", false, conflictOnDuplicate(err)
 		}
@@ -300,7 +321,7 @@ func (d *DB) submit(project, session, id, requestID, goal string, steer bool) (s
 			if key == "" {
 				key = id
 			}
-			body, _ := json.Marshal(map[string]string{"text": goal})
+			body, _ := json.Marshal(map[string]string{"content_ref": goalRef})
 			_, err = tx.Exec("INSERT INTO control_requests(id,task_id,kind,binding,payload,created_at) VALUES(?,?,'steer','',?,?)", "steer-"+key, active, string(body), now())
 			if err != nil {
 				return "", false, err
@@ -319,11 +340,14 @@ func (d *DB) submit(project, session, id, requestID, goal string, steer bool) (s
 		return "", false, err
 	}
 	s := taskstate.State{Version: 3, ID: id, SessionID: session, Goal: goal, Status: "queued"}
-	if err = insertTask(tx, s); err != nil {
+	if err = d.insertTask(tx, s, goalRef); err != nil {
 		return "", false, err
 	}
 	if d.mysql {
-		if err = insertInitialRuntime(tx, s); err != nil {
+		if err = d.insertInitialRuntime(tx, s); err != nil {
+			return "", false, err
+		}
+		if err = d.notePendingPredecessor(tx, s.ID); err != nil {
 			return "", false, err
 		}
 	}
@@ -336,6 +360,10 @@ func (d *DB) submit(project, session, id, requestID, goal string, steer bool) (s
 // Claim runs under the task's execution lock. Legacy CLI callers implicitly
 // create default-project sessions. A reserved task carries its original session.
 func (d *DB) Claim(s taskstate.State, owner string) error {
+	goalRef, err := d.storeGoal(context.Background(), s.Goal)
+	if err != nil {
+		return err
+	}
 	tx, err := d.beginAdmission()
 	if err != nil {
 		return err
@@ -343,7 +371,7 @@ func (d *DB) Claim(s taskstate.State, owner string) error {
 	defer tx.Rollback()
 	project, err := d.lockSession(tx, s.SessionID)
 	if errors.Is(err, sql.ErrNoRows) {
-		if _, err = tx.Exec("INSERT INTO sessions(id,project_id,title,created_at) VALUES(?,?,?,?)"+d.keepExisting(), s.SessionID, DefaultProjectID, sessionTitle(s.Goal), now()); err != nil {
+		if _, err = tx.Exec("INSERT INTO sessions(id,project_id,title,created_at) VALUES(?,?,?,?)"+d.keepExisting(), s.SessionID, DefaultProjectID, d.defaultSessionTitle(s.Goal), now()); err != nil {
 			return err
 		}
 		project, err = d.lockSession(tx, s.SessionID)
@@ -366,7 +394,7 @@ func (d *DB) Claim(s taskstate.State, owner string) error {
 		if err = checkAvailable(tx, s.SessionID); err != nil {
 			return err
 		}
-		if err = insertTask(tx, s); err != nil {
+		if err = d.insertTask(tx, s, goalRef); err != nil {
 			return err
 		}
 	case err != nil:
@@ -403,7 +431,7 @@ func (d *DB) Claim(s taskstate.State, owner string) error {
 		return err
 	}
 	if d.mysql && s.Revision == 0 {
-		if err = insertInitialRuntime(tx, s); err != nil {
+		if err = d.insertInitialRuntime(tx, s); err != nil {
 			return err
 		}
 	}

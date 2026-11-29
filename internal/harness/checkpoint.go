@@ -8,6 +8,7 @@ import (
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/archive"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/contextmgr"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/serviceconfig"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionpersist"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 	"encoding/json"
@@ -25,19 +26,23 @@ var taskIdentifier = taskstate.ValidID
 
 type TaskState = taskstate.State
 type TaskStore struct {
-	grant          *taskdb.Lease
-	State          TaskState
-	dir            string
-	lock           *os.File
-	unlockRuntime  func()
-	pendingObjects map[string]taskdb.RuntimeObject
-	persistErr     error
-	DB             *taskdb.DB
-	owner          string
-	home           string
-	Archive        archive.Store
-	prefix         string
-	contextConfig  contextmgr.Config
+	sessionFiles    *sessionpersist.Archiver
+	sessionLoop     *sessionpersist.Loop
+	stopSessionLoop func()
+	summaryVersion  int
+	grant           *taskdb.Lease
+	State           TaskState
+	dir             string
+	lock            *os.File
+	unlockRuntime   func()
+	pendingObjects  map[string]taskdb.RuntimeObject
+	persistErr      error
+	DB              *taskdb.DB
+	owner           string
+	home            string
+	Archive         archive.Store
+	prefix          string
+	contextConfig   contextmgr.Config
 }
 
 type taskOpenMode int
@@ -119,8 +124,17 @@ func openClaimedTask(store *Store, id string, mode taskOpenMode, lease *taskdb.L
 		}
 		t.prefix = cfg.COS.Prefix
 	}
+	if db.IsMySQL() && t.Archive != nil {
+		t.sessionFiles = sessionpersist.New(db, t.home, t.prefix, t.Archive, cfg.SessionArchive)
+		// db.Open already configured the segment reader.
+		t.sessionLoop = store.sessionArchives
+	}
 	if lease != nil || mode == resumeTask || mode == archiveTask {
-		t.State, e = loadTask(store, id, t.DB, t.Archive, true)
+		if lease != nil && t.sessionFiles != nil {
+			t.State, e = t.sessionFiles.RecoverLeased(context.Background(), *lease)
+		} else {
+			t.State, e = loadTask(store, id, t.DB, t.Archive, true)
+		}
 		if e != nil {
 			return nil, e
 		}
@@ -183,10 +197,20 @@ func openClaimedTask(store *Store, id string, mode taskOpenMode, lease *taskdb.L
 	if e != nil {
 		return nil, e
 	}
+	if t.sessionFiles != nil && t.sessionLoop == nil && mode != archiveTask {
+		t.sessionLoop, t.stopSessionLoop = sessionpersist.Start(context.Background(), t.sessionFiles, t.State.SessionID)
+	}
+	if t.State.Context != nil {
+		t.summaryVersion = t.State.Context.SessionVersion
+	}
 	ok = true
 	return t, nil
 }
 func (t *TaskStore) Close() {
+	if t.stopSessionLoop != nil {
+		t.stopSessionLoop()
+		t.stopSessionLoop = nil
+	}
 	if t.DB != nil {
 		if t.grant == nil {
 			t.DB.Release(t.State.ID, t.owner)
@@ -225,6 +249,14 @@ func (t *TaskStore) save(dispatch bool) error {
 		t.State.AppliedRecoveryID = ""
 		t.State.Revision, t.State.Updated = next.Revision, next.Updated
 		t.pendingObjects = nil
+		if t.sessionLoop != nil {
+			force := next.Status == "completed" || next.Status == "paused" || next.Status == "cancelled" || next.Status == "failed"
+			if next.Context != nil && next.Context.SessionVersion != t.summaryVersion {
+				t.summaryVersion = next.Context.SessionVersion
+				force = true
+			}
+			t.sessionLoop.Notify(next.SessionID, force)
+		}
 		return nil
 	}
 	persist := func() error { return taskstate.Save(filepath.Join(t.dir, "state.json"), &t.State) }
@@ -259,6 +291,9 @@ func (t *TaskStore) Blocked() error {
 }
 func signature(v any) string { b, _ := json.Marshal(v); return taskstate.Hash(b) }
 func (t *TaskStore) ArchiveNow(ctx context.Context) error {
+	if t.sessionFiles != nil {
+		return t.sessionFiles.Flush(ctx, t.State.SessionID, true)
+	}
 	if t.Archive == nil || t.DB != nil && t.DB.IsMySQL() {
 		return nil
 	}
@@ -323,7 +358,7 @@ func (t *TaskStore) ArchiveNow(ctx context.Context) error {
 }
 func loadTask(s *Store, id string, db *taskdb.DB, cloud archive.Store, install bool) (TaskState, error) {
 	if db.IsMySQL() {
-		return db.RuntimeCheckpoint(id)
+		return loadSessionCheckpoint(s, id, db, cloud)
 	}
 	p := filepath.Join(s.Home, "tasks", id, "state.json")
 	b, e := taskstate.Read(p)
