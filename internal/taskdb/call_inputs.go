@@ -17,9 +17,62 @@ type callInput struct {
 	Invocation *tool.Invocation `json:"invocation,omitempty"`
 }
 
+// The key identifies the exact authorized invocation; the value is the hash of
+// bytes verified in remote storage. Proofs live only for this save attempt.
+type dispatchEvidence map[string]string
+
+func (d *DB) prepareDispatch(ctx context.Context, s taskstate.State) (dispatchEvidence, error) {
+	proofs := make(dispatchEvidence)
+	if s.CurrentStep == nil {
+		return proofs, nil
+	}
+	if f, ok := d.content.(*sessionarchive.Files); ok && f.Store == nil {
+		return proofs, nil
+	}
+	calls := append([]taskstate.Call(nil), s.CurrentStep.Calls...)
+	if p := s.CurrentStep.RecoveryProbe; p != nil {
+		calls = append(calls, p.Call)
+	}
+	for _, call := range calls {
+		if call.Semantics == "no_effect" {
+			continue
+		}
+		b, err := json.Marshal(callInput{Arguments: call.Arguments, Invocation: call.Invocation})
+		if err != nil {
+			return nil, err
+		}
+		ref, sha := inputObjectID(b), taskstate.Hash(b)
+		var archived int
+		var stored string
+		err = d.QueryRowContext(ctx, "SELECT archived,body_sha FROM objects WHERE task_id=? AND object_id=?", s.ID, ref).Scan(&archived, &stored)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if err == nil && stored != sha {
+			return nil, fmt.Errorf("dispatch content hash mismatch")
+		}
+		if err != nil || archived != 1 {
+			stored, err = d.content.PutContent(ctx, b)
+			if err != nil {
+				return nil, err
+			}
+			if stored != sha {
+				return nil, fmt.Errorf("dispatch content store returned an incorrect hash")
+			}
+			// Network IO must precede the transaction that locks tasks: the
+			// running owner still needs to renew its lease or accept cancellation.
+			if err = d.content.ArchiveContents(ctx, []string{sha}); err != nil {
+				return nil, err
+			}
+		}
+		proofs[ref] = sha
+	}
+	return proofs, nil
+}
+
 // SQL records that the operation happened and which exact bytes were authorized.
 // A write_file payload (including the frozen invocation) never enters SQL.
-func (d *DB) freezeCall(tx *sql.Tx, task string, call *taskstate.Call, c *compactCheckpoint, dispatch bool) error {
+func (d *DB) freezeCall(tx *sql.Tx, task string, call *taskstate.Call, c *compactCheckpoint, proofs dispatchEvidence) error {
 	b, err := json.Marshal(callInput{Arguments: call.Arguments, Invocation: call.Invocation})
 	if err != nil {
 		return err
@@ -42,24 +95,27 @@ func (d *DB) freezeCall(tx *sql.Tx, task string, call *taskstate.Call, c *compac
 		}
 		call.Recovery = nil
 	}
-	if !dispatch || call.Semantics == "no_effect" {
+	if proofs == nil || call.Semantics == "no_effect" {
 		return nil
 	}
 	if f, ok := d.content.(*sessionarchive.Files); ok && f.Store == nil {
 		return nil
 	}
-	// Upload only the dispatch evidence, once per immutable value. A failed
-	// upload aborts the transaction and the executor never receives the call.
+	// This transaction only checks the exact prepublished bytes. Changed input
+	// cannot inherit a proof for an earlier invocation, even within one save.
+	if proofs[ref] != taskstate.Hash(b) {
+		return fmt.Errorf("dispatch input was not published or changed after publication")
+	}
 	var archived int
 	var sha string
 	if err = tx.QueryRow("SELECT archived,body_sha FROM objects WHERE task_id=? AND object_id=?", task, ref).Scan(&archived, &sha); err != nil {
 		return err
 	}
+	if sha != proofs[ref] {
+		return fmt.Errorf("dispatch content reference mismatch")
+	}
 	if archived == 1 {
 		return nil
-	}
-	if err = d.content.ArchiveContents(context.Background(), []string{sha}); err != nil {
-		return err
 	}
 	_, err = tx.Exec("UPDATE objects SET archived=1 WHERE task_id=? AND object_id=?", task, ref)
 	return err

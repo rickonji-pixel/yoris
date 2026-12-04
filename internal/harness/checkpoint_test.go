@@ -152,11 +152,9 @@ func checkRecoveryAcrossExit(t *testing.T, mysql bool) {
 			if err := cmd.Run(); err == nil {
 				t.Fatal("child did not exit")
 			}
-			home := ""
-			if mysql {
-				home = t.TempDir()
-			}
-			s, _ := NewStore(root, home)
+			// A process crash preserves its volume. Losing the volume as well
+			// needs COS recovery, tested with real archives in sessionpersist.
+			s, _ := NewStore(root, "")
 			state, err := LoadTaskState(s, id)
 			if err != nil || state.CurrentStep == nil {
 				t.Fatal(state, err)

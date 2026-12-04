@@ -59,14 +59,13 @@ func TestMySQLSchemaMigration(t *testing.T) {
 	const schema = " WHERE table_schema=DATABASE()"
 	const tables = "SELECT COUNT(*) FROM information_schema.tables" + schema
 	const columns = "SELECT COUNT(*) FROM information_schema.columns" + schema
-	const legacyColumns = columns + ` AND ((table_name='tasks' AND column_name IN ('archive_key','archived_revision','archive_hash','archive_status','upload_revision','upload_hash')) OR (table_name='tool_calls' AND column_name='arguments_json'))`
 	const marker = "SELECT version FROM taskdb_schema WHERE id=1"
 	checkCurrent := func() {
 		t.Helper()
 		checkInt(marker, mysqlSchemaVersion)
-		checkInt(tables, 13)
-		checkInt(tables+" AND table_name='steps'", 0)
-		checkInt(legacyColumns, 0)
+		checkInt(tables, 9)
+		checkInt(tables+" AND table_name IN ('entries','model_attempts','context_views','session_snapshots','steps')", 0)
+		checkInt(columns+" AND table_name='objects' AND column_name IN ('body','storage_key')", 0)
 	}
 	openTogether := func() {
 		t.Helper()
@@ -82,12 +81,12 @@ func TestMySQLSchemaMigration(t *testing.T) {
 
 	openTogether()
 	checkCurrent()
-	checkInt(columns+" AND (table_name='entries' AND column_name IN ('content','protocol_json') OR table_name='objects' AND column_name='body')", 0)
-	exec("ALTER TABLE entries ADD content LONGTEXT")
-	exec("INSERT INTO entries(session_id,context_seq,message_hash,task_id,step_no,position_no,role,byte_size,content) VALUES('old',1,REPEAT('a',64),'legacy',0,0,'user',8,'original')")
-	for _, v := range []int{1, 2, 3, 4} {
+	// Refuse v1-v5 schemas without modifying source data.
+	exec("CREATE TABLE entries(id INT PRIMARY KEY, content LONGTEXT)")
+	exec("INSERT INTO entries(id,content) VALUES(1,'original')")
+	for _, v := range []int{1, 2, 3, 4, 5} {
 		exec("UPDATE taskdb_schema SET version=?", v)
-		if err := initMySQL(raw); err == nil || !strings.Contains(err.Error(), "offline externalization") {
+		if err := initMySQL(raw); err == nil || !strings.Contains(err.Error(), "offline migration") {
 			t.Fatalf("v%d accepted: %v", v, err)
 		}
 		checkInt(marker, v)
@@ -98,8 +97,8 @@ func TestMySQLSchemaMigration(t *testing.T) {
 		t.Fatal("unmarked legacy install accepted", err)
 	}
 	checkInt("SELECT COUNT(*) FROM entries WHERE content='original'", 1)
-	exec("INSERT INTO taskdb_schema(id,version) VALUES(1,6)")
-	if err := initMySQL(raw); err == nil || !strings.Contains(err.Error(), "unsupported MySQL task schema version 6") {
+	exec("INSERT INTO taskdb_schema(id,version) VALUES(1,7)")
+	if err := initMySQL(raw); err == nil || !strings.Contains(err.Error(), "unsupported MySQL task schema version 7") {
 		t.Fatalf("future schema accepted: %v", err)
 	}
 }

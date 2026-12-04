@@ -34,7 +34,7 @@ func TestDeleteOnlySupersededSessionSnapshot(t *testing.T) {
 		return o
 	}
 	old, latest, foreign := makeSnap("s", 1), makeSnap("s", 2), makeSnap("other", 1)
-	log, err := files.PutSegment(ctx, "s", []Record{rec(1, "keep")})
+	log, _, err := files.PutSegment(ctx, "s", []Record{rec(1, "keep")})
 	if err != nil {
 		t.Fatal(err)
 	}

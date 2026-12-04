@@ -66,6 +66,9 @@ type RecoveryProbe struct {
 type State struct {
 	AppliedRecoveryID string          `json:"-"`
 	SteeringIDs       []string        `json:"-"`
+	MessageSeqs       []int64         `json:"-"` // parallel to Messages in MySQL v6: >0 is session log seq, 0 is synthetic
+	RecoveredSeqs     []int64         `json:"-"` // parallel to RecoveredMessages
+	FirstSeq          int64           `json:"-"` // first session log seq assigned to this task (0 before start)
 	Version           int             `json:"schema_version"`
 	Revision          int64           `json:"revision"`
 	ID                string          `json:"task_id"`

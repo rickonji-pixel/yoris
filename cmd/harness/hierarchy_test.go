@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
+	"github.com/go-sql-driver/mysql"
 )
 
 // Run the CLI's real main, including its exit code and stdout/stderr contract.
@@ -38,7 +40,29 @@ func TestHierarchyCLI(t *testing.T) {
 	dsn := os.Getenv("TASKDB_TEST_MYSQL_DSN")
 	t.Run("SQLite", func(t *testing.T) { t.Setenv("HARNESS_MYSQL_DSN", ""); checkHierarchyCLI(t) })
 	if dsn != "" {
-		t.Run("MySQL", func(t *testing.T) { t.Setenv("HARNESS_MYSQL_DSN", dsn); checkHierarchyCLI(t) })
+		t.Run("MySQL", func(t *testing.T) {
+			cfg, err := mysql.ParseDSN(dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			admin, err := sql.Open("mysql", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer admin.Close()
+			name := "qa_cli_" + strings.ToLower(rand.Text())
+			if _, err = admin.Exec("CREATE DATABASE " + name); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if _, err := admin.Exec("DROP DATABASE " + name); err != nil {
+					t.Error(err)
+				}
+			}()
+			cfg.DBName = name
+			t.Setenv("HARNESS_MYSQL_DSN", cfg.FormatDSN())
+			checkHierarchyCLI(t)
+		})
 	}
 }
 
@@ -76,6 +100,43 @@ func checkHierarchyCLI(t *testing.T) {
 		}
 		return out
 	}
+	db, err := taskdb.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// MySQL CLI submissions only enqueue. Exercise a separate real worker
+	// process against the shared volume, then verify the durable answer.
+	finishQueued := func(task string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		args := []string{"-test.run=^TestHierarchyCLIProcess$", "--", "worker", "--workspace", workspace, "--home", home, "--id", "cli-test", "--slots", "1", "--poll", "10ms", "--lease", "3s"}
+		cmd := exec.CommandContext(ctx, os.Args[0], args...)
+		log, err := os.CreateTemp(home, "worker-*.log")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer log.Close()
+		cmd.Stdout, cmd.Stderr = log, log
+		if err = cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { cancel(); _ = cmd.Wait() }()
+		for ctx.Err() == nil {
+			row, e := db.Task(task)
+			if e == nil && row.Status == "completed" {
+				answer, e := db.FinalAnswer(task)
+				if e != nil || answer != "CLI_TEST_ANSWER" {
+					t.Fatal(answer, e)
+				}
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		data, _ := os.ReadFile(log.Name())
+		t.Fatalf("worker did not finish %s: %s", task, data)
+	}
 	var p taskdb.Project
 	if err := json.Unmarshal(call(true, "project-create", "项目"), &p); err != nil || p.ID == "" {
 		t.Fatal(p, err)
@@ -88,7 +149,17 @@ func checkHierarchyCLI(t *testing.T) {
 	task := "cli-" + key
 	trace := filepath.Join(home, "run.trace")
 	run := []string{"run", "第一轮", "--task-id", task, "--session", s.ID, "--request-id", key, "--trace", trace}
-	if !bytes.Contains(call(true, run...), []byte("CLI_TEST_ANSWER")) {
+	out := call(true, run...)
+	if db.IsMySQL() {
+		var queued struct {
+			TaskID string `json:"task_id"`
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal(out, &queued); err != nil || queued.TaskID != task || queued.Status != "queued" || calls.Load() != 0 {
+			t.Fatal(string(out), err)
+		}
+		finishQueued(task)
+	} else if !bytes.Contains(out, []byte("CLI_TEST_ANSWER")) {
 		t.Fatal("missing run answer")
 	}
 	// A committed replay requires neither another model configuration nor a new trace file.
@@ -103,11 +174,6 @@ func checkHierarchyCLI(t *testing.T) {
 	t.Setenv("HARNESS_MODEL_BASE_URL", model.URL)
 	call(false, "run", "不同请求", "--session", s.ID, "--request-id", key)
 	call(false, "run", "错误项目", "--session", s.ID, "--project", taskdb.DefaultProjectID)
-	db, err := taskdb.Open(home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
 	queued := task + "-queued"
 	if _, _, err = db.Submit(p.ID, s.ID, queued, "", "待恢复任务"); err != nil {
 		t.Fatal(err)
@@ -117,7 +183,10 @@ func checkHierarchyCLI(t *testing.T) {
 	if row, err := db.Task(queued); err != nil || row.Status != "queued" || row.Revision != 0 {
 		t.Fatal(row, err)
 	}
-	if !bytes.Contains(call(true, "resume", queued, "--session", s.ID), []byte("CLI_TEST_ANSWER")) {
+	out = call(true, "resume", queued, "--session", s.ID)
+	if db.IsMySQL() {
+		finishQueued(queued)
+	} else if !bytes.Contains(out, []byte("CLI_TEST_ANSWER")) {
 		t.Fatal("missing resumed answer")
 	}
 	var tasks []taskdb.Task

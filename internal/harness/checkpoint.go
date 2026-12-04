@@ -236,7 +236,7 @@ func (t *TaskStore) save(dispatch bool) error {
 		next := t.State
 		next.Revision++
 		next.Updated = time.Now().UTC()
-		if e := t.DB.SaveRuntime(next, t.owner, t.pendingObjects, dispatch); e != nil {
+		if e := t.DB.SaveRuntime(&next, t.owner, t.pendingObjects, dispatch); e != nil {
 			if errors.Is(e, taskdb.ErrPendingSteering) || errors.Is(e, taskdb.ErrDispatchCancelled) || errors.Is(e, taskdb.ErrCompletionCancelled) {
 				return e
 			}
@@ -247,6 +247,8 @@ func (t *TaskStore) save(dispatch bool) error {
 		}
 		t.State.SteeringIDs = nil
 		t.State.AppliedRecoveryID = ""
+		t.State.MessageSeqs = next.MessageSeqs
+		t.State.FirstSeq = next.FirstSeq
 		t.State.Revision, t.State.Updated = next.Revision, next.Updated
 		t.pendingObjects = nil
 		if t.sessionLoop != nil {
@@ -509,6 +511,12 @@ func (t *TaskStore) appendResult(id string, r Response) {
 	m := textMessage("tool", string(b))
 	m.ToolCallID = id
 	t.State.Messages = append(t.State.Messages, m)
+	if len(t.State.MessageSeqs) > 0 || (t.DB != nil && t.DB.IsMySQL()) {
+		for len(t.State.MessageSeqs) < len(t.State.Messages)-1 {
+			t.State.MessageSeqs = append(t.State.MessageSeqs, 0)
+		}
+		t.State.MessageSeqs = append(t.State.MessageSeqs, 0)
+	}
 }
 
 func (t *TaskStore) CompleteCall(id string, r Response) error {
@@ -557,7 +565,7 @@ func (t *TaskStore) CheckControl() error {
 	if cancel {
 		return fmt.Errorf("task cancelled by user")
 	}
-	row, e := t.DB.Task(t.State.ID)
+	row, e := t.DB.TaskMetadata(t.State.ID)
 	if e != nil {
 		return e
 	}
@@ -606,7 +614,7 @@ func (r *Runner) durableApprove(ctx context.Context, q ApprovalRequest, binding 
 	if err := d.DB.RequestOwned(d.owner, taskdb.Control{ID: id, TaskID: d.State.ID, Kind: "approval", Step: r.StepID, Binding: binding, Payload: raw}); err != nil {
 		return false, err
 	}
-	old, err := d.DB.Control(id)
+	old, err := d.DB.ControlMetadata(id)
 	if err != nil || old.Decision != "" {
 		return old.Decision == "approve", err
 	}
@@ -627,7 +635,7 @@ func (r *Runner) durableApprove(ctx context.Context, q ApprovalRequest, binding 
 	// The Web handler can commit first. If our conditional update loses
 	// the race, use the decision that actually won in the database.
 	if err := d.DB.Decide(id, d.State.ID, decision); err != nil {
-		winner, readErr := d.DB.Control(id)
+		winner, readErr := d.DB.ControlMetadata(id)
 		if readErr == nil && winner.Decision != "" {
 			return winner.Decision == "approve", nil
 		}

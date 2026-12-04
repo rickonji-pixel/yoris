@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/contextmgr"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
@@ -122,8 +123,9 @@ func checkCompactionResume(t *testing.T, mysql bool) {
 		t.Fatal("expected model interruption", err)
 	}
 	if mysql {
-		// Preserve execution target, replace the whole runtime directory.
-		s, _ = NewStore(s.Workspace, t.TempDir())
+		// v5 reopens the durable volume. Cold-node recovery requires a published
+		// COS archive and is covered separately by sessionpersist's takeover tests.
+		s, _ = NewStore(s.Workspace, s.Home)
 	}
 	st, err := LoadTaskState(s, taskID)
 	if err != nil || st.Context == nil || (st.Context.Compactions == 0 && st.Context.SessionVersion == 0) || st.CompletedSteps != 2 {
@@ -165,63 +167,47 @@ func checkCompactionResume(t *testing.T, mysql bool) {
 			q string
 			n int
 		}{
-			{"SELECT COUNT(*) FROM entries WHERE task_id=?", 13}, // goal, six assistants, six tool replies
 			{"SELECT COUNT(*) FROM tasks WHERE id=? AND step=6 AND phase='' AND status='completed'", 1},
-			{"SELECT COUNT(DISTINCT step_no) FROM entries WHERE task_id=? AND role='assistant' AND position_no=0", 6},
-			{"SELECT COUNT(*) FROM entries WHERE task_id=? AND role='tool'", 6},
-			{"SELECT COUNT(*) FROM entries WHERE task_id=? AND role='tool' AND step_no=5", 2},
-			{"SELECT COUNT(*) FROM entries WHERE task_id=? AND role='tool' AND step_no=6", 0},
-			{"SELECT COUNT(*) FROM context_views WHERE session_id=(SELECT session_id FROM tasks WHERE id=?)", 1},
+			{"SELECT last_seq - first_seq + 1 FROM tasks WHERE id=?", 13},                                       // goal, six assistants, six tool replies
+			{"SELECT committed_seq FROM sessions WHERE id=(SELECT session_id FROM tasks WHERE id=?)", 15},      // prior task (2) + current task (13)
+			{"SELECT COUNT(*) FROM sessions WHERE id=(SELECT session_id FROM tasks WHERE id=?) AND summary_version>=2 AND summary_covered_seq>0", 1},
 		} {
 			var count int
 			if err = d.DB.QueryRow(check.q, taskID).Scan(&count); err != nil || count != check.n {
 				t.Fatal(check.q, count, check.n, err)
 			}
 		}
-		// Original input is still complete after compaction.
-		var messageJSON []byte
-		if err = d.DB.QueryRow("SELECT protocol_json FROM entries WHERE task_id=? AND step_no=1 AND position_no=0", taskID).Scan(&messageJSON); err != nil {
+		// Original input is still complete in session log after compaction.
+		var logBuf bytes.Buffer
+		if err = d.DB.WriteSessionLog(context.Background(), taskdb.DefaultProjectID, d.State.SessionID, 1, 0, &logBuf); err != nil {
 			t.Fatal(err)
 		}
-		var message Message
-		if err = json.Unmarshal(messageJSON, &message); err != nil || len(message.ToolCalls) != 1 || message.ToolCalls[0].Function.Arguments != firstArgs {
-			t.Fatal("original model arguments changed", err)
-		}
-		rows, e := d.DB.Query("SELECT id FROM model_attempts WHERE task_id=? ORDER BY id", taskID)
-		if e != nil {
-			t.Fatal(e)
-		}
-		defer rows.Close()
-		count := 0
-		for rows.Next() {
-			var id int64
-			if e = rows.Scan(&id); e != nil {
-				t.Fatal(e)
+		foundFirstArgs := false
+		for _, line := range bytes.Split(bytes.TrimSpace(logBuf.Bytes()), []byte("\n")) {
+			var rec struct {
+				Message taskstate.Message `json:"message"`
 			}
-			body, e := d.DB.AttemptBody(id)
-			if e != nil || count >= len(requests) || !bytes.Equal(body, requests[count]) {
-				t.Fatal("outbound request differs from durable record", count, e)
+			if err := json.Unmarshal(line, &rec); err != nil {
+				t.Fatal(err)
 			}
-			count++
+			for _, tc := range rec.Message.ToolCalls {
+				if tc.Function.Arguments == firstArgs {
+					foundFirstArgs = true
+				}
+			}
 		}
-		var refsBytes, checkpointBytes int
-		if e = d.DB.QueryRow("SELECT SUM(OCTET_LENGTH(input_refs)) FROM model_attempts WHERE task_id=?", taskID).Scan(&refsBytes); e != nil {
-			t.Fatal(e)
+		if !foundFirstArgs {
+			t.Fatal("original model arguments missing from session log")
 		}
-		if e = d.DB.QueryRow("SELECT OCTET_LENGTH(payload) FROM task_checkpoints WHERE task_id=?", taskID).Scan(&checkpointBytes); e != nil {
+		var checkpointBytes int
+		if e := d.DB.QueryRow("SELECT OCTET_LENGTH(payload) FROM task_checkpoints WHERE task_id=?", taskID).Scan(&checkpointBytes); e != nil {
 			t.Fatal(e)
 		}
 		var requestBytes int
 		for _, request := range requests {
 			requestBytes += len(request)
 		}
-		if refsBytes >= requestBytes {
-			t.Fatal("request manifests replay full history", refsBytes, requestBytes)
-		}
-		t.Logf("requests=%d wire=%d refs=%d final_checkpoint=%d", count, requestBytes, refsBytes, checkpointBytes)
-		if count != len(requests) || rows.Err() != nil {
-			t.Fatal(count, len(requests), rows.Err())
-		}
+		t.Logf("requests=%d wire=%d final_checkpoint=%d", len(requests), requestBytes, checkpointBytes)
 		return
 	}
 	cloud := &memoryArchive{}

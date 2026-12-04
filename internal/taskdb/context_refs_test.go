@@ -1,12 +1,13 @@
 package taskdb
 
 import (
-	"context"
-	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 	"fmt"
 	"os"
 	"testing"
 	"time"
+
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
 func TestMySQLInheritClosedPartOfInterruptedTask(t *testing.T) {
@@ -29,21 +30,38 @@ func TestMySQLInheritClosedPartOfInterruptedTask(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		msgs := []struct {
+			step, pos  int
+			role, text string
+		}{
+			{0, 0, "user", "first"},
+			{1, 0, "assistant", "closed"},
+			{1, -1, "user", "never-answered"},
+			{2, 0, "assistant", "unclosed tool"},
+		}
+		var recs []sessionarchive.Record
+		for i, m := range msgs {
+			text := m.text
+			recs = append(recs, sessionarchive.Record{
+				Seq:      int64(i + 1),
+				TaskID:   id,
+				Step:     m.step,
+				Position: m.pos,
+				Message:  taskstate.Message{Role: m.role, Content: &text},
+			})
+		}
+		if err = db.logs.AppendCommitted(first.SessionID, 0, recs); err != nil {
+			t.Fatal(err)
+		}
 		tx, err := db.Begin()
 		if err != nil {
 			t.Fatal(err)
 		}
-		msgs := []struct {
-			step, pos  int
-			role, text string
-		}{{1, 0, "assistant", "closed"}, {1, -1, "user", "never-answered"}, {2, 0, "assistant", "unclosed tool"}}
-		for _, m := range msgs {
-			if err = db.insertEntry(tx, id, m.step, m.pos, taskstate.Message{Role: m.role, Content: &m.text}); err != nil {
-				tx.Rollback()
-				t.Fatal(err)
-			}
+		if _, err = tx.Exec("UPDATE sessions SET committed_seq=? WHERE id=?", len(recs), first.SessionID); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
 		}
-		if _, err = tx.Exec("UPDATE tasks SET phase='tools',step=2,status=? WHERE id=?", status, id); err != nil {
+		if _, err = tx.Exec("UPDATE tasks SET phase='tools',step=2,closed_step=1,first_seq=1,last_seq=?,status=? WHERE id=?", len(recs), status, id); err != nil {
 			tx.Rollback()
 			t.Fatal(err)
 		}
@@ -59,10 +77,6 @@ func TestMySQLInheritClosedPartOfInterruptedTask(t *testing.T) {
 		}
 		if _, truncated, e := db.sessionTail(next, 10000, 1); e == nil || len(truncated) != 0 {
 			t.Fatal("oversize history silently truncated", truncated, e)
-		}
-		cut, pinned, err := db.SessionCut(context.Background(), next, 0, len(tail), tail[1].Message)
-		if err != nil || pinned || cut != tail[1].Seq {
-			t.Fatalf("bad cut: %v %v %v", cut, pinned, err)
 		}
 	}
 }

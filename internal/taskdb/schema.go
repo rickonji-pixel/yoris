@@ -23,6 +23,7 @@ type DB struct {
 	mysql   bool
 	reader  ArchiveReader
 	content ContentStore
+	logs    LogStore
 }
 
 func (d *DB) IsMySQL() bool { return d.mysql }
@@ -66,8 +67,6 @@ func Open(home string) (*DB, error) {
 		return nil, err
 	}
 	raw.SetMaxOpenConns(1)
-	// A concurrent first connection switching to WAL can receive SQLITE_BUSY
-	// immediately even with busy_timeout. Retry the idempotent migration.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		err = initSQLite(raw)
@@ -143,8 +142,6 @@ CREATE INDEX IF NOT EXISTS tasks_session ON tasks(session_id,updated_at);`)
 			}
 		}
 	}
-	// Old databases recorded only the last update. rowid preserves insertion
-	// order, and updated_at is the best available display timestamp.
 	_, err = tx.Exec(`UPDATE tasks SET session_seq=rowid, created_at=updated_at WHERE session_seq=0;
 CREATE INDEX IF NOT EXISTS tasks_created ON tasks(created_at,id);
 CREATE UNIQUE INDEX IF NOT EXISTS task_sequence ON tasks(session_id,session_seq);
@@ -177,17 +174,104 @@ func openMySQL(dsn, home string) (*DB, error) {
 	return db, nil
 }
 
+// MySQL v6 schema: exactly 9 tables. Conversation bodies live in local session
+// WAL/segments and COS; discrete handoff objects live in objects/<sha[:2]>/<sha>.
 var mysqlTables = []string{
 	`CREATE TABLE IF NOT EXISTS taskdb_schema(id TINYINT PRIMARY KEY,version INT NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS projects(id VARCHAR(128) PRIMARY KEY,title TEXT NOT NULL,created_at VARCHAR(32) NOT NULL)`,
-	`CREATE TABLE IF NOT EXISTS sessions(id VARCHAR(128) PRIMARY KEY,project_id VARCHAR(128) NOT NULL,title TEXT NOT NULL,created_at VARCHAR(32) NOT NULL,
-		INDEX session_project(project_id,created_at), FOREIGN KEY(project_id) REFERENCES projects(id))`,
-	`CREATE TABLE IF NOT EXISTS tasks(id VARCHAR(128) PRIMARY KEY,session_id VARCHAR(128) NOT NULL,session_seq BIGINT NOT NULL,goal VARCHAR(71) NOT NULL,status VARCHAR(32) NOT NULL,
-		pause_reason TEXT NOT NULL DEFAULT (''),step BIGINT NOT NULL DEFAULT 0,phase VARCHAR(64) NOT NULL DEFAULT '',owner VARCHAR(255) NOT NULL DEFAULT '',
-		lease_epoch BIGINT NOT NULL DEFAULT 0,lease_until DATETIME(6) NULL, INDEX task_queue(status,lease_until,created_at,id),
-		reported_revision BIGINT NOT NULL DEFAULT 0,error LONGTEXT NOT NULL DEFAULT (''),created_at VARCHAR(32) NOT NULL,updated_at VARCHAR(32) NOT NULL,
-		UNIQUE KEY task_sequence(session_id,session_seq), INDEX tasks_updated(updated_at), INDEX tasks_created(created_at,id), FOREIGN KEY(session_id) REFERENCES sessions(id))`,
-	`CREATE TABLE IF NOT EXISTS control_requests(id VARCHAR(512) PRIMARY KEY,task_id VARCHAR(128) NOT NULL,kind VARCHAR(32) NOT NULL,binding LONGTEXT NOT NULL,
-		step_no BIGINT NOT NULL DEFAULT 0,payload JSON NOT NULL,decision VARCHAR(32) NOT NULL DEFAULT '',applied TINYINT NOT NULL DEFAULT 0,created_at VARCHAR(32) NOT NULL,INDEX control_task(task_id,kind,applied))`,
-	`CREATE TABLE IF NOT EXISTS task_submissions(id VARCHAR(255) PRIMARY KEY,project_id VARCHAR(128) NOT NULL,requested_session VARCHAR(128) NOT NULL,goal CHAR(64) NOT NULL,task_id VARCHAR(128) NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS sessions(
+		id VARCHAR(128) PRIMARY KEY,
+		project_id VARCHAR(128) NOT NULL,
+		title TEXT NOT NULL,
+		created_at VARCHAR(32) NOT NULL,
+		committed_seq BIGINT NOT NULL DEFAULT 0,
+		archived_seq BIGINT NOT NULL DEFAULT 0,
+		summary_version INT NOT NULL DEFAULT 0,
+		summary_covered_seq BIGINT NOT NULL DEFAULT 0,
+		summary_ref CHAR(64) NOT NULL DEFAULT '',
+		memory_ref CHAR(64) NOT NULL DEFAULT '',
+		snapshot_task_id VARCHAR(128) NOT NULL DEFAULT '',
+		snapshot_task_seq BIGINT NOT NULL DEFAULT 0,
+		snapshot_revision BIGINT NOT NULL DEFAULT 0,
+		snapshot_through_seq BIGINT NOT NULL DEFAULT 0,
+		snapshot_key TEXT NOT NULL DEFAULT (''),
+		snapshot_sha CHAR(64) NOT NULL DEFAULT '',
+		snapshot_bytes BIGINT NOT NULL DEFAULT 0,
+		snapshot_last BIGINT NOT NULL DEFAULT 0,
+		INDEX session_project(project_id,created_at),
+		FOREIGN KEY(project_id) REFERENCES projects(id)
+	)`,
+	`CREATE TABLE IF NOT EXISTS tasks(
+		id VARCHAR(128) PRIMARY KEY,
+		session_id VARCHAR(128) NOT NULL,
+		session_seq BIGINT NOT NULL,
+		goal VARCHAR(71) NOT NULL,
+		final_answer_ref VARCHAR(71) NOT NULL DEFAULT '',
+		status VARCHAR(32) NOT NULL,
+		pause_reason TEXT NOT NULL DEFAULT (''),
+		step BIGINT NOT NULL DEFAULT 0,
+		phase VARCHAR(64) NOT NULL DEFAULT '',
+		owner VARCHAR(255) NOT NULL DEFAULT '',
+		lease_epoch BIGINT NOT NULL DEFAULT 0,
+		lease_until DATETIME(6) NULL,
+		reported_revision BIGINT NOT NULL DEFAULT 0,
+		first_seq BIGINT NOT NULL DEFAULT 0,
+		last_seq BIGINT NOT NULL DEFAULT 0,
+		closed_step INT NOT NULL DEFAULT 0,
+		gap_max_seq BIGINT NOT NULL DEFAULT 0,
+		error LONGTEXT NOT NULL DEFAULT (''),
+		created_at VARCHAR(32) NOT NULL,
+		updated_at VARCHAR(32) NOT NULL,
+		INDEX task_queue(status,lease_until,created_at,id),
+		UNIQUE KEY task_sequence(session_id,session_seq),
+		INDEX tasks_updated(updated_at),
+		INDEX tasks_created(created_at,id),
+		FOREIGN KEY(session_id) REFERENCES sessions(id)
+	)`,
+	`CREATE TABLE IF NOT EXISTS control_requests(
+		id VARCHAR(512) PRIMARY KEY,
+		task_id VARCHAR(128) NOT NULL,
+		kind VARCHAR(32) NOT NULL,
+		binding LONGTEXT NOT NULL,
+		step_no BIGINT NOT NULL DEFAULT 0,
+		payload JSON NOT NULL,
+		decision VARCHAR(32) NOT NULL DEFAULT '',
+		applied TINYINT NOT NULL DEFAULT 0,
+		applied_seq BIGINT NOT NULL DEFAULT 0,
+		created_at VARCHAR(32) NOT NULL,
+		INDEX control_task(task_id,kind,applied)
+	)`,
+	`CREATE TABLE IF NOT EXISTS task_submissions(
+		id VARCHAR(255) PRIMARY KEY,
+		project_id VARCHAR(128) NOT NULL,
+		requested_session VARCHAR(128) NOT NULL,
+		goal CHAR(64) NOT NULL,
+		task_id VARCHAR(128) NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS task_checkpoints(
+		task_id VARCHAR(128) PRIMARY KEY,
+		revision BIGINT NOT NULL,
+		payload LONGBLOB NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS objects(
+		task_id VARCHAR(128) NOT NULL,
+		object_id CHAR(64) NOT NULL,
+		kind VARCHAR(32) NOT NULL,
+		step_no INT NOT NULL DEFAULT 0,
+		byte_size BIGINT NOT NULL,
+		body_sha CHAR(64) NOT NULL,
+		archived TINYINT NOT NULL DEFAULT 0,
+		KEY pending_body(task_id,archived,body_sha),
+		PRIMARY KEY(task_id,object_id)
+	)`,
+	`CREATE TABLE IF NOT EXISTS session_segments(
+		session_id VARCHAR(128) NOT NULL,
+		first_seq BIGINT NOT NULL,
+		last_seq BIGINT NOT NULL,
+		object_key TEXT NOT NULL,
+		sha CHAR(64) NOT NULL,
+		byte_size BIGINT NOT NULL,
+		PRIMARY KEY(session_id,first_seq),
+		UNIQUE KEY end_seq(session_id,last_seq)
+	)`,
 }

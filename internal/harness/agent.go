@@ -291,11 +291,6 @@ func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr err
 		childCtx, stop := context.WithCancel(ctx)
 		ctx = childCtx
 		taskID := disk.State.ID
-		if disk.DB.IsMySQL() {
-			ctx = modelconfig.WithRequestRecorder(ctx, func(ctx context.Context, purpose string, body []byte) error {
-				return disk.DB.RecordAttempt(ctx, taskID, disk.owner, disk.State.Revision, disk.State.CompletedSteps+1, purpose, body)
-			})
-		}
 		stopped := make(chan struct{})
 		go func() {
 			defer close(stopped)
@@ -328,6 +323,10 @@ func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr err
 		disk.State.Goal = goal
 
 		if !a.Resume {
+			if disk.State.LastEffectStep == nil {
+				zero := 0
+				disk.State.LastEffectStep = &zero
+			}
 			if a.Lease != nil {
 				disk.State.Status = "running"
 			}
@@ -458,7 +457,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr err
 		if len(disk.State.Messages) > 0 {
 			messages = disk.State.Messages
 		} else {
-			history, e := disk.priorConversation(a.Runner.Store, messages, tools)
+			history, historySeqs, e := disk.priorConversation(a.Runner.Store, messages, tools)
 			if e != nil {
 				return "", e
 			}
@@ -468,6 +467,13 @@ func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr err
 				if disk.State.Context == nil || !disk.State.Context.SessionManaged {
 					disk.State.PriorMessages = len(history)
 				}
+			}
+			if disk.DB.IsMySQL() {
+				seqs := make([]int64, 0, len(messages))
+				seqs = append(seqs, 0) // system prompt
+				seqs = append(seqs, historySeqs...)
+				seqs = append(seqs, disk.State.FirstSeq) // goal
+				disk.State.MessageSeqs = seqs
 			}
 		}
 		if disk.State.Status == "completed" {
@@ -479,8 +485,18 @@ func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr err
 		}
 		if disk.State.RecoveryNotice != "" {
 			messages = append(messages, disk.State.RecoveredMessages...)
+			if disk.DB.IsMySQL() {
+				disk.State.MessageSeqs = append(disk.State.MessageSeqs, disk.State.RecoveredSeqs...)
+				for len(disk.State.MessageSeqs) < len(messages) {
+					disk.State.MessageSeqs = append(disk.State.MessageSeqs, 0)
+				}
+			}
 			disk.State.RecoveredMessages = nil
+			disk.State.RecoveredSeqs = nil
 			messages = append(messages, textMessage("user", disk.State.RecoveryNotice))
+			if disk.DB.IsMySQL() {
+				disk.State.MessageSeqs = append(disk.State.MessageSeqs, 0)
+			}
 			disk.State.RecoveryNotice = ""
 		}
 		if e := disk.CheckControl(); e != nil {
@@ -559,6 +575,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr err
 					}
 					for _, hint := range pending {
 						disk.State.Messages = append(disk.State.Messages, textMessage("user", hint.Text))
+						disk.State.MessageSeqs = append(disk.State.MessageSeqs, 0)
 						disk.State.SteeringIDs = append(disk.State.SteeringIDs, hint.ID)
 					}
 					if len(pending) > 0 {
@@ -614,6 +631,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr err
 			}
 			messages = append(messages, m)
 			if disk != nil {
+				if disk.DB.IsMySQL() {
+					disk.State.MessageSeqs = append(disk.State.MessageSeqs, 0)
+				}
 				disk.State.CurrentStep = &taskstate.Step{Number: turn + 1, Phase: "tools", AssistantIndex: len(messages) - 1}
 				for _, tc := range m.ToolCalls {
 					raw := taskstate.JournalArguments(tc.Function.Arguments)

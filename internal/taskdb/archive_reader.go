@@ -10,86 +10,187 @@ import (
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
-// Entries keep their immutable coordinates after eviction. Join the immutable
-// segment reference in the same SQL snapshot as the hot/cold discriminator.
-const archiveJoin = " LEFT JOIN session_segments seg ON seg.session_id=e.session_id AND seg.first_seq=e.archive_first "
-const archiveColumns = "e.message_hash,e.confirmed_missing,COALESCE(seg.first_seq,0),COALESCE(seg.last_seq,0),COALESCE(seg.object_key,''),COALESCE(seg.sha,''),COALESCE(seg.byte_size,0)"
-
-type storedEntry struct {
-	hash    string
-	missing bool
-	object  sessionarchive.Object
+// LogStore manages the per-session local append-only WAL (active.jsonl).
+type LogStore interface {
+	AppendCommitted(session string, committedSeq int64, records []sessionarchive.Record) error
+	ReadActive(session string, committedSeq int64) ([]sessionarchive.Record, error)
+	ResetActive(session string, records []sessionarchive.Record) error
+	HasActive(session string) bool
 }
 
-func (s *storedEntry) scan(before ...any) []any {
-	return append(before, &s.hash, &s.missing, &s.object.First, &s.object.Last, &s.object.Key, &s.object.Hash, &s.object.Bytes)
+type queryExecutor interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-// Most refs are consecutive. Hold at most one decoded segment per
-// reader; raw history size never determines the size of this per-read cache.
-type entryReader struct {
-	source   ArchiveReader
-	content  ContentStore
-	messages map[string]taskstate.Message
-	objects  map[string]json.RawMessage
-	cached   sessionarchive.Object
-	records  []sessionarchive.Record
+// sessionLogReader serves sequential range reads across sealed segments (local
+// cache first, then COS) and the unarchived local active.jsonl tail.
+type sessionLogReader struct {
+	source       ArchiveReader
+	logs         LogStore
+	session      string
+	committedSeq int64
+	archivedSeq  int64
+
+	seeded        map[int64]taskstate.Message
+	cachedSeg     sessionarchive.Object
+	cachedRecords []sessionarchive.Record
+	activeLoaded  bool
+	activeBySeq   map[int64]sessionarchive.Record
 }
 
-// The cache is scoped to this restore. Compute both digests from the actual
-// snapshot bytes; never trust a digest supplied in the snapshot itself.
-func (r *entryReader) seed(messages []taskstate.Message) error {
-	r.messages = make(map[string]taskstate.Message, len(messages))
-	r.objects = make(map[string]json.RawMessage, len(messages))
-	for _, m := range messages {
-		raw, err := json.Marshal(m)
-		if err != nil {
-			return err
+func (r *sessionLogReader) seed(messages []taskstate.Message, seqs []int64) {
+	if len(messages) == 0 || len(messages) != len(seqs) {
+		return
+	}
+	r.seeded = make(map[int64]taskstate.Message, len(messages))
+	for i, seq := range seqs {
+		if seq > 0 {
+			r.seeded[seq] = messages[i]
 		}
-		r.messages[taskstate.Hash(raw)] = m
-		r.objects[inputObjectID(raw)] = raw
+	}
+}
+
+func (r *sessionLogReader) ensureActive() error {
+	if r.activeLoaded {
+		return nil
+	}
+	r.activeLoaded = true
+	r.activeBySeq = map[int64]sessionarchive.Record{}
+	if r.logs == nil {
+		return nil
+	}
+	recs, err := r.logs.ReadActive(r.session, r.committedSeq)
+	if err != nil {
+		return err
+	}
+	for _, rec := range recs {
+		r.activeBySeq[rec.Seq] = rec
 	}
 	return nil
 }
-func (r *entryReader) message(ctx context.Context, session string, seq int64, s storedEntry) (taskstate.Message, error) {
-	if m, ok := r.messages[s.hash]; ok {
-		return m, nil
+
+// readRange reads exact contiguous records [start, end] from segments + active.jsonl.
+// Missing records with seq > archivedSeq return sessionarchive.ErrContentUnavailable
+// so RecoverLeased can distinguish lost unarchived tails from published storage faults.
+func (r *sessionLogReader) readRange(ctx context.Context, q queryExecutor, start, end int64) ([]sessionarchive.Record, error) {
+	if start <= 0 || end < start {
+		return nil, fmt.Errorf("invalid session log range %d..%d", start, end)
 	}
-	if s.missing {
-		return readMessage(ctx, r.content, s.hash)
+	if end > r.committedSeq {
+		return nil, fmt.Errorf("session log sequence %d exceeds committed watermark %d", end, r.committedSeq)
 	}
-	if s.object.First == 0 {
-		return readMessage(ctx, r.content, s.hash)
-	}
-	var zero taskstate.Message
-	if r.source == nil {
-		return zero, fmt.Errorf("session %s entry %d requires the configured archive reader", session, seq)
-	}
-	if s.object != r.cached {
-		records, err := r.source.ReadSegment(ctx, session, s.object)
+	out := make([]sessionarchive.Record, 0, end-start+1)
+
+	// 1. Sealed portion: [start, min(end, archivedSeq)]
+	sealedEnd := min(end, r.archivedSeq)
+	if start <= sealedEnd {
+		recs, err := r.readSealedRange(ctx, q, start, sealedEnd)
 		if err != nil {
-			return zero, fmt.Errorf("reading session %s segment %d: %w", session, s.object.First, err)
+			return nil, err
 		}
-		r.cached, r.records = s.object, records
+		out = append(out, recs...)
 	}
-	i := seq - s.object.First
-	if i < 0 || i >= int64(len(r.records)) || r.records[i].Seq != seq {
-		return zero, fmt.Errorf("entry %d missing from archived segment", seq)
+
+	// 2. Unsealed local WAL portion: [max(start, archivedSeq+1), end]
+	hotStart := max(start, r.archivedSeq+1)
+	if hotStart <= end {
+		if err := r.ensureActive(); err != nil {
+			return nil, err
+		}
+		for seq := hotStart; seq <= end; seq++ {
+			rec, ok := r.activeBySeq[seq]
+			if !ok {
+				return nil, fmt.Errorf("%w: session %s seq %d", sessionarchive.ErrContentUnavailable, r.session, seq)
+			}
+			out = append(out, rec)
+		}
 	}
-	m := r.records[i].Message
-	raw, err := json.Marshal(m)
-	if err != nil {
-		return zero, err
-	}
-	if taskstate.Hash(raw) != s.hash {
-		return zero, fmt.Errorf("archived message %d hash mismatch", seq)
-	}
-	return m, nil
+	return out, nil
 }
 
-// Validate the model view against the exact ordered ref list from this revision.
-// Coordinate refs use message hashes; synthetic prompt fragments have a separate hash domain.
-func verifyMessages(ctx context.Context, tx *sql.Tx, session string, refs []messageRef, msgs []taskstate.Message) error {
+func (r *sessionLogReader) readSealedRange(ctx context.Context, q queryExecutor, start, end int64) ([]sessionarchive.Record, error) {
+	// Fast path: if seeded snapshot cache covers every requested seq, avoid segment IO.
+	if len(r.seeded) > 0 {
+		allHit := true
+		for seq := start; seq <= end; seq++ {
+			if _, ok := r.seeded[seq]; !ok {
+				allHit = false
+				break
+			}
+		}
+		if allHit {
+			out := make([]sessionarchive.Record, 0, end-start+1)
+			for seq := start; seq <= end; seq++ {
+				out = append(out, sessionarchive.Record{Seq: seq, Message: r.seeded[seq]})
+			}
+			return out, nil
+		}
+	}
+	if r.source == nil {
+		return nil, fmt.Errorf("session %s range %d..%d requires the configured archive reader", r.session, start, end)
+	}
+	rows, err := q.QueryContext(ctx,
+		`SELECT first_seq,last_seq,object_key,sha,byte_size FROM session_segments
+		 WHERE session_id=? AND last_seq>=? AND first_seq<=? ORDER BY first_seq`,
+		r.session, start, end)
+	if err != nil {
+		return nil, err
+	}
+	var segs []sessionarchive.Object
+	for rows.Next() {
+		var o sessionarchive.Object
+		if err = rows.Scan(&o.First, &o.Last, &o.Key, &o.Hash, &o.Bytes); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		segs = append(segs, o)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]sessionarchive.Record, 0, end-start+1)
+	next := start
+	for _, seg := range segs {
+		if seg.First > next {
+			return nil, fmt.Errorf("missing archived segment covering sequence %d", next)
+		}
+		var recs []sessionarchive.Record
+		if seg == r.cachedSeg && len(r.cachedRecords) > 0 {
+			recs = r.cachedRecords
+		} else {
+			recs, err = r.source.ReadSegment(ctx, r.session, seg)
+			if err != nil {
+				return nil, fmt.Errorf("reading session %s segment %d: %w", r.session, seg.First, err)
+			}
+			r.cachedSeg, r.cachedRecords = seg, recs
+		}
+		for next <= end && next <= seg.Last {
+			idx := next - seg.First
+			if idx < 0 || idx >= int64(len(recs)) || recs[idx].Seq != next {
+				return nil, fmt.Errorf("record %d missing from archived segment %d..%d", next, seg.First, seg.Last)
+			}
+			out = append(out, recs[idx])
+			next++
+		}
+		if next > end {
+			break
+		}
+	}
+	if next <= end {
+		return nil, fmt.Errorf("missing archived segment covering sequence %d", next)
+	}
+	return out, nil
+}
+
+// verifySnapshotMessages verifies that a snapshot's message/seq lists are
+// consistent with the checkpoint's ordered reference list.
+func verifySnapshotMessages(refs []messageRef, msgs []taskstate.Message, seqs []int64) error {
+	if len(msgs) != len(seqs) {
+		return fmt.Errorf("snapshot message/sequence count mismatch")
+	}
 	cursor := 0
 	for _, r := range refs {
 		if r.Object != "" {
@@ -107,47 +208,17 @@ func verifyMessages(ctx context.Context, tx *sql.Tx, session string, refs []mess
 			continue
 		}
 		if r.Start <= 0 || r.End < r.Start || r.End-r.Start >= int64(len(msgs)-cursor) {
-			return fmt.Errorf("invalid snapshot entry range")
+			return fmt.Errorf("invalid snapshot range")
 		}
-		rows, err := tx.QueryContext(ctx, "SELECT context_seq,message_hash FROM entries WHERE session_id=? AND context_seq BETWEEN ? AND ? ORDER BY context_seq", session, r.Start, r.End)
-		if err != nil {
-			return err
-		}
-		next := r.Start
-		for rows.Next() {
-			var n int64
-			var h string
-			if err = rows.Scan(&n, &h); err != nil {
-				rows.Close()
-				return err
-			}
-			if next != n || cursor >= len(msgs) {
-				rows.Close()
-				return fmt.Errorf("invalid snapshot sequence")
-			}
-			b, e := json.Marshal(msgs[cursor])
-			if e != nil {
-				rows.Close()
-				return e
-			}
-			if taskstate.Hash(b) != h {
-				rows.Close()
-				return fmt.Errorf("snapshot entry %d hash mismatch", n)
+		for seq := r.Start; seq <= r.End; seq++ {
+			if cursor >= len(msgs) || seqs[cursor] != seq {
+				return fmt.Errorf("snapshot sequence mismatch at %d", seq)
 			}
 			cursor++
-			next++
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return err
-		}
-		if next != r.End+1 {
-			return fmt.Errorf("incomplete snapshot reference")
 		}
 	}
 	if cursor != len(msgs) {
-		return fmt.Errorf("snapshot has an extra message")
+		return fmt.Errorf("snapshot has extra messages")
 	}
 	return nil
 }

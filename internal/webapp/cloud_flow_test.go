@@ -17,21 +17,64 @@ import (
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/harness"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskworker"
+	"github.com/go-sql-driver/mysql"
 )
 
-// Opt in with a disposable, already-created MySQL 8.4 database. No external
-// model, cloud objects or production contents are used in this test.
-func TestMySQLProjectHistoryTools(t *testing.T) {
+// Queue consumers see all tasks; use a sibling database per integration test.
+func isolateCloudFlowDB(t *testing.T) {
+	t.Helper()
 	dsn := os.Getenv("TASKDB_TEST_MYSQL_DSN")
 	if dsn == "" {
-		t.Skip("set TASKDB_TEST_MYSQL_DSN to a disposable MySQL database")
+		t.Skip("requires a disposable MySQL server")
 	}
-	t.Setenv("HARNESS_MYSQL_DSN", dsn)
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.Close() })
+	name := fmt.Sprintf("qa_web_flow_%d", time.Now().UnixNano())
+	if _, err = admin.Exec("CREATE DATABASE " + name); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, e := admin.Exec("DROP DATABASE " + name); e != nil {
+			t.Error(e)
+		}
+	})
+	cfg.DBName = name
+	t.Setenv("HARNESS_MYSQL_DSN", cfg.FormatDSN())
+	t.Setenv("HARNESS_REDIS_URL", "")
 	config := filepath.Join(t.TempDir(), "service.json")
-	if err := os.WriteFile(config, []byte("{}"), 0600); err != nil {
+	if err = os.WriteFile(config, []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HARNESS_CONFIG", config)
+}
+
+// With COS disabled, independent ingress processes share the persistent volume.
+func secondIngress(t *testing.T, first *Server) *Server {
+	t.Helper()
+	cfg := first.config
+	var err error
+	cfg.Store, err = harness.NewStore(cfg.Store.Workspace, cfg.Store.Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(next.Close)
+	return next
+}
+
+// v5 retains coordinate-based reads and project isolation, not keyword search.
+func TestMySQLProjectHistoryRead(t *testing.T) {
+	isolateCloudFlowDB(t)
 	s := fixture(t)
 	create := func(title string) string {
 		return hierarchyObject(t, s, "POST", "/api/projects", map[string]string{"title": title}, 201)["id"].(string)
@@ -43,9 +86,19 @@ func TestMySQLProjectHistoryTools(t *testing.T) {
 	s.config.Client = &harness.ModelClient{Key: "test", HTTP: &http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
 		var input struct {
 			Messages []harness.Message `json:"messages"`
+			Tools    []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
 		}
 		if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
 			return nil, err
+		}
+		for _, def := range input.Tools {
+			if def.Function.Name == "builtin__history_search" {
+				t.Error("disabled keyword search exposed to model")
+			}
 		}
 		last := input.Messages[len(input.Messages)-1]
 		reply := map[string]any{"role": "assistant"}
@@ -61,17 +114,16 @@ func TestMySQLProjectHistoryTools(t *testing.T) {
 		case last.Role == "user" && strings.Contains(*last.Content, "另一项目"):
 			reply["content"] = "另一份独立材料"
 		case last.Role == "user":
-			call("history_search", "lookup", map[string]string{"query": "复购率 分母"})
-		case last.ToolCallID == "lookup":
+			call("history_read", "read-first", map[string]any{"task_id": source, "position": 0, "step": 1, "offset": 0})
+		case last.ToolCallID == "read-first":
 			var response struct {
-				OK     bool                `json:"ok"`
-				Result []taskdb.HistoryHit `json:"result"`
+				OK     bool               `json:"ok"`
+				Result taskdb.HistoryPage `json:"result"`
 			}
-			if err := json.Unmarshal([]byte(*last.Content), &response); err != nil || !response.OK || len(response.Result) != 1 || response.Result[0].TaskID != source || !strings.Contains(response.Result[0].Excerpt, first) {
-				return nil, fmt.Errorf("unexpected search result: %s", *last.Content)
+			if err := json.Unmarshal([]byte(*last.Content), &response); err != nil || !response.OK || !response.Result.More || response.Result.Next != 1200 {
+				return nil, fmt.Errorf("unexpected first history page: %s", *last.Content)
 			}
-			h := response.Result[0]
-			call("history_read", "read", map[string]any{"task_id": h.TaskID, "position": h.Position, "step": h.Step, "offset": h.Offset})
+			call("history_read", "read", map[string]any{"task_id": source, "position": 0, "step": 1, "offset": response.Result.Next})
 		case last.ToolCallID == "read":
 			var response struct {
 				OK     bool               `json:"ok"`
@@ -112,11 +164,11 @@ func TestMySQLProjectHistoryTools(t *testing.T) {
 	}
 	source, _ = run(a, "记下口径。")
 	outside, _ := run(b, "另一项目。")
-	// Restart with a fresh filesystem but the same database. The old task
-	// directories and in-process cache are entirely unavailable at this point.
+	// Restart with a fresh server object and the same durable volume.
+	// Cold storage reconstruction is exercised by sessionpersist tests with COS.
 	cfg := s.config
 	s.Close()
-	cfg.Store, _ = harness.NewStore(t.TempDir(), "")
+	cfg.Store, _ = harness.NewStore(cfg.Store.Workspace, cfg.Store.Home)
 	var err error
 	s, err = New(context.Background(), cfg)
 	if err != nil {
@@ -145,19 +197,16 @@ func TestMySQLProjectHistoryTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	var calls, attempts int
-	if err = db.QueryRow("SELECT COUNT(*) FROM entries WHERE task_id=? AND role='tool'", reader).Scan(&calls); err != nil || calls != 2 {
-		t.Fatal(calls, err)
-	}
-	if err = db.QueryRow("SELECT COUNT(*) FROM model_attempts WHERE task_id=?", reader).Scan(&attempts); err != nil || attempts != 3 {
-		t.Fatal(attempts, err)
+	var lastSeq int64
+	if err = db.QueryRow("SELECT last_seq FROM tasks WHERE id=?", reader).Scan(&lastSeq); err != nil || lastSeq < 5 {
+		t.Fatal(lastSeq, err)
 	}
 	ref := taskdb.Citation{TaskID: source, Step: 1, Position: 0}
 	if _, err = db.ReadProjectHistory(context.Background(), outside, ref, 0); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("foreign citation: %v", err)
 	}
 	hits, err := db.SearchProjectHistory(context.Background(), outside, "复购率")
-	if err != nil || len(hits) != 0 {
+	if err == nil || !strings.Contains(err.Error(), "尚未配置") || len(hits) != 0 {
 		t.Fatal(hits, err)
 	}
 	page, err := db.ReadProjectHistory(context.Background(), reader, ref, 0)
@@ -169,13 +218,9 @@ func TestMySQLProjectHistoryTools(t *testing.T) {
 // Two ingress processes can submit, observe, approve and cancel the same task
 // before either has a model client or a local run object.
 func TestMySQLRemoteTaskControls(t *testing.T) {
-	dsn := os.Getenv("TASKDB_TEST_MYSQL_DSN")
-	if dsn == "" {
-		t.Skip("requires a disposable MySQL database")
-	}
-	t.Setenv("HARNESS_MYSQL_DSN", dsn)
-	t.Setenv("HARNESS_REDIS_URL", "")
-	a, b := fixture(t), fixture(t)
+	isolateCloudFlowDB(t)
+	a := fixture(t)
+	b := secondIngress(t, a)
 	a.config.Client, b.config.Client = nil, nil
 	submit := func(s *Server, req map[string]string) map[string]any {
 		return hierarchyObject(t, s, "POST", "/api/runs", req, 202)
@@ -229,17 +274,9 @@ func TestMySQLRemoteTaskControls(t *testing.T) {
 }
 
 func TestMySQLWorkerApprovalFromSecondIngress(t *testing.T) {
-	dsn := os.Getenv("TASKDB_TEST_MYSQL_DSN")
-	if dsn == "" {
-		t.Skip("requires a disposable MySQL database")
-	}
-	t.Setenv("HARNESS_MYSQL_DSN", dsn)
-	cfg := filepath.Join(t.TempDir(), "service.json")
-	if err := os.WriteFile(cfg, []byte("{}"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("HARNESS_CONFIG", cfg)
-	a, b := fixture(t), fixture(t)
+	isolateCloudFlowDB(t)
+	a := fixture(t)
+	b := secondIngress(t, a)
 	answer := &http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
 		var body struct {
 			Messages []harness.Message `json:"messages"`

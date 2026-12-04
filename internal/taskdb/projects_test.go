@@ -150,7 +150,7 @@ func checkHierarchy(t *testing.T) {
 	}
 	restarting.Revision, restarting.Status = 1, "running"
 	if d.mysql {
-		err = d.SaveRuntime(restarting, "retry-owner", nil, false)
+		err = d.SaveRuntime(&restarting, "retry-owner", nil, false)
 	} else {
 		err = d.ProjectWithCheckpoint(&restarting, "retry-owner", func() error { t.Fatal("stale turn overwrote its checkpoint"); return nil }, false)
 	}
@@ -163,7 +163,7 @@ func checkHierarchy(t *testing.T) {
 	}
 	paused.Revision, paused.Status = 1, "paused"
 	if d.mysql {
-		err = d.SaveRuntime(paused, "active", nil, false)
+		err = d.SaveRuntime(&paused, "active", nil, false)
 	} else {
 		err = d.Project(paused, "active")
 	}
@@ -234,7 +234,7 @@ func checkHierarchy(t *testing.T) {
 		}
 		state.Status, state.Revision = "completed", 1
 		if d.IsMySQL() {
-			err = d.SaveRuntime(state, "final-owner", nil, false)
+			err = d.SaveRuntime(&state, "final-owner", nil, false)
 		} else {
 			err = d.ProjectWithCheckpoint(&state, "final-owner", func() error {
 				if cancelFirst {

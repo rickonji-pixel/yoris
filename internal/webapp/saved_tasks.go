@@ -110,7 +110,7 @@ func (s *Server) taskControls(w http.ResponseWriter, r *http.Request) {
 	if !body(w, r, &q) {
 		return
 	}
-	task, e := s.db.Task(q.TaskID)
+	task, e := s.db.TaskMetadata(q.TaskID)
 	if e != nil {
 		hierarchyError(w, e)
 		return
@@ -122,7 +122,7 @@ func (s *Server) taskControls(w http.ResponseWriter, r *http.Request) {
 	if q.Decision == "cancel" {
 		e = s.db.Cancel(q.TaskID)
 	} else {
-		c, err := s.db.Control(q.RequestID)
+		c, err := s.db.ControlMetadata(q.RequestID)
 		e = err
 		if e == nil {
 			valid := c.TaskID == q.TaskID && ((c.Kind == "recovery" && (q.Decision == "retry" || q.Decision == "skip")) || (c.Kind == "approval" && (q.Decision == "approve" || q.Decision == "reject")))
@@ -244,7 +244,7 @@ func (s *Server) savedRunAction(w http.ResponseWriter, r *http.Request, id, acti
 	if !body(w, r, &in) {
 		return
 	}
-	row, e := s.db.Task(id)
+	row, e := s.db.TaskMetadata(id)
 	if e == nil && (!queryScope(r).matches(row.ProjectID, row.SessionID) || !in.matches(row.ProjectID, row.SessionID)) {
 		e = sql.ErrNoRows
 	}

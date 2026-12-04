@@ -45,19 +45,33 @@ func rec(seq int64, body string) Record {
 	return Record{Seq: seq, TaskID: "T1", Message: taskstate.Message{Role: "tool", Content: &body, ToolCallID: "c1"}}
 }
 
-func TestLocalJournalCrashAndReconcile(t *testing.T) {
+func TestLocalJournalCrashDirtyTailAndReconcile(t *testing.T) {
 	f, _ := setup(t)
 	first, second, third := rec(11, "first\nline"), rec(12, "second"), rec(13, "third")
-	if err := f.Append("s", []Record{first, second}); err != nil {
+	if err := f.AppendCommitted("s", 10, []Record{first, second}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Append("s", []Record{second, third}); err != nil {
+	// Simulate a rolled-back SQL commit where seq 12 was never committed:
+	// reading with committedSeq=11 ignores seq 12, and appending a replacement
+	// seq 12 truncates the dirty tail cleanly.
+	got, err := f.ReadActive("s", 11)
+	if err != nil || len(got) != 1 || got[0].Seq != 11 {
+		t.Fatalf("dirty tail leaked: %+v, %v", got, err)
+	}
+	if err := f.AppendCommitted("s", 11, []Record{rec(12, "rolled-back-replacement")}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Append("s", []Record{rec(13, "changed")}); err == nil {
-		t.Fatal("accepted changed record")
+	// Reset back to first, second, third for idempotency / gap / torn-line tests.
+	if err := f.ResetActive("s", []Record{first, second}); err != nil {
+		t.Fatal(err)
 	}
-	if err := f.Append("s", []Record{rec(15, "gap")}); err == nil {
+	if err := f.AppendCommitted("s", 12, []Record{second, third}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.AppendCommitted("s", 13, []Record{rec(13, "changed")}); err == nil {
+		t.Fatal("accepted changed committed record")
+	}
+	if err := f.AppendCommitted("s", 13, []Record{rec(15, "gap")}); err == nil {
 		t.Fatal("accepted gap")
 	}
 	if err := f.locked("s", func(dir string) error {
@@ -71,13 +85,13 @@ func TestLocalJournalCrashAndReconcile(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Append("s", []Record{rec(14, "after restart")}); err != nil {
+	if err := f.AppendCommitted("s", 13, []Record{rec(14, "after restart")}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Trim("s", 12); err != nil {
+	if err := f.TrimActive("s", 12); err != nil {
 		t.Fatal(err)
 	}
-	got, err := f.ReadLocal("s")
+	got, err = f.ReadActive("s", 14)
 	if err != nil || len(got) != 2 || got[0].Seq != 13 || got[1].Seq != 14 {
 		t.Fatal(got, err)
 	}
@@ -86,16 +100,16 @@ func TestLocalJournalCrashAndReconcile(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.ReadLocal("s"); err == nil {
+	if _, err := f.ReadActive("s", 14); err == nil {
 		t.Fatal("silently accepted corrupt committed line")
 	}
-	if err := f.ResetLocal("s", []Record{third}); err != nil {
+	if err := f.ResetActive("s", []Record{third}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Trim("s", 13); err != nil {
+	if err := f.TrimActive("s", 13); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Append("../s", []Record{first}); err == nil {
+	if err := f.AppendCommitted("../s", 0, []Record{first}); err == nil {
 		t.Fatal("accepted invalid session ID")
 	}
 }
@@ -107,7 +121,7 @@ func TestConcurrentJournalRetry(t *testing.T) {
 	errs := make(chan error, 12)
 	for i := 0; i < cap(errs); i++ {
 		wg.Add(1)
-		go func() { defer wg.Done(); errs <- f.Append("s", r) }()
+		go func() { defer wg.Done(); errs <- f.AppendCommitted("s", 1, r) }()
 	}
 	wg.Wait()
 	close(errs)
@@ -116,45 +130,81 @@ func TestConcurrentJournalRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, err := f.ReadLocal("s")
+	got, err := f.ReadActive("s", 1)
 	if err != nil || len(got) != 1 {
 		t.Fatal(got, err)
 	}
 }
 
-func TestSealedSegmentIntegrityAndAddress(t *testing.T) {
+func TestSealedSegmentIntegrityOfflineCacheAndEviction(t *testing.T) {
 	ctx := context.Background()
 	f, store := setup(t)
+	f.MaxLocalSegments = 2
 	rows := []Record{rec(12, "x"), rec(13, "y")}
-	ref, err := f.PutSegment(ctx, "s", rows)
+	ref, raw, err := f.PutSegment(ctx, "s", rows)
 	if err != nil {
 		t.Fatal(err)
 	}
-	same, err := f.PutSegment(ctx, "s", rows)
+	same, _, err := f.PutSegment(ctx, "s", rows)
 	if err != nil || same != ref {
 		t.Fatal(same, err)
 	}
 	if store.gets != 0 {
 		t.Fatal("segment staging reread bytes before catalog verification")
 	}
-	got, err := f.ReadSegment(ctx, "s", ref)
-	if err != nil || len(got) != 2 || *got[1].Message.Content != "y" {
-		t.Fatal(got, err)
+	if err := f.CommitSealedSegment("s", ref, raw); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := f.ReadSegment(ctx, "other", ref); err == nil {
+	// Local sealed cache serves offline reads without touching COS.
+	store.fail = true
+	got, err := f.ReadSegment(ctx, "s", ref)
+	if err != nil || len(got) != 2 || *got[1].Message.Content != "y" || store.gets != 0 {
+		t.Fatalf("offline local sealed read failed: %+v, %v, gets=%d", got, err, store.gets)
+	}
+	store.fail = false
+
+	// Cold host validates cross-session, range, and corruption.
+	cold := &Files{Root: t.TempDir(), Prefix: f.Prefix, Store: store}
+	if _, err := cold.ReadSegment(ctx, "other", ref); err == nil {
 		t.Fatal("cross-session reference accepted")
 	}
 	invalid := ref
 	invalid.Last++
-	if _, err := f.ReadSegment(ctx, "s", invalid); err == nil {
+	if _, err := cold.ReadSegment(ctx, "s", invalid); err == nil {
 		t.Fatal("forged range accepted")
 	}
-	if _, err := f.PutSegment(ctx, "s", []Record{rows[1], rows[0]}); err == nil {
+	if _, _, err := f.PutSegment(ctx, "s", []Record{rows[1], rows[0]}); err == nil {
 		t.Fatal("accepted out-of-order batch")
 	}
 	store.data[ref.Key][0] = 'X'
-	if _, err := f.ReadSegment(ctx, "s", ref); err == nil {
+	if _, err := cold.ReadSegment(ctx, "s", ref); err == nil {
 		t.Fatal("silently used corrupted object")
+	}
+
+	// Eviction keeps at most MaxLocalSegments=2 newest sealed files locally.
+	for i := int64(0); i < 3; i++ {
+		seq := int64(20) + i
+		obj, b, err := f.PutSegment(ctx, "s", []Record{rec(seq, "v")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.CommitSealedSegment("s", obj, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir, _ := f.sessionDir("s")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealedCount := 0
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), sealedFilePrefix) {
+			sealedCount++
+		}
+	}
+	if sealedCount != 2 {
+		t.Fatalf("expected 2 cached sealed segments after eviction, got %d", sealedCount)
 	}
 }
 
@@ -199,7 +249,6 @@ func TestSnapshotRollbackAndColdRead(t *testing.T) {
 	if _, err = cold.ReadSnapshot(ctx, "other", current); err == nil {
 		t.Fatal("cross-session snapshot accepted")
 	}
-	// A conflicting proposal cannot change what a committed reference reads.
 	if _, err = f.WriteSnapshot(ctx, "s", 2, []byte(`{"summary":"fork"}`)); err != nil {
 		t.Fatal(err)
 	}

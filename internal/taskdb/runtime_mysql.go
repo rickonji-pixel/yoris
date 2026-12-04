@@ -1,48 +1,34 @@
-// The checkpoint, normalized history, and task progress share a single commit.
-// A checkpoint is the restart image; entries remain addressable after compaction.
+// The checkpoint, session WAL advance, and task progress share a single commit.
+// Conversation bodies live in local active.jsonl/sealed segments and COS; SQL
+// stores only control metadata, watermarks, segment addresses and discrete refs.
 package taskdb
 
 import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"time"
 
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
-func installRuntimeSchema(ctx context.Context, conn *sql.Conn) error {
-	for _, ddl := range []string{
-		`task_checkpoints(task_id VARCHAR(128) PRIMARY KEY,revision BIGINT NOT NULL,payload LONGBLOB NOT NULL)`,
-		`entries(session_id VARCHAR(128) NOT NULL,context_seq BIGINT NOT NULL,message_hash CHAR(64) NOT NULL, task_id VARCHAR(128) NOT NULL,step_no INT NOT NULL,position_no INT NOT NULL,role VARCHAR(16) NOT NULL,byte_size BIGINT NOT NULL,artifact_id CHAR(64) NULL,confirmed_missing TINYINT NOT NULL DEFAULT 0,PRIMARY KEY(task_id,step_no,position_no), UNIQUE KEY session_context(session_id,context_seq), KEY session_message(session_id,message_hash))`,
-		`model_attempts(id BIGINT PRIMARY KEY AUTO_INCREMENT,task_id VARCHAR(128) NOT NULL,step_no INT NOT NULL,purpose VARCHAR(16) NOT NULL,revision BIGINT NOT NULL,input_refs LONGBLOB NOT NULL,created_at VARCHAR(32) NOT NULL,INDEX(task_id,step_no,id))`,
-		`context_views(session_id VARCHAR(128) PRIMARY KEY,version INT NOT NULL,covered_through_seq BIGINT NOT NULL,summary CHAR(64) NOT NULL,memory_view CHAR(64) NOT NULL)`,
-		`objects(task_id VARCHAR(128) NOT NULL,object_id CHAR(64) NOT NULL,kind VARCHAR(32) NOT NULL,byte_size BIGINT NOT NULL,storage_key TEXT NOT NULL,body_sha CHAR(64),archived TINYINT NOT NULL DEFAULT 0, KEY pending_body(task_id,archived,body_sha),PRIMARY KEY(task_id,object_id))`,
-	} {
-		if _, err := conn.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+ddl+" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
+// insertInitialRuntime stores only the queued revision-0 checkpoint skeleton.
+// HTTP admission never writes to the worker's local active.jsonl or advances
+// sessions.committed_seq; the worker appends the task goal when execution starts.
 func (d *DB) insertInitialRuntime(tx *sql.Tx, s taskstate.State) error {
-	payload, err := d.encodeCheckpoint(tx, s, false)
+	payload, err := d.encodeCheckpoint(tx, s, nil, 0, nil, nil)
 	if err != nil {
 		return err
 	}
 	_, err = tx.Exec(`INSERT INTO task_checkpoints(task_id,revision,payload) VALUES(?,0,?) ON DUPLICATE KEY UPDATE task_id=VALUES(task_id)`, s.ID, payload)
-	if err != nil {
-		return err
-	}
-	if s.Goal != "" {
-		return d.insertEntry(tx, s.ID, 0, 0, taskstate.Message{Role: "user", Content: &s.Goal})
-	}
-	return nil
+	return err
 }
+
 func updateInitialRuntimeStatus(tx *sql.Tx, taskID, status, reason string) error {
 	var payload []byte
 	if err := tx.QueryRow(`SELECT payload FROM task_checkpoints WHERE task_id=? FOR UPDATE`, taskID).Scan(&payload); err != nil {
@@ -63,8 +49,6 @@ func updateInitialRuntimeStatus(tx *sql.Tx, taskID, status, reason string) error
 		return fmt.Errorf("checkpoint task mismatch")
 	}
 	prev := s.Revision
-	// A task failed before its first execution keeps revision zero so a direct
-	// retry can still claim it. Its accepted messages have not changed.
 	if prev > 0 {
 		s.Revision++
 		if err = changed(tx.Exec(`UPDATE tasks SET reported_revision=? WHERE id=? AND reported_revision=?`, s.Revision, taskID, prev)); err != nil {
@@ -88,40 +72,44 @@ func updateInitialRuntimeStatus(tx *sql.Tx, taskID, status, reason string) error
 }
 
 func (d *DB) RuntimeCheckpoint(id string) (taskstate.State, error) {
-	return d.runtimeCheckpoint(id, -1, nil, false)
-}
-func (d *DB) RuntimeCheckpointWithMessages(id string, revision int64, messages []taskstate.Message) (taskstate.State, error) {
-	if revision < 0 {
-		return taskstate.State{}, fmt.Errorf("invalid snapshot revision")
-	}
-	return d.runtimeCheckpoint(id, revision, messages, false)
+	return d.runtimeCheckpoint(id, -1, nil, nil, false)
 }
 
-// A previously published snapshot may be older than the authoritative checkpoint.
-// Its messages are a hash-checked read cache, never an execution state to replay.
-func (d *DB) RuntimeCheckpointFromPreviousMessages(id string, revision int64, messages []taskstate.Message) (taskstate.State, error) {
+func (d *DB) RuntimeCheckpointWithMessages(id string, revision int64, messages []taskstate.Message, seqs []int64) (taskstate.State, error) {
 	if revision < 0 {
 		return taskstate.State{}, fmt.Errorf("invalid snapshot revision")
 	}
-	return d.runtimeCheckpoint(id, revision, messages, true)
+	return d.runtimeCheckpoint(id, revision, messages, seqs, false)
 }
-func (d *DB) runtimeCheckpoint(id string, expected int64, supplied []taskstate.Message, previous bool) (taskstate.State, error) {
+
+func (d *DB) RuntimeCheckpointFromPreviousMessages(id string, revision int64, messages []taskstate.Message, seqs []int64) (taskstate.State, error) {
+	if revision < 0 {
+		return taskstate.State{}, fmt.Errorf("invalid snapshot revision")
+	}
+	return d.runtimeCheckpoint(id, revision, messages, seqs, true)
+}
+
+func (d *DB) runtimeCheckpoint(id string, expected int64, supplied []taskstate.Message, suppliedSeqs []int64, previous bool) (taskstate.State, error) {
 	var payload []byte
-	var revision int64
+	var revision, firstSeq, committedSeq, archivedSeq int64
 	var session, status string
 	tx, err := d.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return taskstate.State{}, err
 	}
 	defer tx.Rollback()
-	err = tx.QueryRow(`SELECT c.payload,t.reported_revision,t.session_id,t.status FROM tasks t JOIN task_checkpoints c ON c.task_id=t.id AND c.revision=t.reported_revision WHERE t.id=?`, id).Scan(&payload, &revision, &session, &status)
+	err = tx.QueryRow(`SELECT c.payload,t.reported_revision,t.session_id,t.status,t.first_seq,s.committed_seq,s.archived_seq
+		FROM tasks t
+		JOIN sessions s ON s.id=t.session_id
+		JOIN task_checkpoints c ON c.task_id=t.id AND c.revision=t.reported_revision
+		WHERE t.id=?`, id).Scan(&payload, &revision, &session, &status, &firstSeq, &committedSeq, &archivedSeq)
 	if err != nil {
 		return taskstate.State{}, err
 	}
 	if expected >= 0 && (expected > revision || !previous && revision != expected) {
 		return taskstate.State{}, ErrConflict
 	}
-	s, err := d.readCheckpoint(context.Background(), tx, payload, id, supplied, previous)
+	s, err := d.readCheckpoint(context.Background(), tx, payload, id, firstSeq, committedSeq, archivedSeq, supplied, suppliedSeqs, previous)
 	if err == nil && (s.Revision != revision || s.SessionID != session || s.Status != status && status != "running" && status != "queued") {
 		err = fmt.Errorf("task checkpoint metadata differs from task row")
 	}
@@ -150,123 +138,39 @@ func (d *DB) LockRuntime(id string) (func(), error) {
 
 type RuntimeObject struct {
 	taskstate.Object
-	Key  string
+	Step int
 	Data []byte
 }
 
 func (d *DB) RuntimeObject(task, id string) (RuntimeObject, error) {
 	var o RuntimeObject
-	var sha *string
-	err := d.QueryRow(`SELECT object_id,kind,byte_size,storage_key,body_sha FROM objects WHERE task_id=? AND object_id=?`, task, id).Scan(&o.ID, &o.Kind, &o.Size, &o.Key, &sha)
-	if err == nil && sha != nil {
-		o.Data, err = d.content.GetContent(context.Background(), *sha)
+	var sha string
+	err := d.QueryRow(`SELECT object_id,kind,step_no,byte_size,body_sha FROM objects WHERE task_id=? AND object_id=?`, task, id).Scan(&o.ID, &o.Kind, &o.Step, &o.Size, &sha)
+	if err == nil {
+		o.Data, err = d.content.GetContent(context.Background(), sha)
 	}
 	return o, err
 }
 
-func (d *DB) RecordAttempt(ctx context.Context, task, owner string, rev int64, step int, purpose string, body []byte) error {
-	tx, err := d.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var session string
-	err = tx.QueryRowContext(ctx, `SELECT session_id FROM tasks WHERE id=? AND owner=? AND reported_revision=? AND (lease_until IS NULL OR lease_until>UTC_TIMESTAMP(6)) FOR UPDATE`, task, owner, rev).Scan(&session)
-	if err != nil {
-		return err
-	}
-	if err = checkCancellation(tx, task, ErrDispatchCancelled); err != nil {
-		return err
-	}
-	refs, err := d.encodeRequest(tx, session, task, body)
-	if err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO model_attempts(task_id,step_no,purpose,revision,input_refs,created_at) VALUES(?,?,?,?,?,?)`, task, step, purpose, rev, refs, now()); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func (d *DB) insertEntry(tx *sql.Tx, id string, step, pos int, m taskstate.Message) error {
-	b, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
-	var session string
-	if err = tx.QueryRow("SELECT session_id FROM tasks WHERE id=?", id).Scan(&session); err != nil {
-		return err
-	}
-	var prior string
-	h := taskstate.Hash(b)
-	err = tx.QueryRow("SELECT message_hash FROM entries WHERE task_id=? AND step_no=? AND position_no=?", id, step, pos).Scan(&prior)
-	if err == nil {
-		if prior != h {
-			return fmt.Errorf("immutable entry changed at %s/%d/%d", id, step, pos)
-		}
-		return nil
-	}
-	if err != sql.ErrNoRows {
-		return err
-	}
-	var seq int64
-	if err = tx.QueryRow("SELECT COALESCE(MAX(context_seq),0)+1 FROM entries WHERE session_id=?", session).Scan(&seq); err != nil {
-		return err
-	}
-	sha, err := d.content.PutContent(context.Background(), b)
-	if err != nil {
-		return err
-	}
-	if sha != h {
-		return fmt.Errorf("external content store returned an incorrect hash")
-	}
-	var artifact any
-	if m.Role == "tool" && m.Content != nil {
-		var ref struct {
-			Result struct {
-				ID string `json:"object_id"`
-			} `json:"result"`
-		}
-		if json.Unmarshal([]byte(*m.Content), &ref) == nil && taskstate.ObjectID.MatchString(ref.Result.ID) {
-			artifact = ref.Result.ID
-		}
-	}
-	_, err = tx.Exec(`INSERT INTO entries(session_id,context_seq,message_hash,task_id,step_no,position_no,role,byte_size,artifact_id) VALUES(?,?,?,?,?,?,?,?,?)`, session, seq, h, id, step, pos, m.Role, len(b), artifact)
-	return err
-}
-
 var diagnosticLog = slog.New(slog.NewJSONHandler(os.Stderr, nil))
 
-func (d *DB) saveCall(tx *sql.Tx, id string, step, pos int, c *taskstate.Call) error {
-	if c.Status != "done" {
-		return nil
+func (d *DB) SaveRuntime(s *taskstate.State, owner string, objects map[string]RuntimeObject, dispatch bool) error {
+	if s == nil {
+		return fmt.Errorf("nil task state")
 	}
-	var err error
-	if _, err = tx.Exec(`UPDATE control_requests SET applied=1 WHERE task_id=? AND step_no=? AND kind='approval' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.call_id'))=?`, id, step, c.ID); err != nil {
-		return err
-	}
-	// A verified manual receipt also closes any outstanding retry/skip
-	// question for this exact invocation.
-	if c.Result != nil && c.Result.Source == "user_verified" {
-		if _, err = tx.Exec(`UPDATE control_requests SET applied=1 WHERE task_id=? AND step_no=? AND kind='recovery' AND binding=? AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.call_id'))=?`, id, step, c.Identity, c.ID); err != nil {
-			return err
-		}
-	}
-	// Recovery probes are evidence, not main-model tool replies.
-	if pos < 0 {
-		return nil
-	}
-	b, err := json.Marshal(c.Result)
-	if err != nil {
-		return err
-	}
-	content := string(b)
-	return d.insertEntry(tx, id, step, pos, taskstate.Message{Role: "tool", ToolCallID: c.ID, Content: &content})
-}
-
-func (d *DB) SaveRuntime(s taskstate.State, owner string, objects map[string]RuntimeObject, dispatch bool) error {
 	if err := s.ValidateContext(); err != nil {
 		return err
+	}
+	if d.logs == nil {
+		return fmt.Errorf("session log store is not configured")
+	}
+	var proofs dispatchEvidence
+	if dispatch {
+		var err error
+		proofs, err = d.prepareDispatch(context.Background(), *s)
+		if err != nil {
+			return err
+		}
 	}
 	tx, err := d.beginAdmission()
 	if err != nil {
@@ -276,14 +180,43 @@ func (d *DB) SaveRuntime(s taskstate.State, owner string, objects map[string]Run
 	if _, err = d.lockSession(tx, s.SessionID); err != nil {
 		return err
 	}
-	if err = d.checkTransition(tx, s); err != nil {
+	if err = d.checkTransition(tx, *s); err != nil {
 		return err
 	}
+	var prevCommitted int64
+	if err = tx.QueryRow(`SELECT committed_seq FROM sessions WHERE id=?`, s.SessionID).Scan(&prevCommitted); err != nil {
+		return err
+	}
+	var firstSeq, lastSeq int64
+	var finalAnswerRef string
+	if err = tx.QueryRow(`SELECT first_seq,last_seq,final_answer_ref FROM tasks WHERE id=?`, s.ID).Scan(&firstSeq, &lastSeq, &finalAnswerRef); err != nil {
+		return err
+	}
+
+	// Read previous checkpoint metadata (step assistant seq + done call seqs) so
+	// repeated saves within one step never duplicate log records.
+	var prevStepAsstSeq int64
+	var prevCallResultSeqs map[string]int64
+	var prevStepNum int
+	var prevPayload []byte
+	if err = tx.QueryRow(`SELECT payload FROM task_checkpoints WHERE task_id=? AND revision=?`, s.ID, s.Revision-1).Scan(&prevPayload); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if len(prevPayload) > 0 {
+		var prev compactCheckpoint
+		if json.Unmarshal(prevPayload, &prev) == nil && prev.State.CurrentStep != nil {
+			prevStepNum = prev.State.CurrentStep.Number
+			prevStepAsstSeq = prev.StepAssistantSeq
+			prevCallResultSeqs = prev.CallResultSeqs
+		}
+	}
+
 	step, phase := s.CompletedSteps, ""
 	if s.CurrentStep != nil {
 		step, phase = s.CurrentStep.Number, s.CurrentStep.Phase
 	}
-	if err = changed(tx.Exec(`UPDATE tasks SET status=?,pause_reason=?,step=?,phase=?,reported_revision=?,error=?,updated_at=? WHERE id=? AND owner=? AND (lease_until IS NULL OR lease_until>UTC_TIMESTAMP(6)) AND reported_revision=? AND session_id=?`, s.Status, s.PauseReason, step, phase, s.Revision, s.Error, now(), s.ID, owner, s.Revision-1, s.SessionID)); err != nil {
+	if err = changed(tx.Exec(`UPDATE tasks SET status=?,pause_reason=?,step=?,phase=?,reported_revision=?,closed_step=?,error=?,updated_at=? WHERE id=? AND owner=? AND (lease_until IS NULL OR lease_until>UTC_TIMESTAMP(6)) AND reported_revision=? AND session_id=?`,
+		s.Status, s.PauseReason, step, phase, s.Revision, s.CompletedSteps, s.Error, now(), s.ID, owner, s.Revision-1, s.SessionID)); err != nil {
 		return err
 	}
 	if dispatch {
@@ -292,55 +225,204 @@ func (d *DB) SaveRuntime(s taskstate.State, owner string, objects map[string]Run
 		}
 	}
 	for _, o := range objects {
-		var sha any
-		if o.Data != nil {
-			k, e := d.content.PutContent(context.Background(), o.Data)
-			if e != nil {
-				return e
-			}
-			if k != o.ID {
-				return fmt.Errorf("object digest mismatch")
-			}
-			sha = k
+		if o.Data == nil {
+			return fmt.Errorf("runtime object %s missing body bytes", o.ID)
 		}
-		if _, err = tx.Exec(`INSERT INTO objects(task_id,object_id,kind,byte_size,storage_key,body_sha) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE object_id=VALUES(object_id)`, s.ID, o.ID, o.Kind, o.Size, o.Key, sha); err != nil {
+		if taskstate.Hash(o.Data) != o.ID {
+			return fmt.Errorf("object digest mismatch")
+		}
+		objStep := o.Step
+		if objStep == 0 {
+			objStep = step
+		}
+		if _, err = d.storeTaskObject(tx, s.ID, o.Kind, objStep, o.ID, o.Data); err != nil {
 			return err
 		}
 	}
-	if s.Goal != "" && s.Revision == 1 {
-		if err = d.insertEntry(tx, s.ID, 0, 0, taskstate.Message{Role: "user", Content: &s.Goal}); err != nil {
-			return err
+
+	// Prepare parallel sequence slice for s.Messages without mutating caller on rollback.
+	seqs := make([]int64, len(s.Messages))
+	copy(seqs, s.MessageSeqs)
+	committed := prevCommitted
+	var pendingRecords []sessionarchive.Record
+	appendLog := func(stepNo, posNo int, m taskstate.Message) int64 {
+		committed++
+		pendingRecords = append(pendingRecords, sessionarchive.Record{
+			Seq:      committed,
+			TaskID:   s.ID,
+			Step:     stepNo,
+			Position: posNo,
+			Message:  m,
+		})
+		if firstSeq == 0 {
+			firstSeq = committed
+		}
+		lastSeq = committed
+		return committed
+	}
+
+	// 1. Log task goal on the task's first committed runtime write.
+	if s.Goal != "" && firstSeq == 0 {
+		goalSeq := appendLog(0, 0, taskstate.Message{Role: "user", Content: &s.Goal})
+		for i := len(s.Messages) - 1; i >= 0; i-- {
+			if seqs[i] == 0 && s.Messages[i].Role == "user" && s.Messages[i].Content != nil && *s.Messages[i].Content == s.Goal {
+				seqs[i] = goalSeq
+				break
+			}
+		}
+	} else if s.Goal != "" && firstSeq > 0 && s.CompletedSteps == 0 && s.CurrentStep == nil && len(s.SteeringIDs) == 0 {
+		// Rebind the initial goal message in s.Messages if agent just built messages after revision 1.
+		hasFirst := false
+		for _, sq := range seqs {
+			if sq == firstSeq {
+				hasFirst = true
+				break
+			}
+		}
+		if !hasFirst {
+			for i := len(s.Messages) - 1; i >= 0; i-- {
+				if seqs[i] == 0 && s.Messages[i].Role == "user" && s.Messages[i].Content != nil && *s.Messages[i].Content == s.Goal {
+					seqs[i] = firstSeq
+					break
+				}
+			}
 		}
 	}
-	if p := s.CurrentStep; p != nil && p.Phase == "tools" {
-		if p.AssistantIndex >= 0 && p.AssistantIndex < len(s.Messages) && s.Messages[p.AssistantIndex].Role == "assistant" {
-			if err = d.insertEntry(tx, s.ID, step, 0, s.Messages[p.AssistantIndex]); err != nil {
+
+	// 2. Log newly consumed steering messages and record their applied_seq in control_requests.
+	if len(s.SteeringIDs) > 0 {
+		if len(s.SteeringIDs) > len(s.Messages) {
+			return fmt.Errorf("missing steering messages")
+		}
+		var priorSteer int
+		if err = tx.QueryRow(`SELECT COUNT(*) FROM control_requests WHERE task_id=? AND kind='steer' AND applied=1`, s.ID).Scan(&priorSteer); err != nil {
+			return err
+		}
+		base := len(s.Messages) - len(s.SteeringIDs)
+		for i, id := range s.SteeringIDs {
+			m := s.Messages[base+i]
+			if m.Role != "user" || m.Content == nil {
+				return fmt.Errorf("invalid steering message")
+			}
+			seq := appendLog(s.CompletedSteps, -(priorSteer + i + 1), m)
+			if err = changed(tx.Exec(`UPDATE control_requests SET applied=1,applied_seq=? WHERE id=? AND task_id=? AND kind='steer' AND applied=0`, seq, id, s.ID)); err != nil {
 				return err
+			}
+			seqs[base+i] = seq
+		}
+	}
+
+	// 3. Log assistant decision and completed tool call receipts for the current tool step.
+	var stepAsstSeq int64
+	var callResultSeqs map[string]int64
+	if p := s.CurrentStep; p != nil && p.Phase == "tools" {
+		if prevStepNum == p.Number {
+			stepAsstSeq = prevStepAsstSeq
+			if len(prevCallResultSeqs) > 0 {
+				callResultSeqs = make(map[string]int64, len(prevCallResultSeqs))
+				for k, v := range prevCallResultSeqs {
+					callResultSeqs[k] = v
+				}
+			}
+		}
+		if p.AssistantIndex >= 0 && p.AssistantIndex < len(s.Messages) && s.Messages[p.AssistantIndex].Role == "assistant" {
+			if seqs[p.AssistantIndex] > 0 {
+				stepAsstSeq = seqs[p.AssistantIndex]
+			} else if stepAsstSeq > 0 {
+				seqs[p.AssistantIndex] = stepAsstSeq
+			} else {
+				stepAsstSeq = appendLog(p.Number, 0, s.Messages[p.AssistantIndex])
+				seqs[p.AssistantIndex] = stepAsstSeq
 			}
 		}
 		for i := range p.Calls {
-			if err = d.saveCall(tx, s.ID, step, i+1, &p.Calls[i]); err != nil {
+			c := &p.Calls[i]
+			if c.Status != "done" {
+				continue
+			}
+			if _, err = tx.Exec(`UPDATE control_requests SET applied=1 WHERE task_id=? AND step_no=? AND kind='approval' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.call_id'))=?`, s.ID, p.Number, c.ID); err != nil {
 				return err
 			}
+			if c.Result != nil && c.Result.Source == "user_verified" {
+				if _, err = tx.Exec(`UPDATE control_requests SET applied=1 WHERE task_id=? AND step_no=? AND kind='recovery' AND binding=? AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.call_id'))=?`, s.ID, p.Number, c.Identity, c.ID); err != nil {
+					return err
+				}
+			}
+			if callResultSeqs == nil {
+				callResultSeqs = map[string]int64{}
+			}
+			seq := callResultSeqs[c.ID]
+			if seq == 0 {
+				b, e := json.Marshal(c.Result)
+				if e != nil {
+					return e
+				}
+				content := string(b)
+				seq = appendLog(p.Number, i+1, taskstate.Message{Role: "tool", ToolCallID: c.ID, Content: &content})
+				callResultSeqs[c.ID] = seq
+			}
+			startIdx := 0
+			if p.AssistantIndex >= 0 && p.AssistantIndex < len(s.Messages) {
+				startIdx = p.AssistantIndex + 1
+			}
+			for j := startIdx; j < len(s.Messages); j++ {
+				if s.Messages[j].Role == "tool" && s.Messages[j].ToolCallID == c.ID {
+					seqs[j] = seq
+					break
+				}
+			}
 		}
-		if p.RecoveryProbe != nil {
-			if err = d.saveCall(tx, s.ID, step, -1, &p.RecoveryProbe.Call); err != nil {
+		if p.RecoveryProbe != nil && p.RecoveryProbe.Call.Status == "done" {
+			pc := &p.RecoveryProbe.Call
+			if _, err = tx.Exec(`UPDATE control_requests SET applied=1 WHERE task_id=? AND step_no=? AND kind='approval' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.call_id'))=?`, s.ID, p.Number, pc.ID); err != nil {
 				return err
 			}
 		}
 	}
+
+	// 4. On task completion, ensure final assistant message is logged and store final_answer_ref.
+	if s.Status == "completed" && len(s.Messages) > 0 {
+		lastIdx := len(s.Messages) - 1
+		lastMsg := s.Messages[lastIdx]
+		if lastMsg.Role == "assistant" {
+			if seqs[lastIdx] == 0 {
+				seqs[lastIdx] = appendLog(s.CompletedSteps, 0, lastMsg)
+			}
+			b, e := json.Marshal(lastMsg)
+			if e != nil {
+				return e
+			}
+			sha := taskstate.Hash(b)
+			if _, err = d.storeTaskObject(tx, s.ID, "final_answer", s.CompletedSteps, sha, b); err != nil {
+				return err
+			}
+			finalAnswerRef = contentReferencePrefix + sha
+		}
+	}
+
 	if s.AppliedRecoveryID != "" {
 		if err = changed(tx.Exec("UPDATE control_requests SET applied=1 WHERE task_id=? AND id=? AND kind='recovery' AND decision IN ('skip','retry') AND applied=0", s.ID, s.AppliedRecoveryID)); err != nil {
 			return err
 		}
 	}
-	if err = d.consumeSteering(tx, s); err != nil {
+
+	// 5. Append & fsync local active.jsonl BEFORE updating sessions.committed_seq.
+	if len(pendingRecords) > 0 {
+		if err = d.logs.AppendCommitted(s.SessionID, prevCommitted, pendingRecords); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(`UPDATE sessions SET committed_seq=? WHERE id=?`, committed, s.SessionID); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(`UPDATE tasks SET first_seq=?,last_seq=?,final_answer_ref=? WHERE id=?`, firstSeq, lastSeq, finalAnswerRef, s.ID); err != nil {
 		return err
 	}
-	if err = d.publishSessionView(tx, s); err != nil {
+
+	if err = d.publishSessionView(tx, *s); err != nil {
 		return err
 	}
-	payload, err := d.encodeCheckpoint(tx, s, dispatch)
+	payload, err := d.encodeCheckpoint(tx, *s, seqs, stepAsstSeq, callResultSeqs, proofs)
 	if err != nil {
 		return err
 	}
@@ -350,5 +432,7 @@ func (d *DB) SaveRuntime(s taskstate.State, owner string, objects map[string]Run
 	if err = tx.Commit(); err != nil {
 		return err
 	}
+	s.MessageSeqs = seqs
+	s.FirstSeq = firstSeq
 	return nil
 }

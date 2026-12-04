@@ -17,9 +17,10 @@ func (d *DB) notePendingPredecessor(tx *sql.Tx, task string) error {
 	err := tx.QueryRow(`SELECT EXISTS(
         SELECT 1 FROM tasks self JOIN tasks prior
         ON prior.session_id=self.session_id AND prior.session_seq<self.session_seq
+        JOIN sessions ps ON ps.id=self.session_id
         WHERE self.id=? AND (
-            EXISTS(SELECT 1 FROM entries e WHERE e.task_id=prior.id AND e.archive_first IS NULL)
-            OR EXISTS(SELECT 1 FROM objects o WHERE o.task_id=prior.id AND o.archived=0 AND o.body_sha IS NOT NULL)))`, task).Scan(&pending)
+            prior.last_seq>ps.archived_seq
+            OR EXISTS(SELECT 1 FROM objects o WHERE o.task_id=prior.id AND o.archived=0)))`, task).Scan(&pending)
 	if err != nil || !pending {
 		return err
 	}

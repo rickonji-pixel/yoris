@@ -11,6 +11,7 @@ import (
 
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/contextmgr"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
 func TestMySQLSessionCompactsAcrossSeparateTasks(t *testing.T) {
@@ -70,13 +71,84 @@ func TestMySQLSessionCompactsAcrossSeparateTasks(t *testing.T) {
 	if len(seen) < 2 || summaries < 1 {
 		t.Fatal("cross-task compaction did not run", summaries, seen)
 	}
-	var rows, version, covered int
-	if err = db.QueryRow("SELECT COUNT(*),MAX(version),MAX(covered_through_seq) FROM context_views WHERE session_id=?", session).Scan(&rows, &version, &covered); err != nil || rows != 1 || version < 1 || covered < 2 {
-		t.Fatal(rows, version, covered, err)
+	var version, covered, committed int
+	if err = db.QueryRow("SELECT summary_version,summary_covered_seq,committed_seq FROM sessions WHERE id=?", session).Scan(&version, &covered, &committed); err != nil || version < 1 || covered < 2 || committed != 24 {
+		t.Fatal(version, covered, committed, err)
 	}
-	var entries int
-	if err = db.QueryRow("SELECT COUNT(*) FROM entries WHERE session_id=?", session).Scan(&entries); err != nil || entries != 24 {
-		t.Fatal(entries, err)
+}
+
+// Regression: after a cold takeover with tail loss and synthetic RecoveryNotice
+// injected into messages, subsequent session compaction must still compute the
+// exact log cut sequence without mismatch.
+func TestMySQLCompactionAfterColdTailLossAndRecoveryNotice(t *testing.T) {
+	requireTestMySQL(t)
+	store, err := NewStore(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := taskdb.Open(store.Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	id := fmt.Sprintf("recover-compact-%d", time.Now().UnixNano())
+	d, err := openTask(store, id, createTask, id, "continue after node switch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate state right after RecoverLeased: system + goal (seq 1) + synthetic
+	// RecoveryNotice (seq 0), plus committed_seq advanced past a 2-record lost tail.
+	sys := "system"
+	notice := "运行节点发生切换，最近一段尚未归档的对话原文无法取回。"
+	d.State.Status = "running"
+	d.State.Messages = []Message{textMessage("system", sys), textMessage("user", d.State.Goal)}
+	d.State.MessageSeqs = []int64{0, 0}
+	d.State.Context = &taskstate.Context{SessionManaged: true}
+	if err := d.Save(); err != nil {
+		t.Fatal(err)
+	}
+	// Inject a synthetic RecoveryNotice (seq 0) and simulate a gap in committed_seq.
+	d.State.Messages = append(d.State.Messages, textMessage("user", notice))
+	d.State.MessageSeqs = append(d.State.MessageSeqs, 0)
+	if err := d.Save(); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+
+	cfg := contextmgr.Config{InputBudget: 6000, Trigger: .60, Target: .35, SummaryTokens: 300}
+	summaries := 0
+	step := 0
+	client := &ModelClient{Key: "test", HTTP: testHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var input struct{ Messages []Message }
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			t.Fatal(err)
+		}
+		if *input.Messages[0].Content == contextmgr.SummaryPrompt {
+			summaries++
+			reviewFinal(w, fmt.Sprintf("恢复后摘要 #%d", summaries))
+			return
+		}
+		step++
+		if step <= 4 {
+			reviewCalls(w, ToolCall{ID: fmt.Sprintf("c%d", step), Type: "function", Function: FunctionCall{Name: "builtin__echo_big", Arguments: "{}"}})
+			return
+		}
+		reviewFinal(w, "all done after compaction")
+	}))}
+	runner := &Runner{Store: store, builtins: map[string]builtinTool{
+		"echo_big": {
+			Tool:     Tool{Name: "echo_big", InputSchema: ToolSchema(`{"type":"object","properties":{},"additionalProperties":false}`), Effect: EffectRead, ExecutionSemantics: "no_effect"},
+			Approval: ApprovalAuto,
+			Execute: func(_ context.Context, in Invocation) Response {
+				data, _ := json.Marshal(strings.Repeat("payload-segment ", 220))
+				return Response{ProtocolVersion: 1, CallID: in.CallID, OK: true, Result: data, Source: "builtin"}
+			},
+		},
+	}}
+	a := Agent{TaskID: id, SessionID: id, Resume: true, ContextConfig: &cfg, Client: client, Runner: runner}
+	out, err := a.Run(context.Background(), "")
+	if err != nil || out != "all done after compaction" || summaries < 1 {
+		t.Fatalf("compaction after RecoveryNotice failed: out=%q summaries=%d err=%v", out, summaries, err)
 	}
 }
 

@@ -13,7 +13,6 @@ import (
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
-	"time"
 )
 
 func (t *TaskStore) writeObject(kind string, data []byte) (taskstate.Object, error) {
@@ -22,31 +21,17 @@ func (t *TaskStore) writeObject(kind string, data []byte) (taskstate.Object, err
 		if len(data) == 0 || len(data) > taskstate.MaxBytes {
 			return o, fmt.Errorf("invalid object size")
 		}
-		item := taskdb.RuntimeObject{Object: o, Data: data}
-		if t.Archive != nil {
-			var project string
-			if err := t.DB.QueryRow(`SELECT project_id FROM sessions WHERE id=?`, t.State.SessionID).Scan(&project); err != nil {
-				return o, err
-			}
-			item.Key = path.Join(t.prefix, "projects", project, "sessions", t.State.SessionID, "tasks", t.State.ID, "objects", o.ID+".json")
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer cancel()
-			if err := t.Archive.Put(ctx, item.Key, data); err != nil {
-				return o, err
-			}
-			verified, err := t.Archive.Get(ctx, item.Key)
-			if err != nil {
-				return o, err
-			}
-			if len(verified) != o.Size || taskstate.Hash(verified) != o.ID {
-				return o, fmt.Errorf("uploaded object digest mismatch")
-			}
-			item.Data = nil
+		step := t.State.CompletedSteps
+		if t.State.CurrentStep != nil {
+			step = t.State.CurrentStep.Number
 		}
+		// Write locally via SaveRuntime (objects/<sha[:2]>/<sha>, archived=0);
+		// background session archiver uploads asynchronously so COS outages never
+		// stall CompleteCall and leave a finished tool stuck in inflight.
 		if t.pendingObjects == nil {
 			t.pendingObjects = map[string]taskdb.RuntimeObject{}
 		}
-		t.pendingObjects[o.ID] = item
+		t.pendingObjects[o.ID] = taskdb.RuntimeObject{Object: o, Step: step, Data: data}
 		return o, nil
 	}
 	if e := taskstate.AtomicWrite(filepath.Join(t.dir, "objects", o.ID+".json"), data); e != nil {
@@ -201,16 +186,6 @@ func (t *TaskStore) contextResult(c *taskstate.Call, r Response) (Response, erro
 
 func (t *TaskStore) fetchRuntimeObject(ctx context.Context, obj taskdb.RuntimeObject) ([]byte, error) {
 	b := obj.Data
-	if obj.Key != "" {
-		if t.Archive == nil {
-			return nil, fmt.Errorf("object requires the configured COS archive")
-		}
-		var err error
-		b, err = t.Archive.Get(ctx, obj.Key)
-		if err != nil {
-			return nil, err
-		}
-	}
 	if len(b) != obj.Size || taskstate.Hash(b) != obj.ID {
 		return nil, fmt.Errorf("task object digest mismatch")
 	}

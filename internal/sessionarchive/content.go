@@ -19,19 +19,19 @@ var (
 	ErrContentCorrupt     = errors.New("context body failed integrity check")
 )
 
-func (f *Files) contentFile(hash string) (string, error) {
+func (f *Files) objectFile(hash string) (string, error) {
 	if f.Root == "" || !taskstate.ObjectID.MatchString(hash) {
-		return "", errors.New("invalid local content address")
+		return "", errors.New("invalid local object address")
 	}
-	return filepath.Join(f.Root, "contents", hash[:2], hash), nil
+	return filepath.Join(f.Root, "objects", hash[:2], hash), nil
 }
 
-func (f *Files) contentKey(hash string) (string, error) {
+func (f *Files) objectRemoteKey(hash string) (string, error) {
 	base := strings.Trim(f.Prefix, "/")
 	if !taskstate.ObjectID.MatchString(hash) || base == "" || base == "." || base == ".." || path.Clean(base) != base || strings.HasPrefix(base, "../") {
-		return "", errors.New("invalid remote content address")
+		return "", errors.New("invalid remote object address")
 	}
-	return path.Join(base, "contents", hash[:2], hash), nil
+	return path.Join(base, "objects", hash[:2], hash), nil
 }
 
 func checkContent(data []byte, hash string) error {
@@ -59,8 +59,6 @@ func cacheContent(name string, data []byte) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	// Serialize installations per shard across processes. An existing healthy
-	// immutable file is never replaced, including during concurrent cold reads.
 	lock, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
@@ -77,8 +75,8 @@ func cacheContent(name string, data []byte) error {
 	return replaceFile(name, data)
 }
 
-// PutContent fsyncs the body before the caller commits its SHA-256 to SQL.
-// Concurrent writers for the same key install byte-identical values.
+// PutContent fsyncs a discrete immutable object locally before its SHA-256
+// enters SQL. Ordinary conversation messages go to session active.jsonl instead.
 func (f *Files) PutContent(ctx context.Context, data []byte) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -87,7 +85,7 @@ func (f *Files) PutContent(ctx context.Context, data []byte) (string, error) {
 		return "", errors.New("context body exceeds object size limit")
 	}
 	hash := taskstate.Hash(data)
-	name, err := f.contentFile(hash)
+	name, err := f.objectFile(hash)
 	if err != nil {
 		return "", err
 	}
@@ -101,7 +99,7 @@ func (f *Files) remoteContent(ctx context.Context, hash string) ([]byte, error) 
 	if f.Store == nil {
 		return nil, fmt.Errorf("%w: %s (local-only storage)", ErrContentUnavailable, hash)
 	}
-	key, err := f.contentKey(hash)
+	key, err := f.objectRemoteKey(hash)
 	if err != nil {
 		return nil, err
 	}
@@ -118,13 +116,29 @@ func (f *Files) remoteContent(ctx context.Context, hash string) ([]byte, error) 
 	return data, nil
 }
 
-// GetContent normally reads a local file. A cold host fetches precisely this
-// hash, verifies it, then installs the verified file for subsequent steps.
+// GetLocalContent only reads and verifies the local discrete object file.
+func (f *Files) GetLocalContent(ctx context.Context, hash string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	name, err := f.objectFile(hash)
+	if err != nil {
+		return nil, err
+	}
+	data, err := readContentFile(name, hash)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%w: %s (local cache)", ErrContentUnavailable, hash)
+	}
+	return data, err
+}
+
+// GetContent reads a discrete object locally first, falling back to remote
+// object storage and caching the verified bytes locally on cold hosts.
 func (f *Files) GetContent(ctx context.Context, hash string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	name, err := f.contentFile(hash)
+	name, err := f.objectFile(hash)
 	if err != nil {
 		return nil, err
 	}
@@ -148,20 +162,20 @@ func (f *Files) GetContent(ctx context.Context, hash string) ([]byte, error) {
 	return data, nil
 }
 
-// PublishContent confirms the object by reading it back before an input
-// is exposed to workers, or a checkpoint advances past this dependency.
+// PublishContent uploads a discrete object to remote storage and confirms it
+// by reading back and verifying its SHA-256.
 func (f *Files) PublishContent(ctx context.Context, hash string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	name, err := f.contentFile(hash)
+	name, err := f.objectFile(hash)
 	if err != nil {
 		return err
 	}
 	if f.Store == nil {
 		return errors.New("context archive has no object store")
 	}
-	key, err := f.contentKey(hash)
+	key, err := f.objectRemoteKey(hash)
 	if err != nil {
 		return err
 	}
@@ -173,7 +187,6 @@ func (f *Files) PublishContent(ctx context.Context, hash string) error {
 	} else if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrContentCorrupt) {
 		return err
 	} else {
-		// Only a verified remote copy can confirm publication on a cold host.
 		remote, remoteErr := f.remoteContent(ctx, hash)
 		if remoteErr != nil {
 			if errors.Is(err, ErrContentCorrupt) && errors.Is(remoteErr, ErrContentUnavailable) {

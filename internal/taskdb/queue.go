@@ -44,13 +44,13 @@ func (d *DB) ClaimNext(ctx context.Context, workerID string, ttl time.Duration) 
 	if errors.Is(err, sql.ErrNoRows) {
 		ready := "status='queued' AND (lease_until IS NULL OR lease_until<=UTC_TIMESTAMP(6)) AND owner=''"
 		if files, ok := d.content.(*sessionarchive.Files); ok && files.Store != nil {
-			// A fresh task may run elsewhere. Its preceding turns' bodies must
-			// be readable remotely before it enters the model loop.
-			ready += ` AND (reported_revision>0 OR NOT EXISTS(
-                SELECT 1 FROM tasks prior JOIN entries e ON e.task_id=prior.id
-                WHERE prior.session_id=tasks.session_id AND prior.session_seq<tasks.session_seq AND e.archive_first IS NULL))
+			// A fresh task may run elsewhere. Its preceding turns' logs and
+			// discrete objects must be archived to COS before it enters the loop.
+			ready += ` AND (reported_revision>0 OR (
+                NOT EXISTS(SELECT 1 FROM tasks prior JOIN sessions ps ON ps.id=prior.session_id
+                    WHERE prior.session_id=tasks.session_id AND prior.session_seq<tasks.session_seq AND prior.last_seq>ps.archived_seq)
                 AND NOT EXISTS(SELECT 1 FROM tasks prior JOIN objects o ON o.task_id=prior.id
-                WHERE prior.session_id=tasks.session_id AND prior.session_seq<tasks.session_seq AND o.archived=0 AND o.body_sha IS NOT NULL)`
+                    WHERE prior.session_id=tasks.session_id AND prior.session_seq<tasks.session_seq AND o.archived=0)))`
 		}
 		err = find(ready)
 	}
@@ -100,7 +100,7 @@ func (d *DB) EnqueueResume(taskID string) error {
 	if !d.mysql {
 		return errors.New("queued resume requires MySQL")
 	}
-	task, err := d.Task(taskID)
+	task, err := d.TaskMetadata(taskID)
 	if err != nil {
 		return err
 	}
@@ -168,36 +168,6 @@ func (d *DB) FailLease(ctx context.Context, l Lease, reason string) error {
 		return err
 	}
 	return tx.Commit()
-}
-
-// Adds v3 queue fields to existing installations. DDL is restartable; the
-// caller holds the installation lock and has stopped workers of older versions.
-func migrateWorkerQueue(ctx context.Context, conn *sql.Conn) error {
-	for _, col := range []struct{ name, definition string }{{"lease_epoch", "BIGINT NOT NULL DEFAULT 0"}, {"lease_until", "DATETIME(6) NULL"}} {
-		var exists bool
-		if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='tasks' AND column_name=?)", col.name).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			if _, err := conn.ExecContext(ctx, "ALTER TABLE tasks ADD COLUMN "+col.name+" "+col.definition); err != nil {
-				return err
-			}
-		}
-	}
-	var indexed bool
-	if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='tasks' AND index_name='task_queue')").Scan(&indexed); err != nil {
-		return err
-	}
-	if !indexed {
-		if _, err := conn.ExecContext(ctx, "ALTER TABLE tasks ADD INDEX task_queue(status,lease_until,created_at,id)"); err != nil {
-			return err
-		}
-	}
-	if _, err := conn.ExecContext(ctx, "UPDATE tasks SET lease_until=UTC_TIMESTAMP(6) WHERE (status='running' OR (status='paused' AND owner<>'')) AND lease_epoch=0 AND lease_until IS NULL"); err != nil {
-		return err
-	}
-	_, err := conn.ExecContext(ctx, "UPDATE tasks SET owner='' WHERE status='queued' AND lease_epoch=0")
-	return err
 }
 
 type Steering struct{ ID, Text string }

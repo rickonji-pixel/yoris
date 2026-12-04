@@ -81,14 +81,14 @@ func TestArchiveColdTakeoverKeepsUnknownCall(t *testing.T) {
 	state.Messages = []taskstate.Message{{Role: "system", Content: &sys}, {Role: "user", Content: &state.Goal}, {Role: "assistant", ToolCalls: []taskstate.ToolCall{tc}}}
 	state.CurrentStep = &taskstate.Step{Number: 1, Phase: "tools", AssistantIndex: 2, Calls: []taskstate.Call{{ID: "r1", Tool: "refund", Status: "inflight", Arguments: []byte(tc.Function.Arguments)}}}
 	state.Revision = 1
-	if err := db.SaveRuntime(state, "writer", nil, true); err != nil {
+	if err := db.SaveRuntime(&state, "writer", nil, true); err != nil {
 		t.Fatal(err)
 	}
 	admissionPuts := cloud.puts
 	if err := a.Flush(ctx, id, false); err != nil {
 		t.Fatal(err)
 	}
-	if raw, err := a.files.ReadLocal(id); err != nil || len(raw) != 2 || cloud.puts != admissionPuts {
+	if raw, err := a.files.ReadActive(id, 2); err != nil || len(raw) != 2 || cloud.puts != admissionPuts {
 		t.Fatal("hot staging", len(raw), len(cloud.objects), err)
 	}
 	cloud.fail = true
@@ -158,7 +158,8 @@ func TestArchiveColdTakeoverKeepsUnknownCall(t *testing.T) {
 	}
 	reply := string(data)
 	state.Messages = append(state.Messages, taskstate.Message{Role: "tool", ToolCallID: "r1", Content: &reply})
-	if err := db.SaveRuntime(state, "writer", nil, false); err != nil {
+	state.MessageSeqs = append(state.MessageSeqs, 0)
+	if err := db.SaveRuntime(&state, "writer", nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, e := LoadCheckpoint(t.TempDir(), a.files.Prefix, id, other, cloud); !errors.Is(e, sessionarchive.ErrContentUnavailable) {
@@ -176,7 +177,15 @@ func TestArchiveColdTakeoverKeepsUnknownCall(t *testing.T) {
 	cloud.objects[ref.Object.Key] = []byte("corrupt snapshot")
 	resume(t.TempDir()) // Fresh worker rejects the damaged snapshot and rebuilds from raw records.
 	cloud.objects[segments[0].Key] = []byte("corrupt segment")
-	if _, err = LoadCheckpoint(t.TempDir(), a.files.Prefix, id, other, cloud); err == nil {
+	coldHome := t.TempDir()
+	coldDB, err := taskdb.Open(coldHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer coldDB.Close()
+	coldArchiver := New(coldDB, coldHome, a.files.Prefix, cloud, serviceconfig.SessionArchiveConfig{})
+	coldDB.SetArchiveReader(coldArchiver.files)
+	if _, err = LoadCheckpoint(coldHome, a.files.Prefix, id, coldDB, cloud); err == nil {
 		t.Fatal("lost both sources yet resumed")
 	}
 }
@@ -189,6 +198,11 @@ func TestArchiveTimerPublishesIdleSession(t *testing.T) {
 	db.SetArchiveReader(a.files)
 	state := taskstate.State{Version: 3, ID: id, SessionID: id, Goal: "one short prompt", Status: "queued"}
 	if err := db.Claim(state, "writer"); err != nil {
+		t.Fatal(err)
+	}
+	state.Status, state.Revision = "running", 1
+	state.Messages = []taskstate.Message{{Role: "user", Content: &state.Goal}}
+	if err := db.SaveRuntime(&state, "writer", nil, false); err != nil {
 		t.Fatal(err)
 	}
 	l, stop := Start(context.Background(), a, id)
@@ -224,10 +238,10 @@ func TestArchiveCutsBeforeNextRecordWouldOverflow(t *testing.T) {
 	call := taskstate.ToolCall{ID: "s1", Type: "function", Function: taskstate.FunctionCall{Name: "list", Arguments: "{}"}}
 	s.Messages = []taskstate.Message{{Role: "user", Content: &s.Goal}, {Role: "assistant", Content: &answer, ToolCalls: []taskstate.ToolCall{call}}}
 	s.CurrentStep = &taskstate.Step{Number: 1, Phase: "tools", AssistantIndex: 1, Calls: []taskstate.Call{{ID: "s1", Tool: "list", Status: "pending", Arguments: []byte("{}")}}}
-	if err := db.SaveRuntime(s, "writer", nil, false); err != nil {
+	if err := db.SaveRuntime(&s, "writer", nil, false); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := db.ArchiveEntries(ctx, id, 0, 16)
+	raw, err := a.files.ReadActive(id, 2)
 	if err != nil || len(raw) != 2 {
 		t.Fatal("staged records", err, len(raw))
 	}

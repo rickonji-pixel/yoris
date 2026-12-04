@@ -68,7 +68,7 @@ func TestContentIntegrityAndRepair(t *testing.T) {
 	if err := files.PublishContent(ctx, hash); err != nil {
 		t.Fatal(err)
 	}
-	name, _ := files.contentFile(hash)
+	name, _ := files.objectFile(hash)
 	if err := os.WriteFile(name, []byte("damaged"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestContentIntegrityAndRepair(t *testing.T) {
 	if err := os.WriteFile(name, []byte("damaged"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	key, _ := files.contentKey(hash)
+	key, _ := files.objectRemoteKey(hash)
 	delete(store.data, key)
 	if _, err := files.GetContent(ctx, hash); !errors.Is(err, ErrContentCorrupt) {
 		t.Fatalf("corrupt local and absent cloud: %v", err)
@@ -109,22 +109,17 @@ func TestConcurrentPutContent(t *testing.T) {
 func TestSealedMissingBodyMarker(t *testing.T) {
 	ctx := context.Background()
 	files, _ := setup(t)
-	missing := Record{Seq: 2, TaskID: "T1", MissingSHA: taskstate.Hash([]byte("lost raw body"))}
-	obj, err := files.PutSegment(ctx, "S1", []Record{rec(1, "original"), missing})
+	missing := Record{Seq: 2, TaskID: "T1", Missing: true}
+	obj, _, err := files.PutSegment(ctx, "S1", []Record{rec(1, "original"), missing})
 	if err != nil {
 		t.Fatal(err)
 	}
 	actual, err := files.ReadSegment(ctx, "S1", obj)
-	if err != nil || len(actual) != 2 || actual[1].MissingSHA != missing.MissingSHA || actual[1].Message.Content != nil {
+	if err != nil || len(actual) != 2 || !actual[1].Missing || actual[1].Message.Content != nil {
 		t.Fatalf("missing marker round trip: %+v, %v", actual, err)
 	}
 	missing.Message.Reasoning = "looks like original"
-	if _, err := files.PutSegment(ctx, "S1", []Record{missing}); err == nil {
+	if _, _, err := files.PutSegment(ctx, "S1", []Record{missing}); err == nil {
 		t.Fatal("accepted body combined with a missing marker")
-	}
-	missing.Message = taskstate.Message{}
-	missing.MissingSHA = "bad"
-	if _, err := files.PutSegment(ctx, "S1", []Record{missing}); err == nil {
-		t.Fatal("accepted invalid missing-body hash")
 	}
 }

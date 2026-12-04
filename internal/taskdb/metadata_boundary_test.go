@@ -1,7 +1,6 @@
 package taskdb
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -15,7 +14,7 @@ import (
 )
 
 // Read every text/JSON/binary SQL column after running the public admission,
-// steering, model-attempt, checkpoint/receipt and compaction persistence paths.
+// steering, checkpoint/receipt, approval, and compaction persistence paths.
 func TestMySQLMetadataContainsNoContextBodies(t *testing.T) {
 	dsn := os.Getenv("TASKDB_TEST_MYSQL_DSN")
 	if dsn == "" {
@@ -32,7 +31,6 @@ func TestMySQLMetadataContainsNoContextBodies(t *testing.T) {
 	id := fmt.Sprintf("content-boundary-%d", time.Now().UnixNano())
 	marker := "NEVER_IN_SQL_" + fmt.Sprint(time.Now().UnixNano())
 	goal := marker + " question"
-	ctx := context.Background()
 	_, _, e = db.Submit(DefaultProjectID, "", id, id, goal)
 	if e != nil {
 		t.Fatal(e)
@@ -57,7 +55,13 @@ func TestMySQLMetadataContainsNoContextBodies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Messages = []taskstate.Message{{Role: "system", Content: &prompt}, {Role: "user", Content: &memory}, {Role: "user", Content: &summary}, {Role: "assistant", Reasoning: marker + " private reasoning", ToolCalls: []taskstate.ToolCall{{ID: "c", Type: "function", Function: taskstate.FunctionCall{Name: "write_file", Arguments: string(args)}}}}, {Role: "tool", ToolCallID: "c", Content: &receipt}}
+	s.Messages = []taskstate.Message{
+		{Role: "system", Content: &prompt},
+		{Role: "user", Content: &memory},
+		{Role: "user", Content: &summary},
+		{Role: "assistant", Reasoning: marker + " private reasoning", ToolCalls: []taskstate.ToolCall{{ID: "c", Type: "function", Function: taskstate.FunctionCall{Name: "write_file", Arguments: string(args)}}}},
+		{Role: "tool", ToolCallID: "c", Content: &receipt},
+	}
 	s.Status = "running"
 	s.Revision++
 	s.Context = &taskstate.Context{SessionManaged: true, SessionVersion: 1, CoveredThroughSeq: 1, SessionMemory: memory, SessionSummary: summary}
@@ -71,21 +75,15 @@ func TestMySQLMetadataContainsNoContextBodies(t *testing.T) {
 	s.CurrentStep.Calls[0].Status = "inflight"
 	s.CurrentStep.Calls[0].Result = nil
 	s.Messages = s.Messages[:4]
-	if e = db.SaveRuntime(s, "owner", nil, true); e != nil {
+	if e = db.SaveRuntime(&s, "owner", nil, true); e != nil {
 		t.Fatal(e)
 	}
 	s.CurrentStep.Calls[0].Status = "done"
 	s.CurrentStep.Calls[0].Result = &resp
 	s.Messages = append(s.Messages, taskstate.Message{Role: "tool", ToolCallID: "c", Content: &receipt})
+	s.MessageSeqs = append(s.MessageSeqs, 0)
 	s.Revision++
-	if e = db.SaveRuntime(s, "owner", map[string]RuntimeObject{oid: {Object: file, Data: obj}}, false); e != nil {
-		t.Fatal(e)
-	}
-	input, e := json.Marshal(map[string]any{"model": "fixture", "messages": s.Messages, "tools": []any{map[string]string{"description": marker + " definition"}}})
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = db.RecordAttempt(ctx, id, "owner", s.Revision, 1, "main", input); e != nil {
+	if e = db.SaveRuntime(&s, "owner", map[string]RuntimeObject{oid: {Object: file, Data: obj}}, false); e != nil {
 		t.Fatal(e)
 	}
 	approvalPayload, e := json.Marshal(map[string]any{"call_id": "c", "arguments": json.RawMessage(args), "reason": marker + " review detail"})
@@ -115,6 +113,12 @@ func TestMySQLMetadataContainsNoContextBodies(t *testing.T) {
 	rows.Close()
 	if e != nil {
 		t.Fatal(e)
+	}
+	// Confirm removed v5 tables do not exist in v6.
+	for _, removed := range []string{"entries", "model_attempts", "context_views", "session_snapshots"} {
+		if _, exists := cols[removed]; exists {
+			t.Fatalf("removed v5 table %s still present in v6", removed)
+		}
 	}
 	for tbl, fields := range cols {
 		var terms []string

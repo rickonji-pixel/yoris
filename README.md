@@ -32,5 +32,6 @@ sh scripts/start.sh --home "$HOME/.yoris"
 
 - [运行指南](outputs/README.md)包含插件安装、命令行和 Web 使用方式。
 - [设计文档](outputs/DESIGN.md)记录当前实现、最近讨论的结论和待实现方案。
-- [MySQL 存储与双 worker 验收](outputs/CLOUD_AGENT_CONTEXT.md)说明项目、会话、任务的关系，以及原文、摘要、检查点如何配合恢复执行。
+- [当前存储与恢复方案 v6](outputs/SESSION_STORAGE.md)：项目、会话、任务、本地 WAL/封段与 COS 离散对象、MySQL 9 表引用、压缩、审批与故障恢复的完整流程及实际限制。
+- [历史 MySQL 设计与双 worker 验收](outputs/CLOUD_AGENT_CONTEXT.md)：保留早期设计与验收入口，存储分工以 v6 为准。
 - [沙盒](outputs/SANDBOX.md)和[工具恢复](outputs/RECOVERY.md)说明文件与网络权限、审批及外部调用结果未知时的处理。

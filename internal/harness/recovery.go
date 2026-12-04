@@ -28,7 +28,7 @@ func (a *Agent) recoverCalls(ctx context.Context, d *TaskStore, bindings map[str
 			return e
 		}
 		controlID := "recovery-" + signature([]any{d.State.ID, d.State.CurrentStep.Number, c.ID, c.Identity, c.Attempts})[:32]
-		if choice, e := d.DB.Control(controlID); e != nil && e != sql.ErrNoRows {
+		if choice, e := d.DB.ControlMetadata(controlID); e != nil && e != sql.ErrNoRows {
 			return e
 		} else if e == nil {
 			switch choice.Decision {

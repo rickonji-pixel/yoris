@@ -2,11 +2,14 @@
 
 Run against a disposable local MySQL 8 instance with a root Unix socket account.
 Only a newly generated qa_worker_* database is created, used, and removed.
+The processes share a durable volume: without COS, v6 does not support
+separate empty home directories. Cold-volume recovery has its own Go tests.
 """
 
 import argparse
 import concurrent.futures
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -148,6 +151,22 @@ def verify(binary, sock, directory, redis_url, expect_stream):
     def field(task, expression):
         return query(f"SELECT {expression} FROM tasks WHERE id='{task}'")
 
+    def session_records(task):
+        session_id = field(task, "session_id")
+        committed = int(query(f"SELECT committed_seq FROM sessions WHERE id='{session_id}'"))
+        digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+        log_path = directory / "shared-state" / "sessions" / digest / "active.jsonl"
+        rows = []
+        if log_path.exists():
+            for line in log_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if rec.get("seq", 0) <= committed:
+                    rows.append(rec)
+        return rows
+
     fixture = Fixture()
     db_version = query("SELECT VERSION()", False)
     query("CREATE DATABASE " + database, False)
@@ -193,7 +212,7 @@ def verify(binary, sock, directory, redis_url, expect_stream):
                 else {k: v for k, v in env.items() if not k.startswith("HARNESS_MODEL")}
             )
             proc = subprocess.Popen(
-                [str(binary), *args, "--home", str(directory / name), "--workspace", str(work)],
+                [str(binary), *args, "--home", str(directory / "shared-state"), "--workspace", str(work)],
                 env=process_env,
                 stdin=subprocess.DEVNULL,
                 stdout=output,
@@ -253,7 +272,11 @@ def verify(binary, sock, directory, redis_url, expect_stream):
             fixture.release_initial.set()
             wait_for("original worker sent durable tool receipt", lambda: len(fixture.receipts) == 1)
             wait_for("other worker becomes free", lambda: field(other, "status") == "completed")
-            assert query(f"SELECT COUNT(*) FROM entries WHERE task_id='{crash}' AND role='tool'") == "1"
+            assert sum(
+                1
+                for r in session_records(crash)
+                if r.get("task_id") == crash and r.get("message", {}).get("role") == "tool"
+            ) == 1
             assert field(crash, "reported_revision") != "0"
             remaining = float(
                 field(crash, "TIMESTAMPDIFF(MICROSECOND,UTC_TIMESTAMP(6),lease_until)/1000000")
@@ -296,13 +319,17 @@ def verify(binary, sock, directory, redis_url, expect_stream):
                 return status == "completed"
 
             wait_for("recovered task commits final reply", finished)
-            assert query(f"SELECT COUNT(*) FROM entries WHERE task_id='{crash}' AND role='tool'") == "1"
-            assert (
-                query(
-                    f"SELECT COUNT(*) FROM entries WHERE task_id='{crash}' AND content='Clock result recovered'"
-                )
-                == "1"
-            )
+            crash_records = [r for r in session_records(crash) if r.get("task_id") == crash]
+            crash_step = int(field(crash, "step"))
+            assert sum(1 for r in crash_records if r.get("message", {}).get("role") == "tool") == 1
+            assert sum(
+                1
+                for r in crash_records
+                if r.get("message", {}).get("role") == "assistant"
+                and r.get("step") == crash_step
+                and r.get("position", 0) == 0
+            ) == 1
+            assert field(crash, "final_answer_ref") != ""
             snapshot = api("/api/runs/" + crash)
             assert snapshot["done"] and snapshot["final"] == "Clock result recovered", snapshot
             assert api("/api/runs")["active_ids"] == []

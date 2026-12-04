@@ -1,127 +1,136 @@
-# 会话原文真源存储 v5
+# 会话原文真源存储 v6
 
-2026-11-30。本文描述本轮实际实现，优先于 DESIGN.md、CLOUD_AGENT_CONTEXT.md 中 v1–v4 的历史内容。本次只做存储和恢复，不实现召回检索。
+2026-12-04 更新。本文描述当前 v6 实际实现，优先于 `DESIGN.md`、`CLOUD_AGENT_CONTEXT.md` 中 v1–v5 的历史内容。本轮完成**顺序对话流走本地 WAL 切段 + 离散交接对象走内容寻址分桶**的分层重构，不实现召回检索。
 
-## 1. 最终分工
+## 0. 服务与对象关系
 
-**正文放文件及 COS；MySQL 只保留元信息、引用和执行控制。** 包括未归档热尾在内，对话、模型思考、工具参数/结果、摘要、任务笔记及冻结模型请求，都不再以正文写入 MySQL。
+`project → session → task → step → tool call`：项目约束工作区与历史访问范围；会话串起连续任务；一次用户请求启动一个任务，执行中的用户消息是当前任务的补充；每轮模型决策与工具执行是一个 step，一个 step 可有多个工具调用。没有独立的 `steps`/`tool_calls`/`entries` 全量日志表，步号与日志序号区间用于记录坐标及当前执行断点。
 
-逻辑上仍是两条数据：①只追加的完整会话历史；②压缩后供模型使用的当前上下文。为了让本地文件与数据库事务配合，物理上另有按 SHA-256 内容哈希命名的不可变正文文件。它们避免未提交记录混入可见历史，也让审批参数、模型配置等正文不必藏回数据库。
-
-| 位置 | 保存什么 | 作用 |
-|---|---|---|
-| `<home>/contents/<前两位哈希>/<哈希>` | 消息及辅助正文；写临时文件、刷盘、原子替换 | 数据库提交引用前，正文已经落盘；同盘重启可直接恢复 |
-| `<home>/session_<会话ID哈希>/active.jsonl` | 后台合并的未封存协议记录 | 已发布的历史段可从该文件裁去；不是唯一恢复依据 |
-| 同目录 `current.jsonl` | 当前上下文快照的本地缓存 | 覆盖替换缓存；有效性以数据库已发布指针和校验值为准 |
-| `<COS前缀>/sessions/<session>/logs/part_<起止序号>_<哈希>.jsonl` | 不可变的已封历史段 | 顺序恢复、按坐标读原文；原文压缩后仍保留 |
-| `<COS前缀>/sessions/<session>/snapshot/<代次>_<哈希>.jsonl` | 当前上下文快照 | MySQL 只指向最近发布的一份；切换后尝试删除前一份 |
-| `<COS前缀>/contents/<前两位哈希>/<哈希>` | 摘要、冻结请求、任务笔记、调用参数等依赖 | 冷机器按需取回；取回后校验并缓存本地 |
-
-`current.jsonl` 内是带版本号的快照记录，含当前消息列表，不是逐条消息追加的历史日志。其内容哈希和大小记录在数据库，读取时对照校验；先更新本地文件再切换数据库指针，因此发布竞争失败时，本地可能暂存尚未发布的候选快照，不能仅凭本地版本号判定它已生效。云端使用不可变对象名再切换数据库指针，防止旧 worker 的延迟上传覆盖新快照；不依赖 COS 开启版本控制。
+默认 `yoris start` 把 HTTP 接入与 worker 放在同一个进程，二者仍通过 MySQL 交接任务；工具执行器和沙盒独立。也可以拆成 `serve`、多个 `worker` 进程，空闲 worker 自行领取任务，不由接入指定某个 worker。
 
 ```mermaid
 flowchart LR
-  R["模型 / 工具返回"] --> L["正文先刷盘：contents"]
-  L --> D["MySQL 提交：坐标、哈希、执行状态"]
-  D --> B["后台读取已提交引用"]
-  B --> A["active.jsonl → 历史段 → COS"]
-  B --> C["辅助正文 + 当前快照 → COS"]
-  A --> P["校验后发布归档水位/快照指针"]
-  C --> P
+  U["客户端"] --> A["HTTP 接入：去重、提交、提醒、取消、审批"]
+  A --> D["MySQL 9 表：任务租约、会话水位/摘要/快照、控制状态"]
+  A --> O["COS objects：goal / steer / 审批正文"]
+  W["worker：领取、续租、执行循环"] <--> D
+  W <--> M["模型服务"]
+  W <--> E["工具执行器 / 沙盒 / MCP"]
+  W <--> L["本地 sessions WAL 与 objects 分桶"]
+  L --> B["后台归档（本机局部扫描）"]
+  B --> C["COS：历史段 logs/、当前快照 snapshot/、离散 objects/"]
+  B --> D
+  C --> W
 ```
 
-## 2. MySQL 保存哪些东西
+图中工作目录是工具产物，正文目录是运行时持久数据，两者生命周期不同。上下文恢复不会自动恢复沙盒进程或工作目录。
 
-共 13 张表，包括版本表；没有额外的 `steps` 或完整 `tool_calls` 日志表。
+## 1. 本地与云端文件分工
+
+**正文放文件及 COS；MySQL 只保留元信息、坐标水位与执行控制。** 不含对话、模型思考、工具参数/结果、摘要、任务笔记或冻结请求的正文列。
+
+物理文件明确拆成两类：
+1. **顺序对话流（WAL + 封段）**：普通用户/助手/工具消息按顺序追加到会话本地 `active.jsonl`，后台按阈值封段上传 COS 并落有界本地缓存 `sealed_<first>_<last>.jsonl`，不再把每条普通消息拆成独立哈希文件或逐条插数据库。
+2. **离散交接对象（内容寻址分桶）**：仅跨进程交接或随机读的不可变对象放入 `objects/<sha[:2]>/<sha>`（任务 `goal`、中途提醒 `steer`、审批/恢复正文、有副作用工具派发前冻结参数、大工具结果、任务笔记、摘要/记忆文本、恢复探针回执、最终答复及极少数合成消息如系统提示词/`RecoveryNotice`）。
+
+| 位置 | 保存什么 | 作用 |
+|---|---|---|
+| `<home>/sessions/<sha256(session_id)>/active.jsonl` | 未封存热尾 WAL（每行一条带 `seq` 的 JSONL） | worker 刷盘先于 MySQL 推进 `committed_seq`；按 `committed_seq` 截断脏尾与半行，同盘重启直接读回 |
+| 同目录 `sealed_<first>_<last>.jsonl` | 已封存历史段的本地有界缓存 | 离线同盘恢复与顺序回读优先命中本地并校验哈希；单会话默认上限 16 段 / 16 MiB 按最旧段优先自动淘汰 |
+| 同目录 `snapshot.json` | 最新当前上下文快照的单文件缓存 | 校验数据库中已发布快照的哈希与字节数，有效则直接复用 |
+| 同目录 `.lock` | 本机单会话文件互斥锁 | 保护 `active.jsonl` 追加、截断、封段裁剪与 `sealed_*.jsonl` 淘汰 |
+| `<home>/objects/<前两位哈希>/<哈希>` | 离散交接与大对象正文（原子写盘） | 审批参数、任务笔记、摘要、大工具结果等单件随机读与后台异步上传 |
+| `<COS前缀>/sessions/<session>/logs/part_<起止序号>_<哈希>.jsonl` | 不可变的已封存历史段 | 跨机顺序恢复、历史日志导出；压缩后仍完整保留 |
+| `<COS前缀>/sessions/<session>/snapshot/<代次>_<哈希>.jsonl` | 当前上下文快照 | MySQL `sessions` 只指向最新有效快照（`revision > 0`），切换后尝试删除被替换的旧对象 |
+| `<COS前缀>/objects/<前两位哈希>/<哈希>` | 离散对象云端副本 | 跨机领取、审批核对、冷恢复按需取回并校验哈希 |
+
+```mermaid
+flowchart LR
+  R["模型 / 工具返回"] --> W["追加并 fsync active.jsonl（离散大对象写 objects/）"]
+  W --> D["MySQL 提交：committed_seq / last_seq / checkpoint"]
+  D --> B["后台读 active.jsonl (archived_seq, committed_seq]"]
+  B --> S["封段上传 COS logs/ 并下载验哈希"]
+  S --> P["登记 session_segments，推进 sessions.archived_seq"]
+  P --> C["落本地 sealed_*.jsonl（超限淘汰）并裁剪 active.jsonl"]
+```
+
+## 2. MySQL v6 表结构（9 张表）
+
+相比 v5（13 张表），v6 **删除 `entries`、`model_attempts`、`context_views`、`session_snapshots` 4 张表**，保留 9 张表：
 
 | 表 | 每行及关键内容 | 何时写、谁读取 |
 |---|---|---|
-| `taskdb_schema` | 当前结构版本 5 | 启动校验；旧版本拒绝直接打开 |
-| `projects`、`sessions` | 项目/会话归属、标题、创建时间 | 接入创建；页面及权限范围读取 |
-| `tasks` | 任务归属、会话内顺序、输入哈希引用、状态/阶段、修订号、worker 租约、错误提示 | 接入入队；worker 领取、续租、提交进度；页面读状态 |
-| `task_submissions` | 请求编号、输入摘要、归属任务 | 接入去重；同请求重发不会产生第二个任务 |
-| `control_requests` | 审批/恢复/取消/提醒编号、绑定关系、决定、应用状态，详情正文的哈希引用 | 用户提交与执行前后更新；恢复时决定是否可继续 |
-| `entries` | `session_id + context_seq`、`task_id + step_no + position_no`、角色、消息哈希/大小、归档段位置、明确缺失标记 | 消息接纳时插入；归档、会话续接、按坐标读回；不含正文列 |
-| `context_views` | 每个 session 一行：摘要版本、覆盖序号、摘要与记忆正文哈希 | 压缩时覆盖；后续任务拼接上下文 |
-| `task_checkpoints` | 每 task 一份最新执行断点：消息引用、有无派发/完成、调用参数引用、预算等 | 每个持久化边界覆盖；接管依据；不含完整 messages 或工具正文 |
-| `model_attempts` | 请求用途、step、修订号、有序消息/配置引用 | 调模型前登记；复现精确请求 |
-| `objects` | 文件/辅助对象的哈希、大小、存放位置及归档状态 | 文件生成/冻结请求时登记；取正文与后台归档读取 |
-| `session_segments` | 会话内连续序号范围、COS 地址、哈希、大小 | 历史段校验成功后登记；定位历史原文 |
-| `session_snapshots` | 每会话最近发布的快照地址、所属 task、修订号、覆盖位置 | 快照校验后切换；跨机恢复读取 |
+| `taskdb_schema` | 当前结构版本 6 | 启动校验；拒绝直接打开 v1–v5 或遗留旧表，保护原库 |
+| `projects` | 项目归属、工作区路径、创建时间 | 接入创建；页面与访问范围校验读取 |
+| `sessions` | 会话基础信息 + 合并水位与视图：`committed_seq`、`archived_seq`、`summary_version`、`summary_covered_seq`、`summary_ref`、`memory_ref`、`snapshot_*` | 接入建会话；worker 推进 `committed_seq` 与摘要；后台推进 `archived_seq` 与快照指针 |
+| `tasks` | 任务归属、会话顺序、`goal_ref`、状态/阶段、修订号、租约 + 新增 `first_seq`、`last_seq`、`closed_step`、`gap_max_seq`、`final_answer_ref` | 接入入队；worker 领取/续租/提交进度；页面/历史直读最终答复 |
+| `task_submissions` | 请求编号、输入指纹、归属任务 | 接入去重；同请求重发返回原归属 |
+| `control_requests` | 审批/恢复/取消/提醒绑定、决定、应用状态、详情正文哈希 + 新增 `applied_seq` | 用户提交与执行前后更新；轮询与决定只读元信息不读正文；冷接管按 `applied_seq` 补回未封段提醒 |
+| `task_checkpoints` | 每 task 一份最新执行断点：日志区间 `SeqRanges`、离散消息引用、步号/调用状态与参数哈希、预算等 | 每个持久化边界覆盖；接管与恢复读取 |
+| `objects` | 离散对象的哈希、大小、归属与归档状态 `archived`（0 待传 / 1 已确认 / 2 确认丢失）；去除 `storage_key`，统一按 `objects/<sha[:2]>/<sha>` 寻址 | 离散对象登记；后台归档与跨任务领取门禁读取 |
+| `session_segments` | 会话连续序号范围 `[first_seq, last_seq]`、COS 路径、整段 SHA-256、字节数 | 历史段上传校验成功后登记；顺序回读与副作用闭合证据核对 |
 
-说明：`context_views.summary`/`memory_view` 的列名沿用旧名，但类型为 64 字符哈希；`task_checkpoints.payload` 是小型控制与引用 JSON，不是原始 state 全量正文。运行时在内存还原完整 State 后继续工作。`objects.archived` 分别表示待归档、已确认归档、已确认丢失。已经直接上传 COS 的大工具对象不需要再上传一次，不得阻塞后续任务领取。
+流式碎片继续用于界面推送（内存 / Redis），不逐片写入上述真源。真源只保存已接纳的完整协议消息。
 
-流式碎片继续用于界面推送，不逐片写进上述真源。真源保存已接纳的完整协议消息；工具参数组装完整后才审批及派发。诊断日志可由部署侧采集至 CLS，不能替代恢复控制记录。
+## 3. 写入、封段与跨机职责分离
 
-## 3. 一次任务按什么顺序执行
+1. **接入（只发布离散输入，不碰 WAL）。** `Submit`/`SubmitOrSteer` 先去重，再写本地 `objects/`（配置 COS 时同步上传并验哈希），随后短事务写 `tasks`/`control_requests`。**接入进程不写 `active.jsonl`、不推进 `sessions.committed_seq`**，因此独立 `serve` 节点无需与 worker 共享本地会话日志盘，排队中的 `reported_revision=0` 任务也不会劫持或覆盖快照。
+2. **领取与前序门禁。** 空闲 worker 短事务加锁领取并递增租约代次。配置 COS 时，后继任务在同会话前序任务满足 `prior.last_seq > sessions.archived_seq` 或仍有未归档离散 `objects`（`archived=0`）时暂不领取，状态中说明等待归档；一旦已有 `reported_revision > 0`（已开始执行的恢复任务）则跳过前序门禁直接可接管。
+3. **执行与检查点。** 模型返回或工具完成时，worker 先把新消息追加并 `fsync` 到本地 `active.jsonl`（若之前有崩溃脏尾 `seq > committed_seq` 或半行，会在写前自动截断），再在短事务内推进 `sessions.committed_seq`、更新 `tasks.first_seq/last_seq/closed_step/final_answer_ref`、`control_requests.applied_seq` 和 `task_checkpoints`。大工具结果 `writeObject` 仅先落本地 `objects/` 并标 `archived=0`，由后台异步上传，不阻塞 `CompleteCall`。
+4. **副作用派发。** 保持事务外冻结并上传准确调用参数至 COS `objects/`、短事务复核租约/取消/参数哈希后提交派发标记的顺序；上传期间不占任务行锁，续租和取消正常生效。
+5. **后台封段与快照发布。** 默认阈值 16 条 / 32 KiB / 600 秒，压缩与终态主动唤醒。定时扫描采用**本机局部扫描**：若本机无 `active.jsonl`（`HasActive == false`）且 `committed_seq > archived_seq`，跳过该会话不与其他持有该盘的 worker 互相争锁或触发无效读取。封段校验成功后写 `session_segments` 并推进 `archived_seq`，落本地 `sealed_*.jsonl` 并裁剪 `active.jsonl`。快照仅对 `reported_revision > 0` 的任务发布，`PublishSnapshot` 返回事务内实际被替换的旧快照用于精确清理。
+6. **控制路径不读正文。** `TaskMetadata`、`ControlMetadata`、`ControlsMetadata` 仅查 MySQL 元信息；worker 150ms 控制轮询、提交审批/恢复决定、取消、重入队、加载检查点与归档调度均不加载正文、不依赖 COS 可用。
 
-1. **接收。** 先查提交编号去重。新用户输入先写本地；配置 COS 时同步发布该输入，再在短事务内创建任务及引用。中途提醒仍归属当前 task，采用同样的输入发布规则，保证另一台 worker 能取到。同步接收失败则不确认入队。
-2. **领取。** 空闲 worker 通过 MySQL 事务领取并获得租约代次。新 task 在前序任务的原文与辅助正文尚未归档时暂不跨机器启动，状态中说明等待归档；避免冷 worker 漏掉上一轮。归档完成后自动可领取。
-3. **恢复/初始化。** 最新数据库检查点提供有序引用，先读取本地正文，缺少的再按引用读 COS 并验哈希。新任务继承会话当前摘要和其后原文，不把旧摘要覆盖之前的历史重新塞回模型。
-4. **模型返回。** 接纳完整消息，正文写本地并刷盘；同一数据库事务提交消息坐标、当前 step 和检查点修订号。事务失败后不可当作成功继续；多出的不可变文件尚未被引用，不产生已提交消息。
-5. **工具执行。** 审批先绑定当前 task、step、调用编号、准确参数及执行目标。可信无副作用调用不等待 COS；可能有副作用或语义未知的调用，真实派发前额外发布准确参数证据，再提交派发标记，之后才能发给执行器。结果返回后正文先落盘，再提交完成状态和回执引用。
-6. **后台归档。** 工作线程只发唤醒提示。后台按数据库已提交坐标读取正文、合并 active.jsonl、上传整行切分的历史段；校验成功再更新水位。快照发布前先上传其辅助依赖；失败保留本地数据，稍后重试。
-7. **压缩/暂停/结束。** 唤醒后台强制归档当前已提交范围，包含当前快照；正常循环不等待这次后台上传。服务正常退出会尝试有时限的收尾；强杀不保证传完。
+## 4. 压缩与原文配合
 
-默认封段条件为 16 条、32 KiB 或定期检查 600 秒；单条消息不会切半。压缩及任务终态会主动通知归档，不必等定时器。可用配置 `session_archive.max_entries/max_bytes/max_age_seconds` 调整。这些是触发尝试的阈值，不代表模型每 16 步必须暂停，也不是最大数据损失时间的保证；上传故障、排队或扫描积压都会延长未归档窗口。
+压缩只更新模型当前输入前缀，不删历史段。运行时在内存直接维护与 `State.Messages` 一一对应的 `MessageSeqs` 切片，计算摘要切点时直接读取被压缩前缀最后一条消息的 `seq`（O(1)，不再做 SQL `OFFSET` 查询），因此即使经历冷机丢尾并插入合成 `RecoveryNotice`，切点序号依然准确、不会错位或触发压缩失败。
 
-## 4. 压缩与原文怎样配合
+摘要覆盖到 `summary_covered_seq` 并连同 `summary_ref`、`memory_ref` 写入 `sessions`。后续任务通过 `SessionTail` 拼接固定提示 + 当前摘要 + 覆盖边界之后的新原文；`SessionTail` 仅在所有符合条件的前序任务均已终态且无未提交尾时复用快照加速，并按 `[first_seq, last_seq]` 还原任务归属。
 
-压缩只改变模型的当前输入，不删除历史段。摘要保留目标、关键结论、未完事项、文件引用和必要的近期完整工具组。数据库记录其覆盖到的会话全局 `context_seq`，所以跨多个 task 仍能定位。
-
-例如原文序号 1–120，摘要覆盖到 90：下一次模型输入为固定提示 + 当前摘要/任务信息 + 原文 91–120 + 新消息。再次压缩覆盖到 110 时，替换当前摘要引用及当前快照；1–110 的原始记录仍在 COS，可按已有坐标读取。本轮不提供关键词或语义搜索，也不向模型暴露已停用的 `history_search`。
-
-摘要生成后的任务笔记更新、冻结请求等辅助正文仍使用不可变哈希引用，旧模型请求不会因后来覆盖摘要而变样。数据库和文件都有版本/校验保护，旧 worker 不能提交新租约下的进度。
-
-## 5. 故障恢复的实际边界
+## 5. 故障恢复边界
 
 | 故障 | 处理 |
 |---|---|
-| worker 进程退出，原持久目录仍可访问 | 新持有者按最新数据库检查点和本地正文恢复；已提交状态不依赖后台归档已完成 |
-| Pod 重建，原持久卷可重新挂载 | 挂回原卷后走同盘恢复；保证执行接管者确实能访问该卷 |
-| 原卷永久丢失，只有普通未归档尾 | 读取已发布快照，补回其后的已封历史段；保留完整工具调用/回执组；明确登记缺口并告知模型，再从新 step 继续，不冒充原文齐全 |
-| 原卷丢失且缺少有副作用操作的完整证据 | 保留数据库派发/完成状态，暂停任务；恢复原卷后重试。原卷永久丢失时先核对外部结果并终止该任务，不能自动重做；目前没有“确认后直接续跑缺证据任务”的完整交互 |
-| 已发布对象缺失、哈希损坏或 COS 访问故障 | 快照只是加速层，仍可从完整原文重建；必需正文不可读时明确报错，不能当作允许丢失的普通热尾。领取时输入原件缺失/损坏/无权限会暂停；临时读取故障回队列，5 秒后再试 |
-| 前序任务已结束，但归档未完成即永久丢盘 | 后继任务保持等待并显示原因；需恢复原卷，或取消后继任务、新建会话。当前未实现人工确认前序历史缺口后原会话继续的操作 |
+| worker 进程退出，原持久目录仍可访问 | 新持有者按最新 `task_checkpoints`、本地 `sealed_*.jsonl` 与 `active.jsonl` 恢复；脏尾按 `committed_seq` 自动裁净，离线不依赖 COS |
+| 原卷永久丢失，仅缺失未封存普通对话热尾 | 读最新已发布快照（不覆写数据库中更新的执行状态），补回快照后已封存段与 `control_requests.applied_seq` 对应的未封段提醒（COS `objects/` 可读）；本地补齐连续 `active.jsonl`（缺失行写 `missing: true` 占位）并登记 `tasks.gap_max_seq`；保留 COS 中已归档且仍有效的会话摘要，向模型附 `RecoveryNotice` 后从新 step 继续 |
+| 原卷丢失且缺少有副作用调用的完整证据 | `HasClosedStepEvidence` 检查已封存 `session_segments` 覆盖范围；仍缺证据、存在未知结果或绑定了未完成审批/恢复的调用直接暂停任务，等待恢复原卷或人工核对后终止，绝不自动重做 |
+| 已发布对象缺失、哈希损坏或 COS 故障 | 快照损坏时回退原始历史段重建；必需正文损坏/缺失返回明确错误，不归入普通丢尾；控制路径（取消/审批提交/状态查询）仍可在 COS 故障时工作 |
 
-新节点拿到的是数据库最新执行状态，COS 快照只供恢复上下文，绝不把旧快照的调用状态覆盖回数据库。已完成的调用不因上下文回退变成未执行。审批决定同样以数据库为准；原参数可得时沿用既有审批/恢复判定，外部 MCP 的不确定执行仍走原核对与人工处理流程。
+## 6. 部署与当前边界
 
-这里的“同盘恢复”指已完成本地持久化并提交的记录；崩溃瞬间尚未接纳的模型流式碎片不在保证范围。沙盒文件和执行进程与上下文存储是两套生命周期，需要保留原执行环境或显式恢复，COS 上下文快照不会自动恢复整个沙盒。
+- 生产将 `<home>` 挂到 PVC；接入与 worker 配置同一 MySQL、COS bucket/region/prefix（专用前缀）。无 COS 的 MySQL 本地模式仅适用于共享持久目录，不用于跨机部署。
+- v6 仅支持新库初始化，明确拒绝打开 v1–v5 旧库（保护原数据），不提供离线迁移工具。
+- 本地已封存段缓存 `sealed_*.jsonl` 已实现单会话容量/数量最旧段优先自动淘汰；离散 `objects/` 本地缓存淘汰与失败上传孤儿对象的全局 GC 尚未实现。
+- 历史原文关键词/语义检索仍未实现；沙盒进程与工作目录仍独立于上下文存储生命周期。
 
-## 6. 部署及尚未覆盖的部分
+## 7. 代码入口与验收
 
-- 生产将 `<home>` 挂到 Kubernetes PVC（持久卷声明）对应的存储。`emptyDir` 只跟随原 Pod，不承担 Pod 重建后的保留。独立云盘可能限制跨节点同时挂载，PVC 不等于所有 worker 自动共享同一磁盘；接管需重挂原卷，或按本方案从 COS 恢复。
-- 接入和 worker 配置同一 MySQL、COS bucket/region/prefix。COS 前缀为本服务专用，不能与其它系统共用数据目录。没有 COS 的 MySQL 本地模式只适合进程共享持久目录，不能当作跨机部署。
-- v5 只支持新建 v5 数据库。v1–v4 会在改动原库前明确拒绝，保留旧数据；尚未提供离线迁移工具。开发验证使用独立测试库，没有清空用户库。
-- 当前会裁剪已封存的 active.jsonl，并在新快照发布后清理前一快照；**尚未实现 contents 本地缓存的自动淘汰，也未实现失败上传孤儿对象的全量回收。** 因此本轮不是完整的磁盘容量治理方案。
-- 每条消息仍有少量数据库元信息，每次检查点需维护引用。本文不宣称已完成海量用户的容量或性能压测。
-
-## 7. 验收与代码入口
-
-2026-11-30 本轮在 Windows 上使用隔离 MySQL 8.4.11 验证，六个有测试的存储/上下文包共 52 个测试及子用例通过，两个支持包无测试。Linux/amd64 的全仓构建、harness 测试程序交叉编译、全仓 `go vet` 通过。未在本轮运行完整 Linux 沙盒及真实模型端到端测试，也未连接生产 COS；对象存储使用受控模拟，另验证真实 COS SDK 对 404/401/403 的识别。
-
-关键实测：
-
-- 经过接收、提醒、模型请求、压缩、工具调用和审批后，扫描数据库所有文本/JSON/二进制列，找不到合成正文标记；含约 50 KB 的工具参数。审批正文可精确回读。
-- 原持久目录重开后，恢复消息一致；新目录接管时保留旧快照之后已封存的完整工具组，只对未归档尾记录缺口。纯只读的 pending→inflight→done 流程同步 COS PUT 增量为 0。
-- 潜在退款仍保持已派发状态并暂停，不因缺少上下文重新执行。缺失已发布正文不进入普通丢尾分支。
-- 后继任务在前序原文/辅助正文归档前不可领取，归档完成后冷节点可领取并继承历史。已经直接上传 COS 的大文件不阻塞；等待原因可见，领取后清除。
-- 已发布输入的缺失、无权限、损坏、临时网络故障四种分支分别验证暂停或退避，并验证恢复对象后可重新领取。
+**2026-12-04 v6 实际验收。** 在 macOS 隔离临时 MySQL 8.4.11（Unix socket）及空服务配置下完成：
+- `go vet ./...`（`.work/v6-vet.log`）与 `go build -o .work/yoris-v6 ./cmd/harness` 通过。
+- 全仓 `go test -race -p 1 -count=1 ./...` 全部 13 个有测试包通过（0 失败、0 数据竞态，日志 `.work/v6-full-tests.log`），覆盖 9 表建库与 v1–v5 拒绝、库内零正文扫描、`active.jsonl` 脏尾截断、`sealed_*.jsonl` 离线复用与最旧段优先淘汰、排队任务冷接管保留已归档摘要、冷丢尾 + `RecoveryNotice` 后正常触发会话压缩、大工具对象本地落盘异步上传、控制路径零正文/零 COS 依赖及副作用防重。
+- 双 worker 进程冒烟（`scripts/mysql_workers_smoke.py`，日志 `.work/v6-workers.log`）通过：`alpha`/`beta` 并发领取，强杀 `alpha` 后 `beta` 5.92 秒接管，租约代次 1→2，复用原工具回执，本地 `active.jsonl` 校验工具回执与最终回复各 1 条、`final_answer_ref` 落库，两任务完成（共享持久目录、未启用 Redis）。
+- 未调用真实模型/COS，未重启既有服务，源码未提交。
 
 | 阅读入口 | 内容 |
 |---|---|
-| `internal/taskdb/input_content.go`、`projects.go`、`queue.go` | 输入/审批正文外置、去重、任务领取与租约 |
-| `internal/taskdb/runtime_mysql.go`、`context_refs.go` | 正文先写文件，数据库提交引用、执行状态、模型输入 |
-| `internal/sessionarchive/` | 内容哈希文件、JSONL、完整性校验、原子替换与封段 |
-| `internal/sessionpersist/archive.go`、`takeover.go` | 后台归档、快照发布、冷机恢复与允许丢尾 |
-| `internal/harness/checkpoint.go`、`recovery.go` | 与执行循环、审批、工具恢复的对接 |
+| `internal/sessionarchive/local.go`、`archive.go`、`content.go` | `active.jsonl` 脏尾截断与封段裁剪、`sealed_*.jsonl` 有界 LRU 缓存、`snapshot.json`、`objects/<sha[:2]>/<sha>` 离散对象 |
+| `internal/taskdb/schema.go`、`migration_mysql.go` | v6 9 表 DDL 与 v1–v5 拒绝校验 |
+| `internal/taskdb/runtime_mysql.go`、`context_refs.go`、`archive_reader.go` | WAL 先刷盘后推进 `committed_seq`、`SeqRanges` 精简检查点、`sessionLogReader` 统一回读 |
+| `internal/taskdb/session_archive.go`、`session_context.go`、`session_recovery.go` | 段/快照发布、精确旧快照返回、`SessionTail`、`UnsealedConsumedSteering`、`HasClosedStepEvidence` |
+| `internal/taskdb/db.go`、`queue.go`、`queue_ready.go`、`external_content.go` | `ControlMetadata`/`ControlsMetadata`、`ClaimNext` 前序门禁、`RestoreSessionView` 摘要保留 |
+| `internal/sessionpersist/archive.go`、`takeover.go` | 直接从 `active.jsonl` 封段、本机局部定时扫描、冷接管连续占位与副作用暂停 |
+| `internal/harness/checkpoint.go`、`session_compaction.go`、`task_objects.go`、`agent.go` | 运行时 `MessageSeqs` O(1) 压缩切点、大对象异步上传、控制轮询脱正文 |
 
-复验时 `TASKDB_TEST_MYSQL_DSN` 与 `TASKDB_MIGRATION_TEST_MYSQL_DSN` 必须指向专用测试实例/库，后者需要创建和删除隔离测试库的权限。
+复验命令（使用专用临时 MySQL 实例及空配置，避免读写真实凭据或旧库）：
 
 ```sh
-go test -p 1 -count=1 ./internal/taskdb ./internal/sessionpersist ./internal/sessionarchive ./internal/archive ./internal/taskstate ./internal/contextmgr
-go build ./...
-go vet ./...
-```
+TMPDIR="$PWD/.work/tmp" \
+HARNESS_CONFIG=/tmp/empty.json \
+TASKDB_TEST_MYSQL_DSN='root@unix(<mysql.sock>)/<test_db>?parseTime=true' \
+TASKDB_MIGRATION_TEST_MYSQL_DSN='root@unix(<mysql.sock>)/<mig_db>?parseTime=true' \
+go test -race -p 1 -count=1 ./...
 
-完整 harness 仍依赖 Linux/Unix 进程与沙盒接口；Windows 上可运行存储包测试及交叉编译，但不能把交叉编译称为完整 Linux 端到端实测。
+go vet ./...
+go build -o .work/yoris-v6 ./cmd/harness
+python3 scripts/mysql_workers_smoke.py --mysql-socket <mysql.sock> --harness .work/yoris-v6
+```

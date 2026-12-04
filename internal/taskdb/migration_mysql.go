@@ -11,7 +11,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 )
 
-const mysqlSchemaVersion = 5
+const mysqlSchemaVersion = 6
 
 func mysqlVersion(ctx context.Context, conn *sql.Conn) (int, error) {
 	var version int
@@ -27,6 +27,12 @@ func mysqlVersion(ctx context.Context, conn *sql.Conn) (int, error) {
 		return 0, fmt.Errorf("unsupported MySQL task schema version %d", version)
 	}
 	return version, nil
+}
+
+func hasTable(ctx context.Context, conn *sql.Conn, table string) (bool, error) {
+	var n int
+	err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?", table).Scan(&n)
+	return n != 0, err
 }
 
 func initMySQL(db *sql.DB) error {
@@ -53,34 +59,34 @@ func initMySQL(db *sql.DB) error {
 		return err
 	}
 	if version != 0 {
-		return fmt.Errorf("MySQL v%d keeps message bodies in SQL; offline externalization required before v5; source data has not been modified", version)
+		return fmt.Errorf("MySQL v%d uses an older schema; offline migration required before v6; source data has not been modified", version)
 	}
-	// A previous installation may have left tables without a published version.
-	// Refuse old shapes before running any v5 DDL.
-	for _, v := range [][2]string{{"entries", "content"}, {"objects", "body"}, {"model_attempts", "request_body"}, {"tasks", "archive_status"}} {
+	// Refuse legacy unversioned tables from interrupted v1-v5 installs before running v6 DDL.
+	for _, table := range []string{"entries", "model_attempts", "context_views", "session_snapshots"} {
+		existing, e := hasTable(ctx, conn, table)
+		if e != nil {
+			return e
+		}
+		if existing {
+			return fmt.Errorf("legacy unversioned MySQL data (%s) requires offline migration before v6", table)
+		}
+	}
+	for _, v := range [][2]string{{"objects", "body"}, {"objects", "storage_key"}, {"tasks", "archive_status"}} {
 		existing, e := hasColumn(ctx, conn, v[0], v[1])
 		if e != nil {
 			return e
 		}
 		if existing {
-			return fmt.Errorf("legacy unversioned MySQL data requires offline migration")
+			return fmt.Errorf("legacy unversioned MySQL data requires offline migration before v6")
 		}
 	}
-	if version == 0 {
-		for _, stmt := range mysqlTables {
-			if _, err = conn.ExecContext(ctx, stmt+" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"); err != nil {
-				return err
-			}
-		}
-		if _, err = conn.ExecContext(ctx, "INSERT INTO projects(id,title,created_at) VALUES(?,?,?) ON DUPLICATE KEY UPDATE id=id", DefaultProjectID, defaultProjectTitle, now()); err != nil {
-			return err
-		}
-		if err = installRuntimeSchema(ctx, conn); err != nil {
+	for _, stmt := range mysqlTables {
+		if _, err = conn.ExecContext(ctx, stmt+" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"); err != nil {
 			return err
 		}
 	}
-	if err = migrateSessionArchive(ctx, conn); err != nil {
-		return fmt.Errorf("install session archive: %w", err)
+	if _, err = conn.ExecContext(ctx, "INSERT INTO projects(id,title,created_at) VALUES(?,?,?) ON DUPLICATE KEY UPDATE id=id", DefaultProjectID, defaultProjectTitle, now()); err != nil {
+		return err
 	}
 	_, err = conn.ExecContext(ctx, "INSERT INTO taskdb_schema(id,version) VALUES(1,?) ON DUPLICATE KEY UPDATE version=?", mysqlSchemaVersion, mysqlSchemaVersion)
 	return err

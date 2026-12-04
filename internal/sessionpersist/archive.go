@@ -1,8 +1,10 @@
-// Package sessionpersist materializes the committed journal and current model context.
+// Package sessionpersist seals local active.jsonl WAL segments to COS,
+// uploads discrete dependency objects, and publishes replaceable snapshots.
 package sessionpersist
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,8 +20,6 @@ import (
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
-// A snapshot accelerates reconstruction of model input. SQL still owns the
-// unfinished call batch, user decisions, execution environment and lease.
 type sessionSnapshot = taskdb.SnapshotView
 
 type Archiver struct {
@@ -29,11 +29,16 @@ type Archiver struct {
 }
 
 func New(db *taskdb.DB, home, prefix string, cloud archive.Store, limits serviceconfig.SessionArchiveConfig) *Archiver {
-	return &Archiver{db: db, files: &sessionarchive.Files{Root: home, Prefix: prefix, Store: cloud}, limits: limits.WithDefaults()}
+	return &Archiver{
+		db:     db,
+		files:  &sessionarchive.Files{Root: home, Prefix: prefix, Store: cloud},
+		limits: limits.WithDefaults(),
+	}
 }
 
-// Capture a fixed cut for a forced flush. New submissions and new compactions
-// may continue during upload; they get another notification, or a sweep.
+// Flush seals committed records from local active.jsonl into immutable COS
+// segments, uploads pending discrete objects, and (on force) publishes the
+// current context snapshot for the newest started task.
 func (a *Archiver) Flush(ctx context.Context, session string, force bool) error {
 	if force {
 		current, err := a.db.ArchiveUpToDate(ctx, session)
@@ -44,36 +49,64 @@ func (a *Archiver) Flush(ctx context.Context, session string, force bool) error 
 			return a.publishDependencies(ctx, session)
 		}
 	}
-	head, err := a.db.ArchiveHead(ctx, session)
+	wm, err := a.db.SessionWatermarks(ctx, session)
 	if err != nil {
 		return err
 	}
+	head := wm.ArchivedSeq
+	target := wm.CommittedSeq
+
 	var state taskstate.State
-	var ord, through int64
+	var ord int64
+	hasView := false
 	if force {
+		var through int64
 		state, ord, through, err = a.db.ArchiveView(ctx, session)
-		if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			// Session has no started (reported_revision > 0) task yet.
+			hasView = false
+		} else if err != nil {
 			return err
+		} else {
+			hasView = true
+			target = through
 		}
 	}
-	for !force || head < through {
+
+	for head < target {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		limit := min(a.limits.MaxEntries, 4096)
-		if force {
-			limit = int(min(int64(limit), through-head))
-		}
-		page, err := a.db.ArchiveEntries(ctx, session, head, limit)
+		active, err := a.files.ReadActive(session, target)
 		if err != nil {
 			return err
 		}
-		if len(page) == 0 {
-			break
+		var pending []sessionarchive.Record
+		for _, r := range active {
+			if r.Seq > head && r.Seq <= target {
+				pending = append(pending, r)
+			}
 		}
-		size, seal := 0, len(page) == limit
+		if len(pending) == 0 || pending[0].Seq != head+1 {
+			if wm2, werr := a.db.SessionWatermarks(ctx, session); werr == nil && wm2.ArchivedSeq > head {
+				head = wm2.ArchivedSeq
+				continue
+			}
+			if len(pending) == 0 {
+				return fmt.Errorf("%w: local active log missing records %d..%d for session %s",
+					sessionarchive.ErrContentUnavailable, head+1, target, session)
+			}
+			return taskdb.ErrConflict
+		}
+
+		maxEntries := min(a.limits.MaxEntries, 4096)
+		if len(pending) > maxEntries {
+			pending = pending[:maxEntries]
+		}
+		seal := len(pending) == maxEntries
 		byteLimit := min(a.limits.MaxBytes, taskstate.MaxBytes)
-		for i, r := range page {
+		size := 0
+		for i, r := range pending {
 			b, err := json.Marshal(r)
 			if err != nil {
 				return err
@@ -83,53 +116,48 @@ func (a *Archiver) Flush(ctx context.Context, session string, force bool) error 
 				return fmt.Errorf("session record %d exceeds archive object limit", r.Seq)
 			}
 			if i > 0 && size+lineBytes > byteLimit {
-				page, seal = page[:i], true
+				pending, seal = pending[:i], true
 				break
 			}
 			size += lineBytes
 			if size >= byteLimit {
-				page = page[:i+1]
+				pending = pending[:i+1]
 				seal = true
 				break
-			}
-		}
-		// Pages come from the durable hot tail, including commits by a previous
-		// machine. A damaged local staging file can be rebuilt from this page.
-		if err = a.files.Append(session, page); err != nil {
-			if err = a.files.ResetLocal(session, page); err != nil {
-				return err
 			}
 		}
 		if !force && !seal {
 			return nil
 		}
-		obj, err := a.files.PutSegment(ctx, session, page)
+		obj, raw, err := a.files.PutSegment(ctx, session, pending)
 		if err != nil {
 			return err
 		}
 		if err = a.db.PublishSegment(ctx, session, obj); err != nil {
 			return err
 		}
-		if err = a.files.Trim(session, obj.Last); err != nil {
+		if err = a.files.CommitSealedSegment(session, obj, raw); err != nil {
 			return err
 		}
 		head = obj.Last
 	}
+
 	if !force {
 		return nil
 	}
-	if head < through {
-		return fmt.Errorf("archive has only reached %d of %d", head, through)
+	if head < target {
+		return fmt.Errorf("archive has only reached %d of %d", head, target)
 	}
 	if err := a.publishDependencies(ctx, session); err != nil {
 		return err
 	}
-	return a.publishCurrent(ctx, session, state, ord, through)
+	if !hasView {
+		return nil
+	}
+	return a.publishCurrent(ctx, session, state, ord, target)
 }
 
 func (a *Archiver) publishDependencies(ctx context.Context, session string) error {
-	// Publish non-journal dependencies (e.g. frozen input and summary) before
-	// making a snapshot that references them visible to a different machine.
 	for {
 		hashes, err := a.db.PendingContent(ctx, session, 128)
 		if err != nil {
@@ -148,6 +176,9 @@ func (a *Archiver) publishDependencies(ctx context.Context, session string) erro
 }
 
 func (a *Archiver) publishCurrent(ctx context.Context, session string, s taskstate.State, ord, through int64) error {
+	if s.Revision <= 0 {
+		return nil
+	}
 	prev, err := a.db.ArchiveSnapshot(ctx, session)
 	if err != nil {
 		return err
@@ -158,8 +189,25 @@ func (a *Archiver) publishCurrent(ctx context.Context, session string, s tasksta
 	if ord <= 0 || ord > math.MaxInt32 || s.Revision < 0 || s.Revision > math.MaxUint32 {
 		return fmt.Errorf("session snapshot generation overflow")
 	}
-	view := sessionSnapshot{Session: session, Task: s.ID, Revision: s.Revision, Through: through, Messages: s.Messages,
-		CompletedSteps: s.CompletedSteps, PriorMessages: s.PriorMessages, Context: s.Context, Memory: s.Memory, Objects: s.Objects, History: s.History}
+	nextStepSeq := through + 1
+	if p := s.CurrentStep; p != nil && p.Phase == "tools" && p.AssistantIndex >= 0 && p.AssistantIndex < len(s.MessageSeqs) && s.MessageSeqs[p.AssistantIndex] > 0 {
+		nextStepSeq = s.MessageSeqs[p.AssistantIndex]
+	}
+	view := sessionSnapshot{
+		Session:        session,
+		Task:           s.ID,
+		Revision:       s.Revision,
+		Through:        through,
+		NextStepSeq:    nextStepSeq,
+		Messages:       s.Messages,
+		MessageSeqs:    s.MessageSeqs,
+		CompletedSteps: s.CompletedSteps,
+		PriorMessages:  s.PriorMessages,
+		Context:        s.Context,
+		Memory:         s.Memory,
+		Objects:        s.Objects,
+		History:        s.History,
+	}
 	if s.Context != nil {
 		view.Covered, view.SummaryVersion = s.Context.CoveredThroughSeq, s.Context.SessionVersion
 	}
@@ -171,18 +219,25 @@ func (a *Archiver) publishCurrent(ctx context.Context, session string, s tasksta
 	if err != nil {
 		return err
 	}
-	if err := a.db.PublishSnapshot(ctx, session, taskdb.SnapshotRef{TaskID: s.ID, TaskSeq: ord, Revision: s.Revision, Through: through, Object: object}); err != nil {
+	replaced, err := a.db.PublishSnapshot(ctx, session, taskdb.SnapshotRef{
+		TaskID:   s.ID,
+		TaskSeq:  ord,
+		Revision: s.Revision,
+		Through:  through,
+		Object:   object,
+	})
+	if err != nil {
 		return err
 	}
-	if err := a.files.DeleteReplacedSnapshot(ctx, session, prev.Object, object); err != nil {
-		slog.Warn("published snapshot; could not remove old object", "session", session, "key", prev.Object.Key, "error", err)
+	if err := a.files.DeleteReplacedSnapshot(ctx, session, replaced.Object, object); err != nil {
+		slog.Warn("published snapshot; could not remove old object", "session", session, "key", replaced.Object.Key, "error", err)
 	}
 	return nil
 }
 
 func LoadCheckpoint(home, prefix, id string, db *taskdb.DB, cloud archive.Store) (taskstate.State, error) {
 	if cloud != nil {
-		row, err := db.Task(id)
+		row, err := db.TaskMetadata(id)
 		if err != nil {
 			return taskstate.State{}, err
 		}
@@ -192,7 +247,7 @@ func LoadCheckpoint(home, prefix, id string, db *taskdb.DB, cloud archive.Store)
 			data, e := files.ReadSnapshot(context.Background(), row.SessionID, ref.Object)
 			var snap sessionSnapshot
 			if e == nil && json.Unmarshal(data, &snap) == nil && snap.Task == id && snap.Session == row.SessionID && snap.Revision == ref.Revision && snap.Through == ref.Through {
-				if state, e := db.RuntimeCheckpointFromPreviousMessages(id, ref.Revision, snap.Messages); e == nil {
+				if state, e := db.RuntimeCheckpointFromPreviousMessages(id, ref.Revision, snap.Messages, snap.MessageSeqs); e == nil {
 					return state, nil
 				}
 			}
@@ -201,8 +256,9 @@ func LoadCheckpoint(home, prefix, id string, db *taskdb.DB, cloud archive.Store)
 	return db.RuntimeCheckpoint(id)
 }
 
-// Wakeups are hints. SQL retains every unarchived entry even if this process
-// exits before processing a hint. All worker processes may sweep that backlog.
+// Wakeups are hints. SQL retains watermarks even if this process exits before
+// processing a hint. Each worker sweeps locally present pending sessions without
+// blocking other hosts that own different local disks.
 type Loop struct {
 	mu      sync.Mutex
 	pending map[string]bool
@@ -249,26 +305,31 @@ func Start(ctx context.Context, a *Archiver, onlySession string) (*Loop, func())
 				}
 			}
 		}
-		scan := func(scanCtx context.Context) error {
+		poll := func() {
 			after := ""
-			for scanCtx.Err() == nil {
-				ids, e := a.db.ArchivePending(scanCtx, after, 32)
+			for ctx.Err() == nil {
+				ids, e := a.db.ArchivePending(ctx, after, 32)
 				if e != nil {
-					return e
+					if ctx.Err() == nil {
+						slog.Warn("scan pending session archives", "error", e)
+					}
+					return
 				}
 				for _, id := range ids {
-					flush(scanCtx, id, true)
 					after = id
+					wm, err := a.db.SessionWatermarks(ctx, id)
+					if err != nil {
+						continue
+					}
+					// Avoid pointless COS 404 storms when another host holds this session's local WAL.
+					if wm.CommittedSeq > wm.ArchivedSeq && !a.files.HasActive(id) {
+						continue
+					}
+					flush(ctx, id, true)
 				}
 				if len(ids) < 32 {
-					return nil
+					return
 				}
-			}
-			return scanCtx.Err()
-		}
-		poll := func() {
-			if _, err := a.db.WithArchiveScanLock(ctx, scan); err != nil && ctx.Err() == nil {
-				slog.Warn("scan pending session archives", "error", err)
 			}
 		}
 		if onlySession == "" {
@@ -294,8 +355,6 @@ func Start(ctx context.Context, a *Archiver, onlySession string) (*Loop, func())
 	return l, func() {
 		cancelRun()
 		<-done
-		// Slot shutdown can commit its final pause after the worker's parent
-		// context was cancelled. Give those accepted commits one bounded drain.
 		pending := l.take()
 		if onlySession != "" {
 			pending[onlySession] = true

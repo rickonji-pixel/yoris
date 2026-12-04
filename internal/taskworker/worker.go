@@ -94,7 +94,7 @@ func execute(parent context.Context, db *taskdb.DB, c Config, l taskdb.Lease) {
 		t := time.NewTicker(150 * time.Millisecond)
 		defer t.Stop()
 		for {
-			control, err := db.Control(req.RequestID)
+			control, err := db.ControlMetadata(req.RequestID)
 			if err == nil && control.TaskID == l.TaskID && control.Decision != "" {
 				return control.Decision == "approve"
 			}

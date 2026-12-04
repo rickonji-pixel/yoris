@@ -1,5 +1,6 @@
-// Package sessionarchive stores sealed protocol records and replaceable model
-// context snapshots. Publication of their immutable references belongs to SQL.
+// Package sessionarchive stores append-only session logs, sealed immutable
+// segments, replaceable context snapshots, and discrete content-addressed
+// objects. SQL owns committed/archived watermarks and segment/snapshot pointers.
 package sessionarchive
 
 import (
@@ -16,12 +17,12 @@ import (
 )
 
 type Record struct {
-	Seq        int64             `json:"seq"`
-	TaskID     string            `json:"task_id"`
-	Step       int               `json:"step"`
-	Position   int               `json:"position"`
-	Message    taskstate.Message `json:"message"`
-	MissingSHA string            `json:"missing_sha256,omitempty"`
+	Seq      int64             `json:"seq"`
+	TaskID   string            `json:"task_id"`
+	Step     int               `json:"step"`
+	Position int               `json:"position"`
+	Message  taskstate.Message `json:"message"`
+	Missing  bool              `json:"missing,omitempty"`
 }
 
 type Object struct {
@@ -31,8 +32,10 @@ type Object struct {
 }
 
 type Files struct {
-	Root, Prefix string
-	Store        interface {
+	Root, Prefix     string
+	MaxLocalSegments int
+	MaxLocalBytes    int64
+	Store            interface {
 		Put(context.Context, string, []byte) error
 		Get(context.Context, string) ([]byte, error)
 	}
@@ -42,8 +45,8 @@ func validateRecord(r Record, prior int64) error {
 	if r.Seq < 1 || (prior > 0 && r.Seq-1 != prior) || !taskstate.ValidID.MatchString(r.TaskID) || r.Step < 0 {
 		return fmt.Errorf("invalid session record at sequence %d after %d", r.Seq, prior)
 	}
-	if r.MissingSHA != "" {
-		if !taskstate.ObjectID.MatchString(r.MissingSHA) || !reflect.DeepEqual(r.Message, taskstate.Message{}) {
+	if r.Missing {
+		if !reflect.DeepEqual(r.Message, taskstate.Message{}) {
 			return fmt.Errorf("invalid missing-body marker at sequence %d", r.Seq)
 		}
 	} else if r.Message.Role == "" {
@@ -52,7 +55,7 @@ func validateRecord(r Record, prior int64) error {
 	return nil
 }
 
-func encodeRecords(records []Record) ([]byte, error) {
+func EncodeRecords(records []Record) ([]byte, error) {
 	var buf bytes.Buffer
 	var prior int64
 	enc := json.NewEncoder(&buf)
@@ -73,7 +76,7 @@ func encodeRecords(records []Record) ([]byte, error) {
 
 func (f *Files) objectKey(session string, first, last int64, hash string) (string, error) {
 	base := strings.Trim(f.Prefix, "/")
-	if f.Store == nil || base == "" || path.Clean(base) != base || strings.HasPrefix(base, "../") || base == ".." || !taskstate.ValidID.MatchString(session) || !taskstate.ObjectID.MatchString(hash) || last < 1 || first < 0 || first > last {
+	if base == "" || path.Clean(base) != base || strings.HasPrefix(base, "../") || base == ".." || !taskstate.ValidID.MatchString(session) || !taskstate.ObjectID.MatchString(hash) || last < 1 || first < 0 || first > last {
 		return "", errors.New("invalid session archive address")
 	}
 	base = path.Join(base, "sessions", session)
@@ -84,6 +87,9 @@ func (f *Files) objectKey(session string, first, last int64, hash string) (strin
 }
 
 func (f *Files) get(ctx context.Context, session string, ref Object) ([]byte, error) {
+	if f.Store == nil {
+		return nil, errors.New("session archive has no remote object store")
+	}
 	key, err := f.objectKey(session, ref.First, ref.Last, ref.Hash)
 	if err != nil || key != ref.Key || ref.Bytes < 1 || ref.Bytes > taskstate.MaxBytes {
 		return nil, errors.New("invalid session archive reference")
@@ -99,6 +105,9 @@ func (f *Files) get(ctx context.Context, session string, ref Object) ([]byte, er
 }
 
 func (f *Files) put(ctx context.Context, session string, first, last int64, body []byte) (Object, error) {
+	if f.Store == nil {
+		return Object{}, errors.New("session archive has no remote object store")
+	}
 	ref := Object{First: first, Last: last, Bytes: int64(len(body)), Hash: taskstate.Hash(body)}
 	var err error
 	if ref.Key, err = f.objectKey(session, first, last, ref.Hash); err == nil {
@@ -110,27 +119,44 @@ func (f *Files) put(ctx context.Context, session string, first, last int64, body
 	return ref, nil
 }
 
-// PutSegment stages an immutable candidate. The catalog publisher downloads
-// and verifies its hash, coordinates and individual message hashes before
-// removing SQL hot bodies. Avoid a second full GET here.
-func (f *Files) PutSegment(ctx context.Context, session string, records []Record) (Object, error) {
+// PutSegment uploads an immutable candidate segment and returns its object
+// reference and exact encoded bytes. PublishSegment downloads and verifies the
+// remote bytes before advancing the SQL watermark.
+func (f *Files) PutSegment(ctx context.Context, session string, records []Record) (Object, []byte, error) {
 	if len(records) == 0 {
-		return Object{}, errors.New("empty session segment")
+		return Object{}, nil, errors.New("empty session segment")
 	}
-	b, err := encodeRecords(records)
+	b, err := EncodeRecords(records)
 	if err != nil {
-		return Object{}, err
+		return Object{}, nil, err
 	}
-	return f.put(ctx, session, records[0].Seq, records[len(records)-1].Seq, b)
+	obj, err := f.put(ctx, session, records[0].Seq, records[len(records)-1].Seq, b)
+	if err != nil {
+		return Object{}, nil, err
+	}
+	return obj, b, nil
 }
 
-func (f *Files) ReadSegment(ctx context.Context, session string, ref Object) ([]Record, error) {
+// VerifyRemoteSegment always downloads and validates the segment from remote
+// storage (bypassing local cache) before committing its catalog row.
+func (f *Files) VerifyRemoteSegment(ctx context.Context, session string, ref Object) ([]Record, []byte, error) {
 	if ref.First < 1 {
-		return nil, errors.New("expected a session segment")
+		return nil, nil, errors.New("expected a session segment")
 	}
 	b, err := f.get(ctx, session, ref)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	records, err := decodeSegmentBytes(b, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+	return records, b, nil
+}
+
+func decodeSegmentBytes(b []byte, ref Object) ([]Record, error) {
+	if int64(len(b)) != ref.Bytes || taskstate.Hash(b) != ref.Hash {
+		return nil, errors.New("session archive integrity check failed")
 	}
 	records, used, err := decodeLines(b)
 	if err != nil {
@@ -139,6 +165,25 @@ func (f *Files) ReadSegment(ctx context.Context, session string, ref Object) ([]
 	if used != len(b) || len(records) == 0 || records[0].Seq != ref.First || records[len(records)-1].Seq != ref.Last {
 		return nil, errors.New("incomplete or misaddressed session segment")
 	}
+	return records, nil
+}
+
+// ReadSegment reads and verifies the local sealed cache first, falling back to
+// remote object storage only on a local cache miss or local corruption.
+func (f *Files) ReadSegment(ctx context.Context, session string, ref Object) ([]Record, error) {
+	if ref.First < 1 || ref.Bytes < 1 || ref.Bytes > taskstate.MaxBytes || !taskstate.ObjectID.MatchString(ref.Hash) {
+		return nil, errors.New("expected a valid session segment")
+	}
+	if b, ok := f.readLocalSegment(session, ref); ok {
+		if records, err := decodeSegmentBytes(b, ref); err == nil {
+			return records, nil
+		}
+	}
+	records, b, err := f.VerifyRemoteSegment(ctx, session, ref)
+	if err != nil {
+		return nil, err
+	}
+	_ = f.saveLocalSegment(session, ref, b)
 	return records, nil
 }
 
@@ -188,7 +233,11 @@ func (f *Files) ReadSnapshot(ctx context.Context, session string, ref Object) ([
 	if ref.First != 0 {
 		return nil, errors.New("expected a session snapshot")
 	}
-	if key, err := f.objectKey(session, ref.First, ref.Last, ref.Hash); err != nil || key != ref.Key || ref.Bytes < 1 || ref.Bytes > taskstate.MaxBytes {
+	if f.Prefix != "" {
+		if key, err := f.objectKey(session, ref.First, ref.Last, ref.Hash); err != nil || key != ref.Key || ref.Bytes < 1 || ref.Bytes > taskstate.MaxBytes {
+			return nil, errors.New("invalid snapshot address")
+		}
+	} else if ref.Bytes < 1 || ref.Bytes > taskstate.MaxBytes || !taskstate.ObjectID.MatchString(ref.Hash) {
 		return nil, errors.New("invalid snapshot address")
 	}
 	if cached, ok := f.cachedSnapshot(session, ref); ok {
@@ -205,13 +254,11 @@ func (f *Files) ReadSnapshot(ctx context.Context, session string, ref Object) ([
 	if s.Revision != ref.Last {
 		return nil, errors.New("session snapshot revision mismatch")
 	}
-	// Cache failure does not invalidate an object already verified against SQL.
 	_ = f.saveLocalSnapshot(session, b, s.Revision)
 	return s.Payload, nil
 }
 
 // DeleteReplacedSnapshot is called only after the new manifest pointer commits.
-// A failed or concurrent publication must never collect a candidate or a log.
 func (f *Files) DeleteReplacedSnapshot(ctx context.Context, session string, old, current Object) error {
 	if old == (Object{}) || old == current {
 		return nil

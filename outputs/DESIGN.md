@@ -1,5 +1,46 @@
 # yoris 设计文档
 
+## 2026-12-04 会话存储重构 v6（已确认决策，已实现、已验收）
+
+用户于 2026-12-04 确认采用路线 1，把 v5 精简为**“顺序对话流走本地 WAL 日志切段 + 离散交接对象走内容寻址分桶”**的分层架构，消除 v5 中 `active.jsonl` 只写不读、`entries` 逐条落库与逐条哈希、`model_attempts` 只写不读，以及 `context_views`/`session_snapshots` 重复维护冲突等问题。
+
+### 已确认设计决策
+
+1. **本地两类文件布局**：
+   - **顺序对话流与快照缓存**：`<home>/sessions/<sha256(session_id)>/` 下维护 `.lock`、`active.jsonl`（未封段本地热 WAL，按 `committed_seq` 截断脏尾）、`sealed_<first>_<last>.jsonl`（已封存段本地缓存，受单会话容量/数量上限自动淘汰）、`snapshot.json`（最新上下文快照单文件缓存）。
+   - **离散单件对象**：`<home>/objects/<sha[:2]>/<sha>` 仅保存必须单件交接或随机读的不可变对象（任务 `goal`、中途提醒 `steer`、审批/恢复单 `control_requests` 正文、有副作用工具派发前冻结参数、大工具结果 `tool_result`、任务笔记、摘要/记忆文本、恢复探针回执及极少数合成消息如系统提示词/`RecoveryNotice`）。普通对话消息、模型思考与常规工具结果只写 `active.jsonl`，不再拆成单条小文件或逐条算哈希。
+2. **MySQL v6 精简为 9 张表（拒绝直接打开 v1–v5 旧库）**：
+   - 删除 `entries`、`model_attempts`、`context_views`、`session_snapshots` 4 张表。
+   - 保留 `taskdb_schema`（版本 6）、`projects`、`task_submissions`、`session_segments`（每段一行 + 整段 SHA-256）、`task_checkpoints`（精简控制状态 + 日志区间 `SeqRanges` / 离散对象引用）、`objects`（仅登记离散对象归档状态，去除 `storage_key` 统一按 `<prefix>/objects/<sha[:2]>/<sha>` 寻址）。
+   - `sessions` 合并会话级水位、摘要与快照指针（`committed_seq`、`archived_seq`、`summary_version`、`summary_covered_seq`、`summary_ref`、`memory_ref`、`snapshot_*`），同表同事务更新。
+   - `tasks` 增加 `first_seq`、`last_seq`、`closed_step`、`gap_max_seq`、`final_answer_ref`，支撑跨任务续接、完成态最终答复直读与项目历史回读，不再依赖 `entries`。
+   - `control_requests` 增加 `applied_seq`，记录已消费提醒在会话日志中的序号，冷接管不依赖 `entries` 也能保序补回未封段提醒。
+3. **写入、封段与跨机职责分离**：
+   - HTTP 接入层提交新任务/提醒时，只同步发布 `goal`/`steer` 离散对象到 COS 并写库，**不写本地 `active.jsonl`、不推进 `committed_seq`**；由实际领取执行的 worker 在推进 `revision` 时写本地 WAL 并推进 `committed_seq`。
+   - 后台归档按阈值（16 条 / 32 KiB / 600 秒）或终态/压缩通知，直接从本地 `active.jsonl` 读取 `(archived_seq, committed_seq]` 封段传 COS（`sessions/<session>/logs/part_<first>_<last>_<sha>.jsonl`），校验后登记 `session_segments` 并推进 `sessions.archived_seq`，随后落本地有界缓存 `sealed_*.jsonl` 并裁剪 `active.jsonl`。
+   - 大工具结果 `writeObject` 改为先落本地 `objects/` 并标 `archived=0`，由后台异步上传，不再阻塞 `CompleteCall`。
+   - 同步修复 v5 复核中发现的问题：禁止对 `reported_revision=0` 的排队任务发布空快照；`RestoreSessionView` 保留已在 COS 归档且边界有效的摘要；压缩切点改由运行时直接携带消息 `seq`，彻底消除冷接管后 `SessionCut` 偏移错位；修复 `ClaimNext` SQL 括号；`PublishSnapshot` 返回事务内实际替换的旧快照用于精确清理；补齐 `ControlMetadata`/`ControlsMetadata` 并在轮询审批、提交决定、归属检查等控制路径全面脱离正文/COS 依赖；定时扫描改为本机局部扫描 + 会话级 CAS，避免多机独立盘互相饿死或打 COS 404。
+
+### 实际验收（2026-12-04）
+- **环境与范围**：macOS arm64，使用隔离临时 MySQL 8.4.11（Unix socket）、空服务配置与受控 COS/模型替身；未连接真实模型/COS，未重启或修改现有常驻服务（如 8764）、用户库或工作区；源码未提交。完整方案见 [SESSION_STORAGE.md](SESSION_STORAGE.md)。
+- **全仓静态检查与构建**：`go vet ./...` 通过（`.work/v6-vet.log`）；`go build -o .work/yoris-v6 ./cmd/harness` 通过。
+- **全仓 Go race 回归**：设置专用 `TASKDB_TEST_MYSQL_DSN`、`TASKDB_MIGRATION_TEST_MYSQL_DSN`、空 `HARNESS_CONFIG` 与 `TMPDIR=$PWD/.work/tmp`，`go test -race -p 1 -count=1 ./...` 全部 13 个有测试包通过（0 失败、0 竞态，含 `sessionarchive`/`taskdb`/`sessionpersist`/`harness`/`webapp`/`cmd/harness`，日志 `.work/v6-full-tests.log`）。
+  - 覆盖验证：v6 精确建 9 表且不含 `entries`/`model_attempts`/`context_views`/`session_snapshots`，拒绝直接打开 v1–v5 旧库；数据库全列扫描不含对话/思考/摘要/工具结果正文；`active.jsonl` 脏尾与半行按 `committed_seq` 自动截断；`sealed_*.jsonl` 离线同盘复用与超限最旧段优先淘汰；排队中 `reported_revision=0` 的后继任务冷接管不覆盖前序有效快照、不清空已归档摘要；冷机丢尾并插入 `RecoveryNotice` 后会话压缩切点仍准确执行；审批轮询/决定/取消及控制查询不依赖正文与 COS；大工具结果先写本地异步上传。
+- **双 worker 真实进程强杀接管**：`python3 scripts/mysql_workers_smoke.py --mysql-socket <sock> --harness .work/yoris-v6` 通过（`.work/v6-workers.log`）。两任务由 `alpha`/`beta` 同时领取，强杀 `alpha`（SIGKILL）后 `beta` 在 5.92 秒接管，租约代次 1→2，复用原工具回执，会话 `active.jsonl` 中工具回执与最终回复各 1 条、`tasks.final_answer_ref` 非空，两任务均完成（共享持久目录、未启用 Redis；跨机冷恢复由受控 COS Go 回归覆盖）。
+- **待定建议 / 未覆盖项**：离散 `objects/` 本地缓存淘汰与上传失败孤儿对象全局 GC、历史原文检索、v1–v5 离线迁移工具以及真实 COS/真实模型的生产压测均不在本轮范围内。
+
+## 2026-12-01 v5 恢复修复（历史版本，由上方 v6 替代）
+
+本轮修复 11 月 30 日复核的五个问题，保持正文在本地/COS、控制与引用在 MySQL 的分工，不变更为数据库存正文。
+
+1. 冷接管按数据库消息序号补回可读取的已接纳用户输入，不仅回放封段；已消费提醒不简单重置为未消费，避免重复和乱序。缺失普通消息仍按原约定处理，完整工具组及副作用证据不能凭计数猜测。
+2. 派发参数在事务外冻结、上传并验证，再在短事务内复核准确参数、租约和取消状态，提交派发标记。上传期间允许续租和用户取消；上传成功不等于已经派发。
+3. 已归档消息优先读取并校验本地正文，缺失时才读 COS 历史段。任务控制读取只查数据库元信息，取消不能依赖正文服务正常。
+4. 冷恢复结合已验证快照/原文中的完整调用与回执，识别工具完成而 step 计数尚未推进的窗口；缺失或未知副作用证据仍暂停，不能为提高恢复率放开重试。
+5. 已将复现边界纳入正式回归，适配旧验证中的同步 CLI、已删除字段和数据库正文假设。完整方案及当前限制见 [SESSION_STORAGE.md](SESSION_STORAGE.md)。
+
+**实际验收。** 独立临时 MySQL 8.4.11 下，全仓 `go test -race -p 1 -count=1 ./...`、`go vet ./...` 和构建通过；另验证最新副作用回执完整不能掩盖较早步骤证据缺失。两个真实 worker 使用同一持久目录并发领取两项任务，强杀 alpha 后 beta 于 5.95 秒接管，租约代次 1→2，工具回执和最终回复各一条，两任务均完成。该进程测试未启用 Redis，跨机器空目录恢复另由受控 COS 回归覆盖。模型/COS 均为测试替身，未访问真实服务。日志：`.work/v5-fix-full-tests.log`、`.work/v5-fix-vet.log`、`.work/v5-fix-workers.log`。二进制为 `.work/yoris-v5-fix`，现有运行服务、旧数据库和用户工作区未变。
+
 ## 会话真源存储纠正（2026-11-30，v5）
 
 本轮按已确认边界改正上一版。上下文正文不写入 MySQL，连待归档热尾也不写。用户问题、模型思考和回复、工具结果、摘要、任务笔记、冻结模型输入均放本地文件，后台归档至 COS。MySQL 保存项目与会话归属、任务状态与执行租约、消息坐标和内容哈希、归档段与快照地址、审批决定及当前未闭合调用的执行凭据。用户允许整台 Pod 及磁盘丢失时损失最后归档点之后的普通推理内容。
@@ -14,6 +55,18 @@
 **部署约定。** 生产建议将上下文目录挂载到 PVC 持久卷，Pod 重建后重挂原卷即可继续读本地最新记录。任务接管还需保证新 worker 能访问原卷；独立云硬盘重挂和共享文件系统的访问模式由部署决定。只有原卷确实不可用时走允许丢尾的 COS 恢复。PVC 能提高文件可靠性，不改变正文存文件、数据库存元信息的边界。
 
 **本轮完整方案与验收入口：** [会话真源存储 v5](SESSION_STORAGE.md)。其中明确列出写入顺序、物理文件、数据库职责、压缩、审批、副作用恢复及部署边界。工具参数和审批详情也已外置，数据库不以 JSON 字段变相保存这些正文。
+
+**v5 表与文件职责澄清（12 月 2 日）。** `entries` 不是正文表，而是逐条消息的目录：记录会话全局序号、task/step/position、正文哈希、大小、角色及归档定位；正文在 `contents` 文件或 COS 历史段。`context_views` 每个 session 一行，保存当前摘要/记忆的正文哈希和覆盖到的 `context_seq`；`task_checkpoints` 每个 task 保存最新运行恢复镜像，二者用途不同。`session_segments` 把一段连续原文序号映射到一个 COS 历史文件；`session_snapshots` 只指向最近发布的当前上下文快照。历史没有单一“全量上下文文件”：本地 `active.jsonl` 是未封段投影，COS `logs/part_<起止序号>_<哈希>.jsonl` 是封存原文；`current.jsonl`/COS `snapshot/<代次>_<哈希>.jsonl` 是当前视图缓存。新请求以摘要覆盖边界为切点，拼当前摘要与边界之后的合格原文，不把全部历史读回模型。
+
+**2026-11-30 复核历史（062686c，以下五项已于 12 月 1 日修复）。** 本地正文先刷盘、数据库提交引用、后台发布不可变归档的分工不变；不能将下列实现缺口视为已满足上述恢复保证。
+
+- 冷接管只回放已封段历史，遗漏已同步 COS、已消费但尚未封段的用户提醒。该提醒仍可从 COS 读取，数据库也未将其标为丢失，但 `applied=1` 使其不再投递。建议按原始序号补回可读的持久用户输入，避免遗漏、重复或改变顺序。
+- 派发工具前的 COS 上传在持有任务行锁的事务内进行，阻塞续租；上传较慢时，worker 可因自己的心跳超时停止。建议事务外先发布准确参数，再以短事务复核执行归属及取消状态、提交派发标记。
+- 已封段消息直接读取 COS 段，跳过仍完好的本地正文。实测同一目录、同一检查点，在封段前可以离线恢复，封段后却依赖 COS。建议先读并校验本地正文，缺失时再取归档段。
+- 任务元信息读取强制还原用户问题正文；冷接入节点遇 COS 故障时，HTTP/CLI 的取消前置查询失败，尽管直接写数据库取消成功。建议将元信息查询与正文加载分开，使取消只依赖数据库。
+- 快照可能在工具完成并保存回执、step 计数尚未推进时生成。其内容已有完整副作用证据，但冷恢复只比较 `LastEffectStep` 与快照 `CompletedSteps`，会错误要求恢复原盘或终止。建议以已校验的完整调用与回执确定恢复边界。
+
+**11 月 30 日复核时的验证范围（历史结果）。** macOS 使用独立临时 MySQL 8.4、受控 COS 替身和空服务配置，未调用真实模型或 COS，未重启现有服务。全仓 `go test -race -p 1 -count=1 ./...` 有 7 个顶层测试失败：包含 CLI 旧断言仍期待同步执行、查询已删除的 `objects.body`、依赖已退出的历史搜索工具，以及不同本地目录之间缺少共享正文/COS 的恢复、压缩和控制测试。不能把这些失败直接等同于 7 个新增功能缺陷，当时尚不能宣称全仓回归通过；12 月 1 日已适配并全部重跑通过。另以定向用例复现上列 5 个问题，未改动业务源码。日志见 `.work/v5-review-tests.log`、`.work/v5-review-repro.log`、`.work/v5-review-input.log`；输入及续租复现入口为 `.work/review_input/main.go`。
 
 此前实现曾把全文先写 MySQL 再归档，属于错误实现，下面 v4 及更早记录不能作为本轮验收结论。
 

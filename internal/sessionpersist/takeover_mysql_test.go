@@ -66,7 +66,7 @@ func TestLeaseTakesOverAfterPodDiskLoss(t *testing.T) {
 			sys := "system"
 			s.Status, s.Revision = "running", 1
 			s.Messages = []taskstate.Message{{Role: "system", Content: &sys}, {Role: "user", Content: &s.Goal}}
-			if err := db.SaveRuntime(s, "old", nil, false); err != nil {
+			if err := db.SaveRuntime(&s, "old", nil, false); err != nil {
 				t.Fatal(err)
 			}
 			if err := a.Flush(ctx, id, true); err != nil {
@@ -80,10 +80,11 @@ func TestLeaseTakesOverAfterPodDiskLoss(t *testing.T) {
 			result, _ := json.Marshal(frozen.Result)
 			frozenResult := string(result)
 			s.Messages = append(s.Messages, taskstate.Message{Role: "assistant", ToolCalls: []taskstate.ToolCall{frozenWire}}, taskstate.Message{Role: "tool", ToolCallID: frozen.ID, Content: &frozenResult})
+			s.MessageSeqs = append(s.MessageSeqs, 0, 0)
 			s.CurrentStep = &taskstate.Step{Number: 1, Phase: "tools", AssistantIndex: 2, Calls: []taskstate.Call{frozen}}
 			s.Revision++
 			s.Calls, s.Successful = 1, 1
-			if err := db.SaveRuntime(s, "old", nil, false); err != nil {
+			if err := db.SaveRuntime(&s, "old", nil, false); err != nil {
 				t.Fatal(err)
 			}
 			a.limits.MaxEntries = 2
@@ -93,7 +94,7 @@ func TestLeaseTakesOverAfterPodDiskLoss(t *testing.T) {
 			s.CurrentStep = nil
 			s.CompletedSteps = 1
 			s.Revision++
-			if err := db.SaveRuntime(s, "old", nil, false); err != nil {
+			if err := db.SaveRuntime(&s, "old", nil, false); err != nil {
 				t.Fatal(err)
 			}
 			baseline := append([]taskstate.Message(nil), s.Messages...)
@@ -109,33 +110,37 @@ func TestLeaseTakesOverAfterPodDiskLoss(t *testing.T) {
 			s.LastEffectStep = &lastEffect
 			wire := taskstate.ToolCall{ID: call.ID, Type: "function", Function: taskstate.FunctionCall{Name: call.Tool, Arguments: "{}"}}
 			s.Messages = append(s.Messages, taskstate.Message{Role: "assistant", ReasoningContent: private, ToolCalls: []taskstate.ToolCall{wire}})
+			s.MessageSeqs = append(s.MessageSeqs, 0)
 			if !effect {
 				call.Result = &tool.Response{ProtocolVersion: 1, CallID: call.ID, OK: true, Result: json.RawMessage(`{"rows":42}`)}
 				body, _ := json.Marshal(call.Result)
 				text := string(body)
 				s.Messages = append(s.Messages, taskstate.Message{Role: "tool", ToolCallID: call.ID, Content: &text})
+				s.MessageSeqs = append(s.MessageSeqs, 0)
 				s.Calls, s.Successful = 2, 2
 			}
 			s.CurrentStep = &taskstate.Step{Number: 2, Phase: "tools", AssistantIndex: len(baseline), Calls: []taskstate.Call{call}}
 			if !effect {
 				resultMessage := s.Messages[len(s.Messages)-1]
 				s.Messages = s.Messages[:len(s.Messages)-1]
+				s.MessageSeqs = s.MessageSeqs[:len(s.MessageSeqs)-1]
 				s.Calls, s.Successful = 1, 1
 				s.CurrentStep.Calls[0].Status, s.CurrentStep.Calls[0].Result = "pending", nil
-				if err := db.SaveRuntime(s, "old", nil, false); err != nil {
+				if err := db.SaveRuntime(&s, "old", nil, false); err != nil {
 					t.Fatal(err)
 				}
 				s.Revision++
 				s.CurrentStep.Calls[0].Status = "inflight"
-				if err := db.SaveRuntime(s, "old", nil, true); err != nil {
+				if err := db.SaveRuntime(&s, "old", nil, true); err != nil {
 					t.Fatal(err)
 				}
 				s.Revision++
 				s.CurrentStep.Calls[0] = call
 				s.Messages = append(s.Messages, resultMessage)
+				s.MessageSeqs = append(s.MessageSeqs, 0)
 				s.Calls, s.Successful = 2, 2
 			}
-			if err := db.SaveRuntime(s, "old", nil, effect); err != nil {
+			if err := db.SaveRuntime(&s, "old", nil, effect); err != nil {
 				t.Fatal(err)
 			}
 			if !effect && c.puts != before {
@@ -186,8 +191,9 @@ func TestLeaseTakesOverAfterPodDiskLoss(t *testing.T) {
 			}
 			text := resumed.RecoveryNotice
 			resumed.Messages = append(resumed.Messages, taskstate.Message{Role: "user", Content: &text})
+			resumed.MessageSeqs = append(resumed.MessageSeqs, 0)
 			resumed.Revision++
-			if err := next.SaveRuntime(resumed, l.Owner, nil, false); err != nil {
+			if err := next.SaveRuntime(&resumed, l.Owner, nil, false); err != nil {
 				t.Fatal("new owner cannot continue", err)
 			}
 			if err := b.Flush(ctx, id, true); err != nil {
@@ -198,8 +204,8 @@ func TestLeaseTakesOverAfterPodDiskLoss(t *testing.T) {
 				t.Fatal("expected gap segment", segments, err)
 			}
 			lines, err := b.files.ReadSegment(ctx, id, segments[0])
-			if err != nil || len(lines) != 2 || lines[0].MissingSHA == "" || lines[1].MissingSHA == "" {
-				t.Fatal("missing explicit original digests", lines, err)
+			if err != nil || len(lines) != 2 || !lines[0].Missing || !lines[1].Missing {
+				t.Fatal("missing explicit gap markers", lines, err)
 			}
 		})
 	}

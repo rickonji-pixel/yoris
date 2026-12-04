@@ -132,7 +132,7 @@ func TestMySQLQueueLeaseAndGuidance(t *testing.T) {
 	}
 	s.Revision++
 	s.Status = "completed"
-	if err = b.SaveRuntime(s, next.Owner, nil, false); !errors.Is(err, ErrPendingSteering) {
+	if err = b.SaveRuntime(&s, next.Owner, nil, false); !errors.Is(err, ErrPendingSteering) {
 		t.Fatalf("unread guidance was lost: %v", err)
 	}
 	control := Control{ID: "decision-after-cancel", TaskID: id, Kind: "approval", Payload: []byte("{}")}
@@ -176,7 +176,7 @@ func TestMySQLQueueLeaseAndGuidance(t *testing.T) {
 			s.Revision++
 			s.Status = "paused"
 			s.PauseReason = "recovery_required"
-			if err = b.SaveRuntime(s, l.Owner, nil, false); err != nil {
+			if err = b.SaveRuntime(&s, l.Owner, nil, false); err != nil {
 				t.Fatal(err)
 			}
 			control := Control{ID: id + "-choose", TaskID: id, Kind: "recovery", Payload: []byte("{}")}
@@ -214,10 +214,10 @@ func TestMySQLQueueLeaseAndGuidance(t *testing.T) {
 			s.Revision++
 			s.Status = "running"
 			s.AppliedRecoveryID = control.ID
-			if err = a.SaveRuntime(s, l.Owner, nil, false); err == nil {
+			if err = a.SaveRuntime(&s, l.Owner, nil, false); err == nil {
 				t.Fatal("stale recovery decision consumed")
 			}
-			if err = b.SaveRuntime(s, next.Owner, nil, false); err != nil {
+			if err = b.SaveRuntime(&s, next.Owner, nil, false); err != nil {
 				t.Fatal(err)
 			}
 			applied, err := a.Control(control.ID)
@@ -246,7 +246,7 @@ func TestMySQLQueueLeaseAndGuidance(t *testing.T) {
 		s.Status = "paused"
 		s.PauseReason = "approval"
 		s.Revision++
-		if err = a.SaveRuntime(s, l.Owner, nil, false); err != nil {
+		if err = a.SaveRuntime(&s, l.Owner, nil, false); err != nil {
 			t.Fatal(err)
 		}
 		if _, err = a.Exec("UPDATE tasks SET lease_until=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=?", id); err != nil {
@@ -279,7 +279,7 @@ func TestMySQLQueueLeaseAndGuidance(t *testing.T) {
 		}
 		s.Status = "running"
 		s.Revision++
-		if err = a.SaveRuntime(s, "legacy", nil, false); err != nil {
+		if err = a.SaveRuntime(&s, "legacy", nil, false); err != nil {
 			t.Fatal(err)
 		}
 		if _, err = b.ClaimNext(ctx, "queue", time.Minute); !errors.Is(err, sql.ErrNoRows) {
@@ -327,20 +327,18 @@ func TestMySQLQueuedFollowupWaitsForDurablePredecessor(t *testing.T) {
 	s.Revision++
 	s.Status = "running"
 	s.Memory.Notes = "auxiliary state to upload"
-	// Simulate the get-file path which uploads larger tool output directly to COS.
-	ref := taskstate.Object{ID: taskstate.Hash([]byte("bulk")), Kind: "tool_result", Size: 4}
-	if err = store.Put(ctx, "qa/tool-output", []byte("bulk")); err != nil {
-		t.Fatal(err)
-	}
+	// Large tool output is stored locally first (archived=0) and uploaded via background archiver.
+	bulk := []byte("bulk")
+	ref := taskstate.Object{ID: taskstate.Hash(bulk), Kind: "tool_result", Size: len(bulk)}
 	s.Objects = []taskstate.Object{ref}
-	if err = src.SaveRuntime(s, l.Owner, map[string]RuntimeObject{ref.ID: {Object: ref, Key: "qa/tool-output"}}, false); err != nil {
+	if err = src.SaveRuntime(&s, l.Owner, map[string]RuntimeObject{ref.ID: {Object: ref, Step: 1, Data: bulk}}, false); err != nil {
 		t.Fatal(err)
 	}
 	s.CurrentStep = nil
 	s.CompletedSteps = 1
 	s.Status = "completed"
 	s.Revision++
-	if err = src.SaveRuntime(s, l.Owner, nil, false); err != nil {
+	if err = src.SaveRuntime(&s, l.Owner, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err = src.Submit(DefaultProjectID, l.SessionID, followup, followup, next); err != nil {
@@ -357,15 +355,18 @@ func TestMySQLQueuedFollowupWaitsForDurablePredecessor(t *testing.T) {
 	if err != nil || waiting.Error == "" || waiting.Status != "queued" {
 		t.Fatalf("archive wait was not visible: %+v %v", waiting, err)
 	}
-	page, err := src.ArchiveEntries(ctx, l.SessionID, 0, 2)
+	page, err := files.ReadActive(l.SessionID, 2)
 	if err != nil || len(page) != 2 {
 		t.Fatal(len(page), err)
 	}
-	part, err := files.PutSegment(ctx, l.SessionID, page)
+	part, raw, err := files.PutSegment(ctx, l.SessionID, page)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = src.PublishSegment(ctx, l.SessionID, part); err != nil {
+		t.Fatal(err)
+	}
+	if err = files.CommitSealedSegment(l.SessionID, part, raw); err != nil {
 		t.Fatal(err)
 	}
 	blocked()

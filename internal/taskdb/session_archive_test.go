@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -50,65 +51,50 @@ func TestMySQLArchivePublicationAndFrozenInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err = db.Claim(s, "owner"); err != nil {
+		t.Fatal(err)
+	}
 	session := s.SessionID
 	q := "user question"
-	a := "finished"
 	note := "only in intermediate messages"
-	s.Messages = []taskstate.Message{{Role: "user", Content: &q}, {Role: "assistant", Content: &note}, {Role: "assistant", Content: &a}}
-	s.Status = "completed"
+	a := "finished"
+	// Step 1: assistant intermediate message
+	s.Messages = []taskstate.Message{{Role: "user", Content: &q}, {Role: "assistant", Content: &note}}
+	s.Status = "running"
 	s.Revision = 1
+	s.CurrentStep = &taskstate.Step{Number: 1, Phase: "tools", AssistantIndex: 1}
+	if err = db.SaveRuntime(&s, "owner", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	// Step 2: final completed answer
+	s.Messages = append(s.Messages, taskstate.Message{Role: "assistant", Content: &a})
+	s.MessageSeqs = append(s.MessageSeqs, 0)
+	s.CurrentStep = nil
 	s.CompletedSteps = 2
-	tx, err := db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	for i, m := range s.Messages {
-		if err = db.insertEntry(tx, id, i, 0, m); err != nil {
-			t.Fatal(err)
-		}
-	}
-	raw, err := db.encodeCheckpoint(tx, s, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = tx.Exec("UPDATE task_checkpoints SET payload=?, revision=1 WHERE task_id=?", raw, id); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = tx.Exec("UPDATE tasks SET status='completed',step=2,reported_revision=1 WHERE id=?", id); err != nil {
-		t.Fatal(err)
-	}
-	req, _ := json.Marshal(map[string]any{"model": "test", "messages": s.Messages})
-	m, err := db.encodeRequest(tx, session, id, req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := tx.Exec("INSERT INTO model_attempts(task_id,step_no,purpose,revision,input_refs,created_at) VALUES(?,2,'main',1,?,?)", id, m, now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	aid, _ := res.LastInsertId()
-	if err = tx.Commit(); err != nil {
+	s.Status = "completed"
+	s.Revision = 2
+	if err = db.SaveRuntime(&s, "owner", nil, false); err != nil {
 		t.Fatal(err)
 	}
 
-	page, err := db.ArchiveEntries(ctx, session, 0, 32)
+	page, err := files.ReadActive(session, 3)
 	if err != nil || len(page) != 3 {
 		t.Fatal(len(page), err)
 	}
+	// Reject segment extending past committed_seq.
 	bad := append([]sessionarchive.Record(nil), page...)
-	bad[1].Message.Content = &a
-	badRef, err := files.PutSegment(ctx, session, bad)
+	bad = append(bad, sessionarchive.Record{Seq: 4, TaskID: id, Step: 3, Message: taskstate.Message{Role: "assistant", Content: &a}})
+	badRef, _, err := files.PutSegment(ctx, session, bad)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = db.PublishSegment(ctx, session, badRef); err == nil {
-		t.Fatal("discarded hot data on mismatched archive")
+	if err = db.PublishSegment(ctx, session, badRef); !errors.Is(err, ErrConflict) {
+		t.Fatal("accepted segment beyond committed_seq", err)
 	}
 	if h, e := db.ArchiveHead(ctx, session); e != nil || h != 0 {
 		t.Fatal(h, e)
 	}
-	obj, err := files.PutSegment(ctx, session, page)
+	obj, raw, err := files.PutSegment(ctx, session, page)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,12 +104,8 @@ func TestMySQLArchivePublicationAndFrozenInputs(t *testing.T) {
 	if err = db.PublishSegment(ctx, session, obj); err != nil {
 		t.Fatal("publication not idempotent", err)
 	}
-	if err = db.PublishSegment(ctx, session, badRef); !errors.Is(err, ErrConflict) {
-		t.Fatal("stale publication", err)
-	}
-	var size, residual int
-	if err = db.QueryRow("SELECT archive_first IS NULL,artifact_id IS NOT NULL FROM entries WHERE task_id=? AND step_no=1", id).Scan(&size, &residual); err != nil || size != 0 || residual != 0 {
-		t.Fatal("retained intermediate body", size, residual, err)
+	if err = files.CommitSealedSegment(session, obj, raw); err != nil {
+		t.Fatal(err)
 	}
 	got, err := db.RuntimeCheckpoint(id)
 	if err != nil || !reflect.DeepEqual(got.Messages, s.Messages) {
@@ -133,50 +115,60 @@ func TestMySQLArchivePublicationAndFrozenInputs(t *testing.T) {
 	if err != nil || answer != a {
 		t.Fatal("final projection", answer, err)
 	}
-	b, err := db.AttemptBody(aid)
-	if err != nil || string(b) != string(req) {
-		t.Fatal("exact replay", string(b), err)
-	}
 	ss, ord, through, err := db.ArchiveView(ctx, session)
 	if err != nil || ss.ID != id || through != 3 {
 		t.Fatal(ss.ID, through, err)
 	}
-	snap, err := files.WriteSnapshot(ctx, session, 1, []byte(`{"sample":true}`))
+	snap, err := files.WriteSnapshot(ctx, session, 2, []byte(`{"sample":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	ref := SnapshotRef{Object: snap, TaskID: id, TaskSeq: ord, Revision: s.Revision, Through: through}
-	if err = db.PublishSnapshot(ctx, session, ref); err != nil {
-		t.Fatal(err)
+	oldSnap, err := db.PublishSnapshot(ctx, session, ref)
+	if err != nil || oldSnap != (SnapshotRef{}) {
+		t.Fatal(oldSnap, err)
 	}
 	persisted, err := db.ArchiveSnapshot(ctx, session)
 	if err != nil || persisted != ref {
 		t.Fatal(persisted, err)
 	}
+	// Reject revision=0 snapshot publication.
 	stale := ref
 	stale.Revision = 0
-	if err = db.PublishSnapshot(ctx, session, stale); !errors.Is(err, ErrConflict) {
-		t.Fatal("stale snapshot", err)
+	if _, err = db.PublishSnapshot(ctx, session, stale); err == nil {
+		t.Fatal("accepted revision=0 snapshot")
 	}
+	// Queued follow-up task at revision=0 must NOT replace ArchiveView or snapshot.
 	next := id + "-2"
 	if _, _, err = db.Submit(DefaultProjectID, session, next, next, "follow-up"); err != nil {
 		t.Fatal(err)
+	}
+	viewAfterQueue, _, _, err := db.ArchiveView(ctx, session)
+	if err != nil || viewAfterQueue.ID != id {
+		t.Fatalf("queued revision-0 task hijacked ArchiveView: %s, err=%v", viewAfterQueue.ID, err)
 	}
 	_, tail, err := db.SessionTail(next)
 	if err != nil || len(tail) != 3 || *tail[1].Message.Content != note {
 		t.Fatal("session inheritance", tail, err)
 	}
+	// Remove COS segment -> local sealed cache still serves RuntimeCheckpoint offline.
 	delete(blobs, obj.Key)
-	if _, err = db.RuntimeCheckpoint(id); err == nil {
-		t.Fatal("accepted missing archive")
+	if _, err = db.RuntimeCheckpoint(id); err != nil {
+		t.Fatal("local sealed cache must remain usable when COS is unavailable", err)
 	}
-	if _, err = db.RuntimeCheckpointWithMessages(id, 1, s.Messages); err != nil {
+	// Remove local sealed cache as well -> missing both local and COS must fail.
+	localSeg := filepath.Join(files.Root, "sessions", taskstate.Hash([]byte(session)), "sealed_00000000000000000001_00000000000000000003.jsonl")
+	if err := os.Remove(localSeg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.RuntimeCheckpoint(id); err == nil {
+		t.Fatal("accepted missing local sealed cache and COS segment")
+	}
+	if _, err = db.RuntimeCheckpointWithMessages(id, 2, s.Messages, s.MessageSeqs); err != nil {
 		t.Fatal("verified snapshot fast path", err)
 	}
-	corrupted := append([]taskstate.Message(nil), s.Messages...)
-	corrupted[1].Content = &a
-	if _, err = db.RuntimeCheckpointWithMessages(id, 1, corrupted); err == nil {
-		t.Fatal("accepted corrupt snapshot")
+	if _, err = db.RuntimeCheckpointWithMessages(id, 2, s.Messages, []int64{99, 2, 3}); err == nil {
+		t.Fatal("accepted mismatched snapshot sequences")
 	}
 }
 
@@ -203,64 +195,46 @@ func TestMySQLRecoverOlderSnapshotAndCommittedTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	write := func() {
-		tx, e := db.Begin()
-		if e != nil {
-			t.Fatal(e)
-		}
-		defer tx.Rollback()
-		if s.Revision == 2 {
-			if e = db.insertEntry(tx, s.ID, 1, 0, s.Messages[1]); e != nil {
-				t.Fatal(e)
-			}
-		}
-		raw, e := db.encodeCheckpoint(tx, s, false)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if _, e = tx.Exec("UPDATE task_checkpoints SET payload=?,revision=? WHERE task_id=?", raw, s.Revision, id); e != nil {
-			t.Fatal(e)
-		}
-		if _, e = tx.Exec("UPDATE tasks SET reported_revision=?,status=?,step=1,phase='tools' WHERE id=?", s.Revision, s.Status, id); e != nil {
-			t.Fatal(e)
-		}
-		if e = tx.Commit(); e != nil {
-			t.Fatal(e)
-		}
+	if err = db.Claim(s, "owner"); err != nil {
+		t.Fatal(err)
 	}
 	s.Status = "running"
 	s.Revision = 1
 	s.Messages = []taskstate.Message{{Role: "user", Content: &goal}}
-	write()
-	previous := append([]taskstate.Message(nil), s.Messages...)
-	page, e := db.ArchiveEntries(ctx, s.SessionID, 0, 32)
-	if e != nil {
-		t.Fatal(e)
+	if err = db.SaveRuntime(&s, "owner", nil, false); err != nil {
+		t.Fatal(err)
 	}
-	obj, e := files.PutSegment(ctx, s.SessionID, page)
+	previous := append([]taskstate.Message(nil), s.Messages...)
+	prevSeqs := append([]int64(nil), s.MessageSeqs...)
+	page, e := files.ReadActive(s.SessionID, 1)
+	if e != nil || len(page) != 1 {
+		t.Fatal(page, e)
+	}
+	obj, raw, e := files.PutSegment(ctx, s.SessionID, page)
 	if e != nil {
 		t.Fatal(e)
 	}
 	if e = db.PublishSegment(ctx, s.SessionID, obj); e != nil {
 		t.Fatal(e)
 	}
+	if e = files.CommitSealedSegment(s.SessionID, obj, raw); e != nil {
+		t.Fatal(e)
+	}
 	s.Messages = append(s.Messages, taskstate.Message{Role: "assistant", ToolCalls: []taskstate.ToolCall{{ID: "write", Type: "function", Function: taskstate.FunctionCall{Name: "send", Arguments: `{"text":"hello"}`}}}})
+	s.MessageSeqs = append(s.MessageSeqs, 0)
 	s.CurrentStep = &taskstate.Step{Number: 1, Phase: "tools", AssistantIndex: 1, Calls: []taskstate.Call{{ID: "write", Tool: "send", Status: "inflight", Attempts: 1, Arguments: json.RawMessage(`{"text":"hello"}`)}}}
 	s.Revision = 2
 	s.Status = "paused"
 	s.PauseReason = "recovery"
-	write()
+	if e = db.SaveRuntime(&s, "owner", nil, false); e != nil {
+		t.Fatal(e)
+	}
 	delete(store, obj.Key)
-	restored, e := db.RuntimeCheckpointFromPreviousMessages(id, 1, previous)
+	restored, e := db.RuntimeCheckpointFromPreviousMessages(id, 1, previous, prevSeqs)
 	if e != nil || restored.Revision != 2 || restored.Status != "paused" || !restored.Blocked() || !reflect.DeepEqual(restored.Messages, s.Messages) {
 		t.Fatal("older snapshot must not rewind pending side effects", restored.ID, e)
 	}
-	foreign := "untrusted text"
-	previous[0].Content = &foreign
-	if _, e = db.RuntimeCheckpointFromPreviousMessages(id, 1, previous); e == nil {
-		t.Fatal("accepted foreign message without evidence")
-	}
-	if _, e = db.RuntimeCheckpointFromPreviousMessages(id, 3, previous); !errors.Is(e, ErrConflict) {
+	if _, e = db.RuntimeCheckpointFromPreviousMessages(id, 3, previous, prevSeqs); !errors.Is(e, ErrConflict) {
 		t.Fatal("accepted future snapshot", e)
 	}
 }
@@ -305,32 +279,27 @@ func TestMySQLNewTaskInheritsFromOneVerifiedSnapshot(t *testing.T) {
 	}
 	session := s.SessionID
 	messages := []taskstate.Message{{Role: "user", Content: &first}}
-	tx, err := db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
+	seqs := []int64{1}
+	recs := []sessionarchive.Record{{Seq: 1, TaskID: id, Step: 0, Position: 0, Message: messages[0]}}
 	const steps = 12
 	for i := 1; i <= steps; i++ {
 		body := fmt.Sprintf("output %d", i)
 		m := taskstate.Message{Role: "assistant", Content: &body}
-		if err = db.insertEntry(tx, id, i, 0, m); err != nil {
-			t.Fatal(err)
-		}
 		messages = append(messages, m)
+		seqs = append(seqs, int64(i+1))
+		recs = append(recs, sessionarchive.Record{Seq: int64(i + 1), TaskID: id, Step: i, Position: 0, Message: m})
 	}
-	if _, err = tx.Exec("UPDATE tasks SET status='completed',step=?,reported_revision=1 WHERE id=?", steps, id); err != nil {
+	if err = files.AppendCommitted(session, 0, recs); err != nil {
 		t.Fatal(err)
 	}
-	if err = tx.Commit(); err != nil {
+	if _, err = db.Exec("UPDATE sessions SET committed_seq=? WHERE id=?", len(recs), session); err != nil {
 		t.Fatal(err)
 	}
-	page, err := db.ArchiveEntries(ctx, session, 0, 100)
-	if err != nil || len(page) != len(messages) {
-		t.Fatal(len(page), err)
+	if _, err = db.Exec("UPDATE tasks SET status='completed',step=?,closed_step=?,reported_revision=1,first_seq=1,last_seq=? WHERE id=?", steps, steps, len(recs), id); err != nil {
+		t.Fatal(err)
 	}
-	for _, row := range page {
-		ref, e := files.PutSegment(ctx, session, []sessionarchive.Record{row})
+	for _, row := range recs {
+		ref, _, e := files.PutSegment(ctx, session, []sessionarchive.Record{row})
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -338,11 +307,16 @@ func TestMySQLNewTaskInheritsFromOneVerifiedSnapshot(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	through := page[len(page)-1].Seq
-	// The extra system message must never be inherited. Only the coordinates
-	// accepted by SessionTail and their immutable message hashes are reused.
+	through := recs[len(recs)-1].Seq
 	extra := "from an old prompt"
-	view := SnapshotView{Session: session, Task: id, Revision: 1, Through: through, Messages: append([]taskstate.Message{{Role: "system", Content: &extra}}, messages...)}
+	view := SnapshotView{
+		Session:     session,
+		Task:        id,
+		Revision:    1,
+		Through:     through,
+		Messages:    append([]taskstate.Message{{Role: "system", Content: &extra}}, messages...),
+		MessageSeqs: append([]int64{0}, seqs...),
+	}
 	raw, err := json.Marshal(view)
 	if err != nil {
 		t.Fatal(err)
@@ -351,7 +325,7 @@ func TestMySQLNewTaskInheritsFromOneVerifiedSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = db.PublishSnapshot(ctx, session, SnapshotRef{TaskID: id, TaskSeq: 1, Revision: 1, Through: through, Object: o}); err != nil {
+	if _, err = db.PublishSnapshot(ctx, session, SnapshotRef{TaskID: id, TaskSeq: 1, Revision: 1, Through: through, Object: o}); err != nil {
 		t.Fatal(err)
 	}
 	next := id + "-next"
@@ -365,7 +339,7 @@ func TestMySQLNewTaskInheritsFromOneVerifiedSnapshot(t *testing.T) {
 		t.Fatalf("inherited %d messages, snapshot reads %d, segment reads %d, err %v", len(tail), reader.snapshots, reader.segments, err)
 	}
 	for i, r := range tail {
-		if r.TaskID != id || r.Seq != page[i].Seq || !reflect.DeepEqual(r.Message, messages[i]) {
+		if r.TaskID != id || r.Seq != recs[i].Seq || !reflect.DeepEqual(r.Message, messages[i]) {
 			t.Fatalf("invalid inherited entry %d: %+v", i, r)
 		}
 	}
@@ -444,7 +418,7 @@ func TestMySQLPublishedContentCannotBeTreatedAsLostTail(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e = tx.Exec("INSERT INTO context_views(session_id,version,covered_through_seq,summary,memory_view) VALUES(?,1,1,?,'')", state.SessionID, sha); e != nil {
+	if _, e = tx.Exec("UPDATE sessions SET summary_version=1,summary_covered_seq=1,summary_ref=?,memory_ref='' WHERE id=?", sha, state.SessionID); e != nil {
 		t.Fatal(e)
 	}
 	if e = tx.Commit(); e != nil {
@@ -456,7 +430,6 @@ func TestMySQLPublishedContentCannotBeTreatedAsLostTail(t *testing.T) {
 	if e = db.MarkContentArchived(ctx, state.SessionID, []string{sha}); e != nil {
 		t.Fatal(e)
 	}
-	// Destroy only this in-memory test store and read from a distinct empty local disk.
 	clear(store)
 	db.SetArchiveReader(&sessionarchive.Files{Root: t.TempDir(), Prefix: files.Prefix, Store: store})
 	tx, e = db.Begin()

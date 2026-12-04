@@ -227,7 +227,7 @@ func (r *Runner) Call(ctx context.Context, b Binding, args map[string]any, id st
 	// neither bypass a pending question nor override an already submitted choice.
 	savedApproval := false
 	if r.checkpoint != nil {
-		old, e := r.checkpoint.DB.Control(r.approvalID(id, approvalBinding))
+		old, e := r.checkpoint.DB.ControlMetadata(r.approvalID(id, approvalBinding))
 		if e != nil && e != sql.ErrNoRows {
 			return Failure(id, "PERSISTENCE_ERROR", e.Error())
 		}

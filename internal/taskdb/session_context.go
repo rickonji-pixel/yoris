@@ -3,11 +3,11 @@ package taskdb
 import (
 	"context"
 	"database/sql"
-	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
 	"encoding/json"
 	"errors"
 	"fmt"
 
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
@@ -16,27 +16,20 @@ type SessionView struct {
 	CoveredThroughSeq   int64
 	Summary, MemoryView string
 }
+
 type SessionMessage struct {
 	Seq     int64
 	Message taskstate.Message
 	TaskID  string
 }
 
-// A failed or cancelled predecessor contributes its closed protocol groups.
-// A steering entry occupies the preceding step's negative position; it belongs
-// with the next decision. Omit its trailing goal/steering if no decision closed.
-const closedCount = "(src.step - IF(src.phase='',0,1))"
-
-// Sessions with a confirmed lost raw tail can still accept new tasks. Never
-// feed a partial historical tool group back to the model. The archived log retains
-// explicit gap markers at their original coordinates.
-const noInheritedGap = "NOT EXISTS (SELECT 1 FROM entries gap WHERE gap.task_id=src.id AND gap.confirmed_missing=1 AND gap.context_seq>?)"
-const inheritedEntry = "(src.status='completed' OR (src.status IN ('failed','cancelled') AND " + closedCount + ">0 AND e.step_no+IF(e.position_no<0,1,0)<=" + closedCount + "))"
-
-// SessionTail reads the current summary and the accepted tail in one snapshot.
+// SessionTail reads the current summary and the accepted prior-task tail in one
+// RepeatableRead snapshot, pulling message bodies sequentially from segments
+// and local active.jsonl rather than a per-message entries table.
 func (d *DB) SessionTail(task string) (SessionView, []SessionMessage, error) {
 	return d.sessionTail(task, 32<<20, 100000)
 }
+
 func (d *DB) sessionTail(task string, maxTailBytes int64, maxItems int) (SessionView, []SessionMessage, error) {
 	var v SessionView
 	tx, err := d.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
@@ -44,97 +37,154 @@ func (d *DB) sessionTail(task string, maxTailBytes int64, maxItems int) (Session
 		return v, nil, err
 	}
 	defer tx.Rollback()
+
 	var session string
 	var ord int64
 	if err = tx.QueryRow("SELECT session_id,session_seq FROM tasks WHERE id=?", task).Scan(&session, &ord); err != nil {
 		return v, nil, err
 	}
-	err = tx.QueryRow("SELECT version,covered_through_seq,summary,memory_view FROM context_views WHERE session_id=?", session).Scan(&v.Version, &v.CoveredThroughSeq, &v.Summary, &v.MemoryView)
-	if err != nil && err != sql.ErrNoRows {
+	var committedSeq, archivedSeq int64
+	var summaryRef, memoryRef string
+	if err = tx.QueryRow("SELECT committed_seq,archived_seq,summary_version,summary_covered_seq,summary_ref,memory_ref FROM sessions WHERE id=?", session).Scan(
+		&committedSeq, &archivedSeq, &v.Version, &v.CoveredThroughSeq, &summaryRef, &memoryRef); err != nil {
 		return v, nil, err
 	}
-	var digest string
-	for _, field := range []*string{&v.Summary, &v.MemoryView} {
-		if *field != "" {
-			digest = *field
-			b, e := d.content.GetContent(context.Background(), digest)
-			if e != nil {
-				if errors.Is(e, sessionarchive.ErrContentUnavailable) {
-					var published bool
-					if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM objects o JOIN tasks t ON t.id=o.task_id WHERE t.session_id=? AND o.body_sha=? AND o.archived=1)", session, digest).Scan(&published); err != nil {
-						return v, nil, err
-					}
-					if published {
-						e = publishedError(digest, e)
-					}
-				}
-				return v, nil, e
-			}
-			*field = string(b)
+
+	for _, pair := range []struct {
+		ref string
+		dst *string
+	}{{summaryRef, &v.Summary}, {memoryRef, &v.MemoryView}} {
+		if pair.ref == "" {
+			continue
 		}
+		b, e := d.content.GetContent(context.Background(), pair.ref)
+		if e != nil {
+			if errors.Is(e, sessionarchive.ErrContentUnavailable) {
+				var published bool
+				if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM objects o JOIN tasks t ON t.id=o.task_id WHERE t.session_id=? AND o.body_sha=? AND o.archived=1)", session, pair.ref).Scan(&published); err != nil {
+					return v, nil, err
+				}
+				if published {
+					e = publishedError(pair.ref, e)
+				}
+			}
+			return v, nil, e
+		}
+		*pair.dst = string(b)
 	}
-	// Natural steady-state size is governed by the model's watermark. A newly
-	// migrated session can have years of raw entries and no session-wide summary.
-	// Bound both the query and allocations even when somebody opens such a session.
-	const pageSize = 64
-	after := v.CoveredThroughSeq
-	var size int64
-	var items []SessionMessage
-	entries := entryReader{source: d.reader, content: d.content}
-	if messages := d.snapshotMessages(context.Background(), tx, session, ord-1, after); len(messages) > 0 {
-		if err := entries.seed(messages); err != nil {
+
+	type priorTask struct {
+		status     string
+		closedStep int
+		gapMaxSeq  int64
+		firstSeq   int64
+		lastSeq    int64
+	}
+	rows, err := tx.Query(`SELECT id,status,closed_step,gap_max_seq,first_seq,last_seq
+		FROM tasks WHERE session_id=? AND session_seq<? AND last_seq>? ORDER BY session_seq`,
+		session, ord, v.CoveredThroughSeq)
+	if err != nil {
+		return v, nil, err
+	}
+	eligible := map[string]priorTask{}
+	var minSeq, maxSeq int64
+	for rows.Next() {
+		var id string
+		var pt priorTask
+		if err = rows.Scan(&id, &pt.status, &pt.closedStep, &pt.gapMaxSeq, &pt.firstSeq, &pt.lastSeq); err != nil {
+			rows.Close()
 			return v, nil, err
 		}
+		if pt.gapMaxSeq > v.CoveredThroughSeq {
+			// A prior task with a confirmed lost tail after the summary boundary
+			// cannot contribute a potentially partial tool group to new tasks.
+			continue
+		}
+		if pt.status != "completed" && !((pt.status == "failed" || pt.status == "cancelled") && pt.closedStep > 0) {
+			continue
+		}
+		eligible[id] = pt
+		start := max(pt.firstSeq, v.CoveredThroughSeq+1)
+		if minSeq == 0 || start < minSeq {
+			minSeq = start
+		}
+		if pt.lastSeq > maxSeq {
+			maxSeq = pt.lastSeq
+		}
 	}
-	for {
-		rows, e := tx.Query(`SELECT e.context_seq,e.task_id,`+archiveColumns+` FROM entries e `+archiveJoin+` JOIN tasks src ON src.id=e.task_id WHERE e.session_id=? AND e.context_seq>? AND src.session_seq<? AND `+inheritedEntry+` AND `+noInheritedGap+` ORDER BY e.context_seq LIMIT ?`, session, after, ord, v.CoveredThroughSeq, pageSize)
-		if e != nil {
-			return v, nil, e
-		}
-		count := 0
-		for rows.Next() {
-			var x SessionMessage
-			var row storedEntry
-			if e = rows.Scan(row.scan(&x.Seq, &x.TaskID)...); e != nil {
-				rows.Close()
-				return v, nil, e
-			}
-			x.Message, e = entries.message(context.Background(), session, x.Seq, row)
-			if row.missing && errors.Is(e, sessionarchive.ErrContentUnavailable) {
-				// A partial tool group is not a valid model transcript. Omit all
-				// inherited messages from that task; its metadata remains exportable.
-				rows.Close()
-				return v, nil, fmt.Errorf("inherited task %s contains an unavailable protocol entry at %d: %w", x.TaskID, x.Seq, e)
-			}
-			if e != nil {
-				rows.Close()
-				return v, nil, e
-			}
-			wire, e := json.Marshal(x.Message)
-			if e != nil {
-				rows.Close()
-				return v, nil, e
-			}
-			size += int64(len(wire) + 128)
-			if size > maxTailBytes || len(items) >= maxItems {
-				rows.Close()
-				return v, nil, fmt.Errorf("session %s exceeds the history bootstrap limit (%d bytes or %d entries) at sequence %d; publish a verified prefix summary before retrying (CLOUD_AGENT_CONTEXT.md)", session, maxTailBytes, maxItems, x.Seq)
-			}
-			items = append(items, x)
-			after = x.Seq
-			count++
-		}
-		e = rows.Err()
-		rows.Close()
-		if e != nil {
-			return v, nil, e
-		}
-		if count < pageSize {
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return v, nil, err
+	}
+	if len(eligible) == 0 || minSeq == 0 || maxSeq < minSeq {
+		return v, nil, nil
+	}
+
+	logReader := &sessionLogReader{
+		source:       d.reader,
+		logs:         d.logs,
+		session:      session,
+		committedSeq: committedSeq,
+		archivedSeq:  archivedSeq,
+	}
+	allCompleted := true
+	for _, pt := range eligible {
+		if pt.status != "completed" {
+			allCompleted = false
 			break
 		}
 	}
+	if allCompleted {
+		if view := d.snapshotView(context.Background(), tx, session, ord-1, v.CoveredThroughSeq); view != nil {
+			logReader.seed(view.Messages, view.MessageSeqs)
+		}
+	}
+
+	records, err := logReader.readRange(context.Background(), tx, minSeq, maxSeq)
+	if err != nil {
+		return v, nil, err
+	}
+	var items []SessionMessage
+	var size int64
+	for _, rec := range records {
+		if rec.TaskID == "" {
+			for tid, pt := range eligible {
+				if rec.Seq >= pt.firstSeq && rec.Seq <= pt.lastSeq {
+					rec.TaskID = tid
+					break
+				}
+			}
+		}
+		pt, ok := eligible[rec.TaskID]
+		if !ok {
+			continue
+		}
+		if pt.status != "completed" {
+			effectiveStep := rec.Step
+			if rec.Position < 0 {
+				effectiveStep++
+			}
+			if effectiveStep > pt.closedStep {
+				continue
+			}
+		}
+		if rec.Missing {
+			return v, nil, fmt.Errorf("inherited task %s contains an unavailable protocol record at %d: %w", rec.TaskID, rec.Seq, sessionarchive.ErrContentUnavailable)
+		}
+		wire, e := json.Marshal(rec.Message)
+		if e != nil {
+			return v, nil, e
+		}
+		size += int64(len(wire) + 128)
+		if size > maxTailBytes || len(items) >= maxItems {
+			return v, nil, fmt.Errorf("session %s exceeds the history bootstrap limit (%d bytes or %d entries) at sequence %d; publish a verified prefix summary before retrying", session, maxTailBytes, maxItems, rec.Seq)
+		}
+		items = append(items, SessionMessage{Seq: rec.Seq, Message: rec.Message, TaskID: rec.TaskID})
+	}
 	return v, items, nil
 }
+
 func (d *DB) publishSessionView(tx *sql.Tx, s taskstate.State) error {
 	c := s.Context
 	if c == nil || c.SessionVersion == 0 {
@@ -142,8 +192,7 @@ func (d *DB) publishSessionView(tx *sql.Tx, s taskstate.State) error {
 	}
 	var latest int
 	var cut int64
-	err := tx.QueryRow("SELECT version,covered_through_seq FROM context_views WHERE session_id=? FOR UPDATE", s.SessionID).Scan(&latest, &cut)
-	if err != nil && err != sql.ErrNoRows {
+	if err := tx.QueryRow("SELECT summary_version,summary_covered_seq FROM sessions WHERE id=?", s.SessionID).Scan(&latest, &cut); err != nil {
 		return err
 	}
 	if latest == c.SessionVersion {
@@ -158,41 +207,12 @@ func (d *DB) publishSessionView(tx *sql.Tx, s taskstate.State) error {
 		hash *string
 	}{{c.SessionSummary, &summary}, {c.SessionMemory, &memory}} {
 		if v.text != "" {
-			if _, err = d.objectBytes(tx, s.ID, []byte(v.text)); err != nil {
+			if _, err := d.objectBytes(tx, s.ID, []byte(v.text)); err != nil {
 				return err
 			}
 			*v.hash = taskstate.Hash([]byte(v.text))
 		}
 	}
-	if latest == 0 {
-		_, err = tx.Exec("INSERT INTO context_views(session_id,version,covered_through_seq,summary,memory_view) VALUES(?,?,?,?,?)", s.SessionID, c.SessionVersion, c.CoveredThroughSeq, summary, memory)
-		return err
-	}
-	return changed(tx.Exec("UPDATE context_views SET version=?,covered_through_seq=?,summary=?,memory_view=? WHERE session_id=? AND version=?", c.SessionVersion, c.CoveredThroughSeq, summary, memory, s.SessionID, latest))
-}
-func (d *DB) consumeSteering(tx *sql.Tx, s taskstate.State) error {
-	if len(s.SteeringIDs) == 0 {
-		return nil
-	}
-	if len(s.SteeringIDs) > len(s.Messages) {
-		return fmt.Errorf("missing steering messages")
-	}
-	var pos int
-	if err := tx.QueryRow("SELECT LEAST(0,COALESCE(MIN(position_no),0)) FROM entries WHERE task_id=? AND step_no=?", s.ID, s.CompletedSteps).Scan(&pos); err != nil {
-		return err
-	}
-	for i, id := range s.SteeringIDs {
-		m := s.Messages[len(s.Messages)-len(s.SteeringIDs)+i]
-		if m.Role != "user" || m.Content == nil {
-			return fmt.Errorf("invalid steering message")
-		}
-		if err := changed(tx.Exec("UPDATE control_requests SET applied=1 WHERE id=? AND task_id=? AND kind='steer' AND applied=0", id, s.ID)); err != nil {
-			return err
-		}
-		pos--
-		if err := d.insertEntry(tx, s.ID, s.CompletedSteps, pos, m); err != nil {
-			return err
-		}
-	}
-	return nil
+	return changed(tx.Exec("UPDATE sessions SET summary_version=?,summary_covered_seq=?,summary_ref=?,memory_ref=? WHERE id=? AND summary_version=?",
+		c.SessionVersion, c.CoveredThroughSeq, summary, memory, s.SessionID, latest))
 }

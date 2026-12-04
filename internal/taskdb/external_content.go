@@ -12,7 +12,7 @@ import (
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
-// ContentStore commits immutable files locally before their identifiers can enter SQL.
+// ContentStore commits immutable discrete objects locally before their hashes enter SQL.
 type ContentStore interface {
 	PutContent(context.Context, []byte) (string, error)
 	GetContent(context.Context, string) ([]byte, error)
@@ -29,6 +29,7 @@ func publishedError(hash string, err error) error {
 	}
 	return err
 }
+
 func readMessage(ctx context.Context, c ContentStore, hash string) (taskstate.Message, error) {
 	var m taskstate.Message
 	if c == nil {
@@ -45,22 +46,11 @@ func readMessage(ctx context.Context, c ContentStore, hash string) (taskstate.Me
 	return m, err
 }
 
-func (d *DB) ReadEntry(ctx context.Context, task string, step, pos int) (taskstate.Message, error) {
-	var s storedEntry
-	var session string
-	var seq int64
-	if err := d.QueryRowContext(ctx, "SELECT e.session_id,e.context_seq,"+archiveColumns+" FROM entries e "+archiveJoin+" WHERE task_id=? AND step_no=? AND position_no=?", task, step, pos).Scan(s.scan(&session, &seq)...); err != nil {
-		return taskstate.Message{}, err
-	}
-	reader := entryReader{source: d.reader, content: d.content}
-	return reader.message(ctx, session, seq, s)
-}
-
 func (d *DB) PendingContent(ctx context.Context, session string, limit int) ([]string, error) {
 	if limit <= 0 || limit > 4096 {
 		return nil, fmt.Errorf("invalid content page limit")
 	}
-	rows, err := d.QueryContext(ctx, "SELECT DISTINCT o.body_sha FROM objects o JOIN tasks t ON t.id=o.task_id WHERE t.session_id=? AND o.archived=0 AND o.body_sha IS NOT NULL ORDER BY o.body_sha LIMIT ?", session, limit)
+	rows, err := d.QueryContext(ctx, "SELECT DISTINCT o.body_sha FROM objects o JOIN tasks t ON t.id=o.task_id WHERE t.session_id=? AND o.archived=0 ORDER BY o.body_sha LIMIT ?", session, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -75,6 +65,7 @@ func (d *DB) PendingContent(ctx context.Context, session string, limit int) ([]s
 	}
 	return ids, rows.Err()
 }
+
 func (d *DB) MarkContentArchived(ctx context.Context, session string, ids []string) error {
 	if len(ids) == 0 {
 		return nil
@@ -93,8 +84,15 @@ func (d *DB) MarkContentArchived(ctx context.Context, session string, ids []stri
 	return err
 }
 
-// RecoveryControl loads the authoritative execution facts without opening ordinary
-// message files. The initial user input was durably handed off before admission.
+// TaskSeqBounds returns the first and last log sequence numbers assigned to task.
+func (d *DB) TaskSeqBounds(ctx context.Context, id string) (first, last int64, err error) {
+	err = d.QueryRowContext(ctx, "SELECT first_seq,last_seq FROM tasks WHERE id=?", id).Scan(&first, &last)
+	return first, last, err
+}
+
+// RecoveryControl loads authoritative execution control facts without opening
+// ordinary session log files. The initial user input was durably published
+// before admission.
 func (d *DB) RecoveryControl(id string) (taskstate.State, error) {
 	tx, err := d.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
@@ -102,7 +100,8 @@ func (d *DB) RecoveryControl(id string) (taskstate.State, error) {
 	}
 	defer tx.Rollback()
 	var b []byte
-	if err := tx.QueryRow("SELECT c.payload FROM tasks t JOIN task_checkpoints c ON c.task_id=t.id AND c.revision=t.reported_revision WHERE t.id=?", id).Scan(&b); err != nil {
+	var firstSeq int64
+	if err := tx.QueryRow("SELECT c.payload,t.first_seq FROM tasks t JOIN task_checkpoints c ON c.task_id=t.id AND c.revision=t.reported_revision WHERE t.id=?", id).Scan(&b, &firstSeq); err != nil {
 		return taskstate.State{}, err
 	}
 	var c compactCheckpoint
@@ -125,6 +124,7 @@ func (d *DB) RecoveryControl(id string) (taskstate.State, error) {
 		}
 		c.State.Goal = *m.Content
 	}
+	c.State.FirstSeq = firstSeq
 	return c.State, nil
 }
 
@@ -163,26 +163,22 @@ func (d *DB) PauseLeaseForEvidence(ctx context.Context, l Lease, reason string) 
 	return tx.Commit()
 }
 
-// A missing file is confirmed only by the leased recovery path, never by a background
-// scanner that happens to run on another machine. A storage outage is not a gap.
-func (d *DB) MarkUnavailableTail(ctx context.Context, l Lease) error {
-	type candidate struct {
-		key string
-		seq int64
-	}
-	var missing []candidate
-	rows, err := d.QueryContext(ctx, "SELECT message_hash,context_seq FROM entries WHERE task_id=? AND archive_first IS NULL AND confirmed_missing=0 AND NOT (step_no=0 AND position_no=0) UNION ALL SELECT DISTINCT o.body_sha,0 FROM objects o JOIN tasks t ON t.id=o.task_id WHERE t.id=? AND o.archived=0 AND o.body_sha IS NOT NULL", l.TaskID, l.TaskID)
+// MarkUnavailableTail confirms lost unarchived discrete objects (archived=2)
+// and records gap_max_seq on the task. Only the leased takeover path calls this.
+func (d *DB) MarkUnavailableTail(ctx context.Context, l Lease, gapMaxSeq int64) error {
+	var missingObjs []string
+	rows, err := d.QueryContext(ctx, "SELECT DISTINCT body_sha FROM objects WHERE task_id=? AND archived=0", l.TaskID)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
-		var x candidate
-		if err = rows.Scan(&x.key, &x.seq); err != nil {
+		var sha string
+		if err = rows.Scan(&sha); err != nil {
 			rows.Close()
 			return err
 		}
-		if _, err = d.content.GetContent(ctx, x.key); errors.Is(err, sessionarchive.ErrContentUnavailable) {
-			missing = append(missing, x)
+		if _, err = d.content.GetContent(ctx, sha); errors.Is(err, sessionarchive.ErrContentUnavailable) {
+			missingObjs = append(missingObjs, sha)
 		} else if err != nil {
 			rows.Close()
 			return err
@@ -201,9 +197,9 @@ func (d *DB) MarkUnavailableTail(ctx context.Context, l Lease) error {
 	if err = d.checkRecoveryLease(ctx, tx, l); err != nil {
 		return err
 	}
-	if len(missing) == 0 {
+	if gapMaxSeq == 0 && len(missingObjs) == 0 {
 		var marked bool
-		err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM entries WHERE task_id=? AND confirmed_missing=1) OR EXISTS(SELECT 1 FROM objects o JOIN tasks t ON t.id=o.task_id WHERE t.id=? AND o.archived=2)", l.TaskID, l.TaskID).Scan(&marked)
+		err = tx.QueryRowContext(ctx, "SELECT (gap_max_seq>0) OR EXISTS(SELECT 1 FROM objects WHERE task_id=? AND archived=2) FROM tasks WHERE id=?", l.TaskID, l.TaskID).Scan(&marked)
 		if err != nil {
 			return err
 		}
@@ -211,24 +207,42 @@ func (d *DB) MarkUnavailableTail(ctx context.Context, l Lease) error {
 			return sql.ErrNoRows
 		}
 	}
-
-	for _, x := range missing {
-		if x.seq != 0 {
-			_, err = tx.ExecContext(ctx, "UPDATE entries SET confirmed_missing=1 WHERE session_id=? AND context_seq=? AND message_hash=? AND archive_first IS NULL", l.SessionID, x.seq, x.key)
-		} else {
-			_, err = tx.ExecContext(ctx, "UPDATE objects o JOIN tasks t ON t.id=o.task_id SET o.archived=2 WHERE t.id=? AND o.body_sha=? AND o.archived=0", l.TaskID, x.key)
+	if gapMaxSeq > 0 {
+		if _, err = tx.ExecContext(ctx, "UPDATE tasks SET gap_max_seq=GREATEST(gap_max_seq,?) WHERE id=?", gapMaxSeq, l.TaskID); err != nil {
+			return err
 		}
-		if err != nil {
+	}
+	for _, sha := range missingObjs {
+		if _, err = tx.ExecContext(ctx, "UPDATE objects SET archived=2 WHERE task_id=? AND body_sha=? AND archived=0", l.TaskID, sha); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-// RestoreSessionView rewinds the compression boundary with its summary bytes.
-// Only the lease holder may discard a newer unpublished view. Immutable entries
-// retain their original sequence numbers, even across a lost tail.
+// RestoreSessionView rewinds the session summary ONLY if the current summary
+// belonged to the lost unarchived tail. An already-archived valid summary
+// (covered <= archived_seq and readable from COS) is never discarded.
 func (d *DB) RestoreSessionView(ctx context.Context, l Lease, ref SnapshotRef, base *taskstate.Context) error {
+	// Check readability of the current summary outside the write transaction.
+	var curVer int
+	var curCut, curArch int64
+	var curSumRef, curMemRef string
+	if err := d.QueryRowContext(ctx, "SELECT summary_version,summary_covered_seq,summary_ref,memory_ref,archived_seq FROM sessions WHERE id=?", l.SessionID).Scan(
+		&curVer, &curCut, &curSumRef, &curMemRef, &curArch); err != nil {
+		return err
+	}
+	curReadable := false
+	if curVer > 0 && curCut <= curArch && curSumRef != "" {
+		if _, err := d.content.GetContent(ctx, curSumRef); err == nil {
+			if curMemRef == "" {
+				curReadable = true
+			} else if _, err := d.content.GetContent(ctx, curMemRef); err == nil {
+				curReadable = true
+			}
+		}
+	}
+
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -248,16 +262,21 @@ func (d *DB) RestoreSessionView(ctx context.Context, l Lease, ref SnapshotRef, b
 		return ErrConflict
 	}
 	var latest int
-	var cut int64
-	err = tx.QueryRowContext(ctx, "SELECT version,covered_through_seq FROM context_views WHERE session_id=? FOR UPDATE", l.SessionID).Scan(&latest, &cut)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
+	var cut, arch int64
+	var sumRef, memRef string
+	if err = tx.QueryRowContext(ctx, "SELECT summary_version,summary_covered_seq,summary_ref,memory_ref,archived_seq FROM sessions WHERE id=?", l.SessionID).Scan(
+		&latest, &cut, &sumRef, &memRef, &arch); err != nil {
 		return err
 	}
+	if latest == 0 {
+		return tx.Commit()
+	}
+	// Preserve any valid, already-archived summary even if snapshot lagged behind.
+	if curReadable && latest == curVer && cut == curCut && sumRef == curSumRef && memRef == curMemRef && cut <= arch {
+		return tx.Commit()
+	}
 	if base == nil || base.SessionVersion == 0 {
-		_, err = tx.ExecContext(ctx, "DELETE FROM context_views WHERE session_id=?", l.SessionID)
+		_, err = tx.ExecContext(ctx, "UPDATE sessions SET summary_version=0,summary_covered_seq=0,summary_ref='',memory_ref='' WHERE id=?", l.SessionID)
 	} else {
 		if ref.Object.Key == "" || base.CoveredThroughSeq > ref.Through || base.SessionVersion > latest || base.CoveredThroughSeq > cut || base.SessionSummary == "" {
 			return ErrConflict
@@ -275,7 +294,8 @@ func (d *DB) RestoreSessionView(ctx context.Context, l Lease, ref SnapshotRef, b
 		if _, err = d.objectBytes(tx, l.TaskID, []byte(base.SessionSummary)); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, "UPDATE context_views SET version=?,covered_through_seq=?,summary=?,memory_view=? WHERE session_id=?", base.SessionVersion, base.CoveredThroughSeq, taskstate.Hash([]byte(base.SessionSummary)), mem, l.SessionID)
+		_, err = tx.ExecContext(ctx, "UPDATE sessions SET summary_version=?,summary_covered_seq=?,summary_ref=?,memory_ref=? WHERE id=?",
+			base.SessionVersion, base.CoveredThroughSeq, taskstate.Hash([]byte(base.SessionSummary)), mem, l.SessionID)
 	}
 	if err != nil {
 		return err

@@ -3,6 +3,10 @@ package taskdb
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"strings"
+
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
 )
 
 type PriorTurn struct{ ID, Question, Answer string }
@@ -41,20 +45,50 @@ func (d *DB) OlderCompleted(task string) ([]PriorTurn, error) {
 	}
 	return turns, nil
 }
+
+// FinalAnswer loads a completed task's final assistant message directly from
+// tasks.final_answer_ref (discrete object), falling back to the task's last
+// log record if needed.
 func (d *DB) FinalAnswer(id string) (string, error) {
 	if !d.mysql {
 		return "", sql.ErrNoRows
 	}
-	var step int
-	if err := d.QueryRow("SELECT step FROM tasks WHERE id=? AND status='completed'", id).Scan(&step); err != nil {
+	var session, ref string
+	var lastSeq, committed, archived int64
+	if err := d.QueryRow(`SELECT t.session_id,t.final_answer_ref,t.last_seq,s.committed_seq,s.archived_seq
+		FROM tasks t JOIN sessions s ON s.id=t.session_id
+		WHERE t.id=? AND t.status='completed'`, id).Scan(&session, &ref, &lastSeq, &committed, &archived); err != nil {
 		return "", err
 	}
-	m, err := d.ReadEntry(context.Background(), id, step, 0)
+	ctx := context.Background()
+	if hash, ok := strings.CutPrefix(ref, contentReferencePrefix); ok && hash != "" {
+		m, err := readMessage(ctx, d.content, hash)
+		if err == nil {
+			if m.Content == nil {
+				return "", nil
+			}
+			return *m.Content, nil
+		}
+		if !errors.Is(err, sessionarchive.ErrContentUnavailable) || lastSeq <= 0 {
+			return "", err
+		}
+	}
+	if lastSeq <= 0 {
+		return "", sql.ErrNoRows
+	}
+	reader := &sessionLogReader{
+		source:       d.reader,
+		logs:         d.logs,
+		session:      session,
+		committedSeq: committed,
+		archivedSeq:  archived,
+	}
+	recs, err := reader.readRange(ctx, d.DB, lastSeq, lastSeq)
 	if err != nil {
 		return "", err
 	}
-	if m.Content == nil {
+	if recs[0].Missing || recs[0].Message.Content == nil {
 		return "", nil
 	}
-	return *m.Content, nil
+	return *recs[0].Message.Content, nil
 }

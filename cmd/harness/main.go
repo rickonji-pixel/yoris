@@ -258,7 +258,7 @@ func execute(ctx context.Context, args []string) (runErr error) {
 	switch args[0] {
 	case "controls", "decide", "cancel", "archive", "resolve", "resume":
 		if len(args) > 1 && (o.project != "" || o.session != "") {
-			task, err := db.Task(args[1])
+			task, err := db.TaskMetadata(args[1])
 			if err != nil {
 				return err
 			}
@@ -355,7 +355,7 @@ func execute(ctx context.Context, args []string) (runErr error) {
 		if len(args) != 2 {
 			return fmt.Errorf("usage: harness cancel <task-id>")
 		}
-		if _, e := db.Task(args[1]); e != nil {
+		if _, e := db.TaskMetadata(args[1]); e != nil {
 			return e
 		}
 		return db.Cancel(args[1])

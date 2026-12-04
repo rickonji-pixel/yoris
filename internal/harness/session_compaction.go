@@ -100,7 +100,7 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 	}
 	reserve := strings.Repeat("x", 3*cfg.SummaryTokens)
 	// Prefer a raw recent group. A large final tool batch can otherwise make
-	// forward progress impossible even though it is already safely in entries.
+	// forward progress impossible even though it is already safely in the session log.
 	if groups[keep-1].End == len(raw) {
 		if keep == 1 && before < cfg.InputBudget {
 			return nil
@@ -119,10 +119,12 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 		}
 	}
 	cut := groups[lo-1].End
-	seq, goalCovered, err := d.DB.SessionCut(ctx, s.ID, c.CoveredThroughSeq, cut, raw[cut-1])
-	if err != nil {
-		return err
+	cutIdx := start + cut - 1
+	if cutIdx >= len(s.MessageSeqs) || s.MessageSeqs[cutIdx] <= c.CoveredThroughSeq {
+		return fmt.Errorf("compression cut sequence unavailable at %d", cutIdx)
 	}
+	seq := s.MessageSeqs[cutIdx]
+	goalCovered := s.FirstSeq > 0 && seq >= s.FirstSeq
 	a.Runner.event(Event{Type: "context_compacting", Message: fmt.Sprintf("正在压缩 %d 组会话历史", lo)})
 	selected := make([]contextmgr.Group, lo)
 	for i, g := range groups[:lo] {
@@ -173,7 +175,16 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 		}
 		s.AddObject(o)
 	}
+	nextSeqs := make([]int64, 0, len(next))
+	nextSeqs = append(nextSeqs, 0, 0, 0) // system, memory, summary
+	if pinned {
+		nextSeqs = append(nextSeqs, 0) // pinned goal
+	}
+	if start+cut < len(s.MessageSeqs) {
+		nextSeqs = append(nextSeqs, s.MessageSeqs[start+cut:]...)
+	}
 	s.Messages = next
+	s.MessageSeqs = nextSeqs
 	c.SessionVersion++
 	c.CoveredThroughSeq = seq
 	c.SessionSummary = summary

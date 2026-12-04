@@ -147,7 +147,7 @@ func (d *DB) taskColumns() string {
 	return base + ",archive_key,archived_revision,archive_hash,archive_status,upload_revision,upload_hash"
 }
 
-func (d *DB) scanTask(row interface{ Scan(...any) error }) (Task, error) {
+func (d *DB) scanTaskFields(row interface{ Scan(...any) error }) (Task, error) {
 	var t Task
 	fields := []any{&t.ProjectID, &t.Created, &t.ID, &t.SessionID, &t.Goal, &t.Status, &t.PauseReason, &t.Step, &t.Phase, &t.Owner, &t.Revision, &t.Error, &t.Updated}
 	if !d.mysql {
@@ -155,6 +155,11 @@ func (d *DB) scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		fields = append(fields, &t.Key, &t.ArchivedRevision, &t.Hash, &t.ArchiveStatus, &t.UploadRevision, &t.UploadHash)
 	}
 	e := row.Scan(fields...)
+	return t, e
+}
+
+func (d *DB) scanTask(row interface{ Scan(...any) error }) (Task, error) {
+	t, e := d.scanTaskFields(row)
 	if e == nil && d.mysql {
 		t.Goal, e = d.resolveGoal(context.Background(), t.Goal)
 		if e != nil && (t.PauseReason == "input_unavailable" || t.PauseReason == "input_retry") {
@@ -166,6 +171,14 @@ func (d *DB) scanTask(row interface{ Scan(...any) error }) (Task, error) {
 }
 func (d *DB) Task(id string) (Task, error) {
 	return d.scanTask(d.QueryRow(`SELECT `+d.taskColumns()+` FROM tasks WHERE id=?`, id))
+}
+
+// TaskMetadata reads control and ownership information without loading any
+// external content. Goal is intentionally empty; display callers use Task.
+func (d *DB) TaskMetadata(id string) (Task, error) {
+	t, err := d.scanTaskFields(d.QueryRow(`SELECT `+d.taskColumns()+` FROM tasks WHERE id=?`, id))
+	t.Goal = ""
+	return t, err
 }
 func (d *DB) Tasks() ([]Task, error) {
 	return d.listTasks(`ORDER BY updated_at DESC LIMIT 100`)
@@ -227,14 +240,15 @@ func changed(r sql.Result, e error) error {
 }
 
 type Control struct {
-	Step     int             `json:"step_no"`
-	ID       string          `json:"id"`
-	TaskID   string          `json:"task_id"`
-	Kind     string          `json:"kind"`
-	Binding  string          `json:"binding"`
-	Payload  json.RawMessage `json:"payload"`
-	Decision string          `json:"decision"`
-	Applied  bool            `json:"applied"`
+	Step       int             `json:"step_no"`
+	ID         string          `json:"id"`
+	TaskID     string          `json:"task_id"`
+	Kind       string          `json:"kind"`
+	Binding    string          `json:"binding"`
+	Payload    json.RawMessage `json:"payload"`
+	Decision   string          `json:"decision"`
+	Applied    bool            `json:"applied"`
+	AppliedSeq int64           `json:"applied_seq,omitempty"`
 }
 
 // Runtime-originated decisions must use RequestOwned if they hold a MySQL grant.
@@ -290,7 +304,7 @@ func (d *DB) Request(c Control) error {
 	if e != nil {
 		return e
 	}
-	saved, e := d.Control(c.ID)
+	saved, e := d.ControlMetadata(c.ID)
 	if e != nil {
 		return e
 	}
@@ -309,7 +323,7 @@ func (d *DB) CompleteApprovals(task string, step int, callID string) error {
 	return e
 }
 func (d *DB) Decide(id, task, decision string) error {
-	c, e := d.Control(id)
+	c, e := d.ControlMetadata(id)
 	if e != nil {
 		return e
 	}
@@ -323,17 +337,26 @@ func (d *DB) Decide(id, task, decision string) error {
 	r, e := d.Exec(`UPDATE control_requests SET decision=? WHERE id=? AND task_id=? AND decision='' AND applied=0`, decision, id, task)
 	return changed(r, e)
 }
-func (d *DB) Control(id string) (Control, error) {
+
+func (d *DB) controlColumns() string {
+	if d.mysql {
+		return `id,task_id,kind,binding,step_no,payload,decision,applied,applied_seq`
+	}
+	return `id,task_id,kind,binding,step_no,payload,decision,applied,0`
+}
+
+// ControlMetadata reads decision and binding state without loading external
+// payloads from local disk or COS. Polling loops and Decide use this path.
+func (d *DB) ControlMetadata(id string) (Control, error) {
 	var c Control
 	var p string
-	e := d.QueryRow(`SELECT id,task_id,kind,binding,step_no,payload,decision,applied FROM control_requests WHERE id=?`, id).Scan(&c.ID, &c.TaskID, &c.Kind, &c.Binding, &c.Step, &p, &c.Decision, &c.Applied)
-	if e == nil {
-		c.Payload, e = d.resolvedControlPayload(c, p)
-	}
+	e := d.QueryRow(`SELECT `+d.controlColumns()+` FROM control_requests WHERE id=?`, id).Scan(&c.ID, &c.TaskID, &c.Kind, &c.Binding, &c.Step, &p, &c.Decision, &c.Applied, &c.AppliedSeq)
 	return c, e
 }
-func (d *DB) Controls(task string) ([]Control, error) {
-	rows, e := d.Query(`SELECT id,task_id,kind,binding,step_no,payload,decision,applied FROM control_requests WHERE task_id=? AND kind<>'steer' AND applied=0 ORDER BY created_at`, task)
+
+// ControlsMetadata lists pending controls without loading external payloads.
+func (d *DB) ControlsMetadata(task string) ([]Control, error) {
+	rows, e := d.Query(`SELECT `+d.controlColumns()+` FROM control_requests WHERE task_id=? AND kind<>'steer' AND applied=0 ORDER BY created_at`, task)
 	if e != nil {
 		return nil, e
 	}
@@ -342,7 +365,34 @@ func (d *DB) Controls(task string) ([]Control, error) {
 	for rows.Next() {
 		var c Control
 		var p string
-		if e = rows.Scan(&c.ID, &c.TaskID, &c.Kind, &c.Binding, &c.Step, &p, &c.Decision, &c.Applied); e != nil {
+		if e = rows.Scan(&c.ID, &c.TaskID, &c.Kind, &c.Binding, &c.Step, &p, &c.Decision, &c.Applied, &c.AppliedSeq); e != nil {
+			return nil, e
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) Control(id string) (Control, error) {
+	var c Control
+	var p string
+	e := d.QueryRow(`SELECT `+d.controlColumns()+` FROM control_requests WHERE id=?`, id).Scan(&c.ID, &c.TaskID, &c.Kind, &c.Binding, &c.Step, &p, &c.Decision, &c.Applied, &c.AppliedSeq)
+	if e == nil {
+		c.Payload, e = d.resolvedControlPayload(c, p)
+	}
+	return c, e
+}
+func (d *DB) Controls(task string) ([]Control, error) {
+	rows, e := d.Query(`SELECT `+d.controlColumns()+` FROM control_requests WHERE task_id=? AND kind<>'steer' AND applied=0 ORDER BY created_at`, task)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := []Control{}
+	for rows.Next() {
+		var c Control
+		var p string
+		if e = rows.Scan(&c.ID, &c.TaskID, &c.Kind, &c.Binding, &c.Step, &p, &c.Decision, &c.Applied, &c.AppliedSeq); e != nil {
 			return nil, e
 		}
 		c.Payload, e = d.resolvedControlPayload(c, p)

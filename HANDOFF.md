@@ -1,3 +1,23 @@
+## 2026-12-04 v6 存储架构重构（顺序 WAL 切段 + 离散对象分桶 + 9 表）
+
+最新整体方案见 [SESSION_STORAGE.md](outputs/SESSION_STORAGE.md) 与 [DESIGN.md](outputs/DESIGN.md)，优先于下方 v5 及更早记录。按路线 1 将 v5 重构为分层存储：普通顺序对话流只写 `<home>/sessions/<sha256(session_id)>/active.jsonl`（按 `sessions.committed_seq` 截断脏尾），后台封段传 COS 并落有界本地缓存 `sealed_<first>_<last>.jsonl`（默认 16 段 / 16 MiB 最旧段优先淘汰）+ 单文件 `snapshot.json`；仅离散交接/随机读对象（`goal`/`steer`/审批恢复正文/副作用冻结参数/大工具结果/摘要/笔记/探针/`final_answer`）进 `objects/<sha[:2]>/<sha>`。MySQL 从 13 表精简为 9 表，删除 `entries`、`model_attempts`、`context_views`、`session_snapshots`，水位/摘要/快照并入 `sessions`，任务边界与最终答复引用并入 `tasks`，已消费提醒序号记入 `control_requests.applied_seq`。
+
+同步修复 v5 遗留缺陷：接入层不写 WAL、不推进 `committed_seq`，禁止 `reported_revision=0` 排队任务发布空快照或冷接管清空前序有效摘要；压缩切点改为运行时 `State.MessageSeqs` O(1) 直取，消除丢尾 + `RecoveryNotice` 后 SQL `OFFSET` 错位；修复 `ClaimNext` SQL 括号；大工具结果改为本地落盘异步传 COS；`PublishSnapshot` 返回精确被替换旧对象；补齐 `ControlMetadata`/`ControlsMetadata` 使审批轮询/决定/取消全面脱离正文与 COS；定时归档改为本机 `HasActive` 局部扫描。
+
+阅读入口：`internal/sessionarchive/{local.go,archive.go,content.go}`、`internal/taskdb/{schema.go,migration_mysql.go,runtime_mysql.go,context_refs.go,archive_reader.go,session_archive.go,session_context.go,session_recovery.go}`、`internal/sessionpersist/{archive.go,takeover.go}`、`internal/harness/{checkpoint.go,session_compaction.go,task_objects.go}`。
+
+验收：隔离临时 MySQL 8.4.11 下，全仓 `go test -race -p 1 -count=1 ./...`（13 个有测试包全通过，0 失败/0 竞态）、`go vet ./...` 与构建 `.work/yoris-v6` 均通过；双 worker 真实进程强杀接管冒烟通过（`alpha` SIGKILL 后 `beta` 5.92 秒接管，租约代次 1→2，复用原回执，`active.jsonl` 工具回执与最终回复各 1 条、`final_answer_ref` 非空，2 任务完成）。日志 `.work/v6-full-tests.log`、`.work/v6-vet.log`、`.work/v6-workers.log`。未调用真实模型/COS，未重启既有服务，源码未提交。v6 要求新库并拒绝直接打开 v1–v5；离散 `objects/` 本地淘汰、孤儿对象全局 GC 及历史检索尚未实现。
+
+## 2026-12-01 v5 存储与恢复修复
+
+最新整体方案见 [SESSION_STORAGE.md](outputs/SESSION_STORAGE.md)，优先于下方旧版记录。正文在本地/COS，MySQL 保存控制状态与引用；默认接入与 worker 同进程，独立执行器不变。已修复：冷接管遗漏已消费提醒、派发前上传阻塞续租、已封段正文跳过本地、取消依赖COS、完整回执因步骤计数滞后被误判缺失。
+
+阅读入口：`internal/taskdb/call_inputs.go`（事务外发布参数）、`archive_reader.go`（本地优先）、`session_recovery.go` 与 `internal/sessionpersist/takeover.go`（有序补回及副作用证据）、`TaskMetadata`（控制不读正文）。正式回归包含慢上传与取消/换owner/参数变化、提醒不漏不重、证据缺失不重做、离线同盘恢复及HTTP/CLI取消。
+
+隔离 MySQL 8.4.11 的全仓 Go race、vet、构建通过。两个真实 worker 并发领取、强杀、接管验收通过，5.95 秒接管且工具回执不重复。运行入口 `.work/yoris-v5-fix`；复验设置专用 `TASKDB_TEST_MYSQL_DSN`、`TASKDB_MIGRATION_TEST_MYSQL_DSN` 和空 `HARNESS_CONFIG` 后运行 `go test -race -p 1 -count=1 ./...`，双进程用 `scripts/mysql_workers_smoke.py`。日志 `.work/v5-fix-*.log`。
+
+未调用真实模型/COS，未重启现有服务，源码未提交。v5 仍要求新数据库，没有 v1–v4 离线迁移；历史搜索、本地正文自动淘汰和孤儿对象回收仍未实现。不要将共享持久目录进程接管等同于沙盒工作区或后台进程自动换机恢复。
+
 ## 2026-11-24 运行审查与真实交付验收
 
 修复了取消与完成并发时的状态冲突、审批写入失败误记拒绝、大整数恢复及网页展示、SQLite 取消后的补档和归档队列阻塞。修正新会话刷新串任务、返回活动会话时未接回事件、环境变量单独配置时启动失效，以及发布包缺少沙盒构建文件、示例插件沿用旧包。真实 Chrome、MySQL、SQLite、Docker 和真实 COS 读回均有验收。原 8764 常驻服务保留，隔离启动见[运行说明](outputs/README.md)。

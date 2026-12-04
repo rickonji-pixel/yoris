@@ -34,6 +34,11 @@ func TestCollectSnapshotOnlyAfterCatalogCommit(t *testing.T) {
 	if err := db.Claim(s, "writer"); err != nil {
 		t.Fatal(err)
 	}
+	s.Status, s.Revision = "running", 1
+	s.Messages = []taskstate.Message{{Role: "user", Content: &s.Goal}}
+	if err := db.SaveRuntime(&s, "writer", nil, false); err != nil {
+		t.Fatal(err)
+	}
 	if err := a.Flush(ctx, id, true); err != nil {
 		t.Fatal(err)
 	}
@@ -54,9 +59,12 @@ func TestCollectSnapshotOnlyAfterCatalogCommit(t *testing.T) {
 	if err != nil || ref != prev || len(c.deletes) != 0 || c.objects[prev.Object.Key] == nil {
 		t.Fatal("failed publication removed authoritative snapshot", ref, err)
 	}
-	s.Status = "running"
-	s.Messages = []taskstate.Message{{Role: "user", Content: &s.Goal}}
-	if err = db.SaveRuntime(s, "writer", nil, false); err != nil {
+	s.Status = "completed"
+	answer := "done"
+	s.CompletedSteps = 1
+	s.Messages = append(s.Messages, taskstate.Message{Role: "assistant", Content: &answer})
+	s.MessageSeqs = append(s.MessageSeqs, 0)
+	if err = db.SaveRuntime(&s, "writer", nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if err = a.Flush(ctx, id, true); err != nil {

@@ -44,7 +44,7 @@ func loadSessionCheckpoint(s *Store, id string, db *taskdb.DB, cloud archive.Sto
 // ArchiveSessionForTask publishes accepted records without claiming the task
 // or changing its execution status. This is safe while another worker runs it.
 func ArchiveSessionForTask(ctx context.Context, s *Store, db *taskdb.DB, id string) error {
-	row, err := db.Task(id)
+	row, err := db.TaskMetadata(id)
 	if err != nil {
 		return err
 	}
