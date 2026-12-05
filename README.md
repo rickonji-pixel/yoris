@@ -47,3 +47,4 @@ sh scripts/start.sh --home "$HOME/.yoris"
 - [存储与恢复设计（v6）](docs/storage.md)：三层存储架构（MySQL 9 表 + 顺序 WAL/封段 + 离散大对象）、上下文压缩、主流程 `inflight` 恢复与跨机冷接管。
 - [Docker 沙盒与权限模型](docs/sandbox.md)：默认工作区隔离、常驻基础容器、动态权限申请（`request_permissions`）与受控出口代理。
 - [MCP 插件协议与审批边界](docs/mcp-plugins.md)：stdio MCP 发现/调用、`plugin.json` 安装清单与审核规则。
+- [演进路线（Roadmap）](docs/roadmap.md)：下一阶段 5 项核心目标（Eval、三层压缩与 Prompt Caching、Agentic 历史检索、Skills + Subagent、长期记忆）。
