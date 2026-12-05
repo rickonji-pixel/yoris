@@ -12,19 +12,12 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def main():
-    files = [ROOT / name for name in ('go.mod', 'go.sum', '.gitignore', 'README.md', 'TASK_BRIEF.md', 'HANDOFF.md')]
-    for folder in ('cmd', 'internal', 'plugins', 'examples', 'scripts', 'tests'):
+    files = [ROOT / name for name in ('go.mod', 'go.sum', '.gitignore', 'README.md', 'AGENTS.md')]
+    for folder in ('cmd', 'internal', 'docs', 'plugins', 'examples', 'scripts', 'tests'):
         files += [p for p in (ROOT / folder).rglob('*')
                   if p.is_file() and p.suffix != '.pyc' and '__pycache__' not in p.parts]
-    files += [ROOT / 'outputs' / name for name in
-              ('yoris', 'harness', 'README.md', 'PLUGIN_PROTOCOL.md', 'DESIGN.md', 'EVIDENCE.md', 'REVIEW_FIXES.md', 'WEB_GUIDE.md', 'WEB_EVIDENCE.md')]
-    files += [ROOT / 'outputs' / name for name in ('OPTIMIZATION_NOTES.md', 'RUNTIME_ANALYSIS.md', 'TOOL_RUNTIME_FIXES.md', 'DISCOVERY_GUIDE.md', 'DISCOVERY_EVIDENCE.md') if (ROOT / 'outputs' / name).is_file()]
+    files += [ROOT / 'outputs' / name for name in ('yoris', 'harness') if (ROOT / 'outputs' / name).is_file()]
     files += [ROOT / 'sandbox/Dockerfile']
-    files += [ROOT / 'outputs' / name for name in (
-        'SANDBOX.md', 'EXECUTOR.md', 'RECOVERY.md', 'HARNESS_KEY_POINTS.md', 'CLOUD_AGENT_CONTEXT.md')]
-    files += sorted((ROOT / 'outputs/figures').glob('*.svg'))
-    files += [ROOT / 'review' / 'README.md']
-    files += [ROOT / 'review' / 'runtime-tools-20261104-1533.md']
     files += list((ROOT / 'outputs' / 'reports').glob('*.md'))
     # Build the two example install packages from the same sources as the host.
     # Cached ZIPs in outputs/plugins may still contain the old plugin protocol.
@@ -69,8 +62,9 @@ def main():
                        pathlib.PurePosixPath(n).is_absolute() for n in names)
         for name in ('cmd/harness/main.go', 'plugins/workspace/main.py',
                      'plugins/reports/main.py', 'examples/echo-plugin/plugin.json',
-                     'outputs/harness', 'outputs/README.md', 'outputs/PLUGIN_PROTOCOL.md',
-                     'sandbox/Dockerfile', 'outputs/SANDBOX.md', 'internal/webapp/static/wire-json.js'):
+                     'README.md', 'AGENTS.md', 'docs/architecture.md', 'docs/storage.md',
+                     'docs/sandbox.md', 'docs/mcp-plugins.md',
+                     'sandbox/Dockerfile', 'internal/webapp/static/wire-json.js'):
             assert name in names, name
     target = ROOT / 'outputs/harness-source.zip'
     os.replace(temporary, target)
