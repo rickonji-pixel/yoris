@@ -4,7 +4,6 @@ import (
 	"strings"
 
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/contextmgr"
-	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
 // Freeze a few completed turns into the first durable model context. Prior
@@ -19,7 +18,7 @@ func (t *TaskStore) priorConversation(store *Store, base []Message, tools []any)
 		}
 		c := t.State.EnsureContext()
 		c.SessionManaged, c.SessionVersion, c.CoveredThroughSeq = true, v.Version, v.CoveredThroughSeq
-		c.SessionSummary, c.SessionMemory = v.Summary, v.MemoryView
+		c.SessionSummary = v.Summary
 		messages := sessionSummaryPrefix(&t.State)
 		seqs := make([]int64, len(messages))
 		for _, row := range tail {
@@ -34,8 +33,7 @@ func (t *TaskStore) priorConversation(store *Store, base []Message, tools []any)
 	}
 	var history []Message
 	initial := contextmgr.Estimate(base, tools, 1)
-	// Reserve room for the current task's tool loop, including tiny test budgets.
-	budget := min(4096, t.contextConfig.InputBudget/4, t.contextConfig.InputBudget-initial)
+	budget := max(0, min(t.contextConfig.InputBudget/4, t.contextConfig.InputBudget-initial-4096))
 	for _, row := range rows {
 		question, answer := row.Question, row.Answer
 		if !t.DB.IsMySQL() {
@@ -46,22 +44,16 @@ func (t *TaskStore) priorConversation(store *Store, base []Message, tools []any)
 			}
 			question = prior.Goal
 			if len(prior.Messages) > 0 {
-				m := prior.Messages[len(prior.Messages)-1]
-				if m.Role == "assistant" && len(m.ToolCalls) == 0 && m.Content != nil {
-					answer = *m.Content
+				last := prior.Messages[len(prior.Messages)-1]
+				if last.Role == "assistant" && last.Content != nil {
+					answer = *last.Content
 				}
 			}
 		}
-		if answer == "" {
+		if strings.TrimSpace(question) == "" || strings.TrimSpace(answer) == "" {
 			continue
 		}
-		// Older Web checkpoints appended this host-generated suffix to the user goal.
-		if !t.DB.IsMySQL() && strings.HasSuffix(question, "This context is not an additional task.]") {
-			if cut := strings.LastIndex(question, "\n\n[Host runtime context:"); cut >= 0 {
-				question = question[:cut]
-			}
-		}
-		pair := []Message{textMessage("user", toolspec.Preview(question, 512)), textMessage("assistant", toolspec.Preview(answer, 1024))}
+		pair := []Message{textMessage("user", question), textMessage("assistant", answer)}
 		cost := contextmgr.Estimate(pair, nil, 1)
 		if cost > budget {
 			break

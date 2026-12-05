@@ -145,7 +145,7 @@ func checkCompactionResume(t *testing.T, mysql bool) {
 	}
 	var frozenMemory string
 	if mysql {
-		frozenMemory = d.State.Context.SessionMemory
+		frozenMemory = d.State.Context.SessionSummary
 	} else {
 		frozenMemory = *d.State.Messages[d.State.PrefixSize()].Content
 	}

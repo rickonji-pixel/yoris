@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -74,9 +75,10 @@ func dispatchFixture(t *testing.T) (*DB, Lease, taskstate.State, *dispatchCloud)
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := json.RawMessage(`{"path":"report.txt","content":"original"}`)
+	large := strings.Repeat("original-report-line\n", 2000) // > 32 KiB so it spills to COS on dispatch
+	args, _ := json.Marshal(map[string]string{"path": "report.txt", "content": large})
 	s.Messages = append(s.Messages, taskstate.Message{Role: "assistant", ToolCalls: []taskstate.ToolCall{{ID: "write", Type: "function", Function: taskstate.FunctionCall{Name: "write_file", Arguments: string(args)}}}})
-	s.CurrentStep = &taskstate.Step{Number: 1, Phase: "tools", AssistantIndex: len(s.Messages) - 1, Calls: []taskstate.Call{{ID: "write", Tool: "write_file", Arguments: args, Status: "pending", Semantics: "idempotent", Invocation: &tool.Invocation{Tool: "write_file", Arguments: map[string]any{"path": "report.txt", "content": "original"}}}}}
+	s.CurrentStep = &taskstate.Step{Number: 1, Phase: "tools", AssistantIndex: len(s.Messages) - 1, Calls: []taskstate.Call{{ID: "write", Tool: "write_file", Arguments: args, Status: "pending", Semantics: "idempotent", Invocation: &tool.Invocation{Tool: "write_file", Arguments: map[string]any{"path": "report.txt", "content": large}}}}}
 	s.Status = "running"
 	s.Revision++
 	if err = db.SaveRuntime(&s, l.Owner, nil, false); err != nil {
@@ -171,8 +173,8 @@ func TestMySQLDispatchPublicationDoesNotBlockLeaseOrCancellation(t *testing.T) {
 			if scenario == "success" {
 				// A cold worker can recover the exact published dispatch input.
 				db.SetArchiveReader(&sessionarchive.Files{Root: t.TempDir(), Prefix: "test/dispatch", Store: cloud})
-				cold, err := db.RecoveryControl(l.TaskID)
-				if err != nil || cold.CurrentStep.Calls[0].Invocation.Arguments["content"] != "original" {
+				cold, _, err := db.RecoveryControl(l.TaskID)
+				if err != nil || !strings.HasPrefix(fmt.Sprint(cold.CurrentStep.Calls[0].Invocation.Arguments["content"]), "original-report-line") {
 					t.Fatalf("cold recovery of dispatch evidence failed: %v", err)
 				}
 			}

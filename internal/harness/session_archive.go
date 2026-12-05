@@ -30,15 +30,8 @@ func WithSessionArchiveWorker(ctx context.Context, s *Store, db *taskdb.DB) (*St
 	return &store, stop, nil
 }
 
-func loadSessionCheckpoint(s *Store, id string, db *taskdb.DB, cloud archive.Store) (TaskState, error) {
-	if cloud == nil {
-		return db.RuntimeCheckpoint(id)
-	}
-	cfg, err := serviceconfig.Load()
-	if err != nil {
-		return TaskState{}, err
-	}
-	return sessionpersist.LoadCheckpoint(s.Home, cfg.COS.Prefix, id, db, cloud)
+func loadSessionCheckpoint(_ *Store, id string, db *taskdb.DB, _ archive.Store) (TaskState, error) {
+	return db.RuntimeCheckpoint(id)
 }
 
 // ArchiveSessionForTask publishes accepted records without claiming the task

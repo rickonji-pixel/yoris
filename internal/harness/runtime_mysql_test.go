@@ -113,17 +113,17 @@ func TestMySQLReviewAndRecoveryInputsPrecedeDispatch(t *testing.T) {
 		purpose := "main"
 		if bytes.Contains(body, []byte("工具执行审批员")) {
 			purpose = "approval"
-		} else if bytes.Contains(body, []byte("recovery_inspection")) || bytes.Contains(body, []byte("核对")) {
-			purpose = "recovery"
 		}
 		calls = append(calls, purpose)
 		switch purpose {
 		case "main":
+			if bytes.Contains(body, []byte("EFFECTS_UNKNOWN")) {
+				reviewFinal(w, "reported unknown outcome to user")
+				return
+			}
 			reviewCalls(w, ToolCall{ID: "c", Type: "function", Function: FunctionCall{Name: "builtin__ambiguous", Arguments: "{}"}})
 		case "approval":
 			reviewFinal(w, `{"action":"allow","reason":"approved original action"}`)
-		case "recovery":
-			reviewFinal(w, `{"action":"ask","reason":"outcome uncertain"}`)
 		default:
 			t.Fatal(purpose)
 		}
@@ -136,13 +136,16 @@ func TestMySQLReviewAndRecoveryInputsPrecedeDispatch(t *testing.T) {
 		}}
 	}
 	model := &ModelClient{Key: "test", HTTP: transport}
-	for _, resume := range []bool{false, true} {
-		agent := Agent{TaskID: id, Resume: resume, Recover: resume, Runner: createRunner(), Client: model}
-		if _, err = agent.Run(context.Background(), "perform one action"); err == nil || !strings.Contains(err.Error(), "RECOVERY_REQUIRED") {
-			t.Fatal(resume, err)
-		}
+	first := Agent{TaskID: id, Runner: createRunner(), Client: model}
+	if _, err = first.Run(context.Background(), "perform one action"); err == nil || !strings.Contains(err.Error(), "RECOVERY_REQUIRED") {
+		t.Fatal("first run", err)
 	}
-	if strings.Join(calls, ",") != "main,approval,recovery" {
+	resumed := Agent{TaskID: id, Resume: true, Recover: true, Runner: createRunner(), Client: model}
+	out, err := resumed.Run(context.Background(), "perform one action")
+	if err != nil || out != "reported unknown outcome to user" {
+		t.Fatal("resumed main-loop recovery", out, err)
+	}
+	if strings.Join(calls, ",") != "main,approval,main" {
 		t.Fatal(calls)
 	}
 }

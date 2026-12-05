@@ -116,9 +116,9 @@ func TestArchiveColdTakeoverKeepsUnknownCall(t *testing.T) {
 	if readCount() != beforeIdleFlush {
 		t.Fatal("idle flush re-read archived context")
 	}
-	ref, err := db.ArchiveSnapshot(ctx, id)
-	if err != nil || ref.TaskID != id || ref.Through != 2 {
-		t.Fatal(ref, err)
+	head, err := db.ArchiveHead(ctx, id)
+	if err != nil || head != 2 {
+		t.Fatal(head, err)
 	}
 	fresh := t.TempDir()
 	other, err := taskdb.Open(fresh)
@@ -128,27 +128,26 @@ func TestArchiveColdTakeoverKeepsUnknownCall(t *testing.T) {
 	defer other.Close()
 	second := New(other, fresh, a.files.Prefix, cloud, serviceconfig.SessionArchiveConfig{})
 	other.SetArchiveReader(second.files)
-	before := cloud.reads[ref.Object.Key]
-	resume := func(home string) {
-		got, e := LoadCheckpoint(home, a.files.Prefix, id, other, cloud)
-		if e != nil || !reflect.DeepEqual(state.Messages, got.Messages) || got.Blocked() != state.Blocked() || got.Revision != state.Revision {
-			t.Fatal("cold checkpoint lost context or in-flight tool", e, got)
-		}
-	}
-	resume(fresh)
-	if cloud.reads[ref.Object.Key] != before+1 {
-		t.Fatal("fresh machine did not fetch snapshot")
-	}
-	resume(fresh)
-	if cloud.reads[ref.Object.Key] != before+1 {
-		t.Fatal("local snapshot not reused")
-	}
 	segments, err := other.ArchiveSegments(ctx, id, 0)
 	if err != nil || len(segments) != 1 {
 		t.Fatal(segments, err)
 	}
-	// The owner received the outcome after the last uploaded snapshot. Reuse
-	// its valid prefix but reconstruct the receipt and the resolved call from SQL.
+	before := cloud.reads[segments[0].Key]
+	resume := func(target *taskdb.DB) {
+		got, e := target.RuntimeCheckpoint(id)
+		if e != nil || !reflect.DeepEqual(state.Messages, got.Messages) || got.Blocked() != state.Blocked() || got.Revision != state.Revision {
+			t.Fatal("cold checkpoint lost context or in-flight tool", e, got)
+		}
+	}
+	resume(other)
+	if cloud.reads[segments[0].Key] != before+1 {
+		t.Fatal("fresh machine did not fetch sealed segment")
+	}
+	resume(other)
+	if cloud.reads[segments[0].Key] != before+1 {
+		t.Fatal("local sealed segment cache not reused")
+	}
+	// Owner receives the tool outcome after the sealed segment.
 	state.Revision++
 	result := &tool.Response{ProtocolVersion: 1, CallID: "r1", OK: true, Result: json.RawMessage(`{"refund":"accepted"}`)}
 	state.CurrentStep.Calls[0].Status, state.CurrentStep.Calls[0].Result = "done", result
@@ -162,7 +161,7 @@ func TestArchiveColdTakeoverKeepsUnknownCall(t *testing.T) {
 	if err := db.SaveRuntime(&state, "writer", nil, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, e := LoadCheckpoint(t.TempDir(), a.files.Prefix, id, other, cloud); !errors.Is(e, sessionarchive.ErrContentUnavailable) {
+	if _, e := other.RuntimeCheckpoint(id); !errors.Is(e, sessionarchive.ErrContentUnavailable) {
 		t.Fatal("unarchived local reply unexpectedly available after pod loss", e)
 	}
 	a.limits.MaxEntries = 1
@@ -170,12 +169,10 @@ func TestArchiveColdTakeoverKeepsUnknownCall(t *testing.T) {
 		t.Fatal(e)
 	}
 	before = cloud.reads[segments[0].Key]
-	resume(t.TempDir())
+	resume(other)
 	if cloud.reads[segments[0].Key] != before {
-		t.Fatal("stale snapshot prefix fetched again from raw segments")
+		t.Fatal("cached sealed segment fetched again from COS")
 	}
-	cloud.objects[ref.Object.Key] = []byte("corrupt snapshot")
-	resume(t.TempDir()) // Fresh worker rejects the damaged snapshot and rebuilds from raw records.
 	cloud.objects[segments[0].Key] = []byte("corrupt segment")
 	coldHome := t.TempDir()
 	coldDB, err := taskdb.Open(coldHome)
@@ -185,8 +182,8 @@ func TestArchiveColdTakeoverKeepsUnknownCall(t *testing.T) {
 	defer coldDB.Close()
 	coldArchiver := New(coldDB, coldHome, a.files.Prefix, cloud, serviceconfig.SessionArchiveConfig{})
 	coldDB.SetArchiveReader(coldArchiver.files)
-	if _, err = LoadCheckpoint(coldHome, a.files.Prefix, id, coldDB, cloud); err == nil {
-		t.Fatal("lost both sources yet resumed")
+	if _, err = coldDB.RuntimeCheckpoint(id); err == nil {
+		t.Fatal("corrupt COS segment on cold host yet resumed")
 	}
 }
 
@@ -210,11 +207,11 @@ func TestArchiveTimerPublishesIdleSession(t *testing.T) {
 	l.Notify(id, false)
 	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
-		ref, err := db.ArchiveSnapshot(context.Background(), id)
+		head, err := db.ArchiveHead(context.Background(), id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ref.TaskID == id && ref.Through == 1 {
+		if head == 1 {
 			return
 		}
 		time.Sleep(30 * time.Millisecond)

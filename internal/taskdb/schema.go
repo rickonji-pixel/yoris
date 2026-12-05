@@ -174,8 +174,10 @@ func openMySQL(dsn, home string) (*DB, error) {
 	return db, nil
 }
 
-// MySQL v6 schema: exactly 9 tables. Conversation bodies live in local session
-// WAL/segments and COS; discrete handoff objects live in objects/<sha[:2]>/<sha>.
+// MySQL v6 schema: exactly 9 tables. Small/high-frequency texts (goal,
+// final_answer, summary, steer, bounded approval previews) live directly in
+// MySQL; full conversation logs live in local WAL/sealed cache and COS logs/;
+// only large spilled payloads (> 32 KiB) live in objects/<sha[:2]>/<sha>.
 var mysqlTables = []string{
 	`CREATE TABLE IF NOT EXISTS taskdb_schema(id TINYINT PRIMARY KEY,version INT NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS projects(id VARCHAR(128) PRIMARY KEY,title TEXT NOT NULL,created_at VARCHAR(32) NOT NULL)`,
@@ -188,16 +190,7 @@ var mysqlTables = []string{
 		archived_seq BIGINT NOT NULL DEFAULT 0,
 		summary_version INT NOT NULL DEFAULT 0,
 		summary_covered_seq BIGINT NOT NULL DEFAULT 0,
-		summary_ref CHAR(64) NOT NULL DEFAULT '',
-		memory_ref CHAR(64) NOT NULL DEFAULT '',
-		snapshot_task_id VARCHAR(128) NOT NULL DEFAULT '',
-		snapshot_task_seq BIGINT NOT NULL DEFAULT 0,
-		snapshot_revision BIGINT NOT NULL DEFAULT 0,
-		snapshot_through_seq BIGINT NOT NULL DEFAULT 0,
-		snapshot_key TEXT NOT NULL DEFAULT (''),
-		snapshot_sha CHAR(64) NOT NULL DEFAULT '',
-		snapshot_bytes BIGINT NOT NULL DEFAULT 0,
-		snapshot_last BIGINT NOT NULL DEFAULT 0,
+		summary MEDIUMTEXT NOT NULL DEFAULT (''),
 		INDEX session_project(project_id,created_at),
 		FOREIGN KEY(project_id) REFERENCES projects(id)
 	)`,
@@ -205,8 +198,8 @@ var mysqlTables = []string{
 		id VARCHAR(128) PRIMARY KEY,
 		session_id VARCHAR(128) NOT NULL,
 		session_seq BIGINT NOT NULL,
-		goal VARCHAR(71) NOT NULL,
-		final_answer_ref VARCHAR(71) NOT NULL DEFAULT '',
+		goal MEDIUMTEXT NOT NULL,
+		final_answer MEDIUMTEXT NOT NULL DEFAULT (''),
 		status VARCHAR(32) NOT NULL,
 		pause_reason TEXT NOT NULL DEFAULT (''),
 		step BIGINT NOT NULL DEFAULT 0,

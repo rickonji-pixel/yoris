@@ -15,7 +15,6 @@ type Context struct {
 	SessionVersion    int     `json:"session_version,omitempty"`
 	CoveredThroughSeq int64   `json:"covered_through_seq,omitempty"`
 	SessionSummary    string  `json:"session_summary,omitempty"`
-	SessionMemory     string  `json:"session_memory,omitempty"`
 	Compactions       int     `json:"compactions"`
 	ArchivedSteps     int     `json:"archived_steps"`
 	SummaryCalls      int     `json:"summary_calls"`
@@ -148,10 +147,10 @@ func (s *State) ValidateContext() error {
 				return fmt.Errorf("invalid session summary boundary")
 			}
 			if c.SessionVersion > 0 {
-				if c.SessionSummary == "" || len(s.Messages) < 3 || s.Messages[0].Role != "system" || s.Messages[1].Role != "user" || s.Messages[1].Content == nil || *s.Messages[1].Content != c.SessionMemory || s.Messages[2].Role != "user" || s.Messages[2].Content == nil || *s.Messages[2].Content != c.SessionSummary {
+				if c.SessionSummary == "" || len(s.Messages) < 2 || s.Messages[0].Role != "system" || s.Messages[1].Role != "user" || s.Messages[1].Content == nil || *s.Messages[1].Content != c.SessionSummary {
 					return fmt.Errorf("session summary differs from frozen model input")
 				}
-				if c.PinnedGoal && (len(s.Messages) < 4 || s.Messages[3].Role != "user" || s.Messages[3].Content == nil || *s.Messages[3].Content != s.Goal) {
+				if c.PinnedGoal && (len(s.Messages) < 3 || s.Messages[2].Role != "user" || s.Messages[2].Content == nil || *s.Messages[2].Content != s.Goal) {
 					return fmt.Errorf("session context lost pinned task goal")
 				}
 			}

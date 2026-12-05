@@ -130,7 +130,7 @@ type Plan struct {
 }
 
 func Prepare(s *taskstate.State, tools []any, c Config) (*Plan, error) {
-	if s.CurrentStep != nil && (s.CurrentStep.Phase != "model" || len(s.CurrentStep.Calls) != 0 || s.CurrentStep.RecoveryProbe != nil) {
+	if s.CurrentStep != nil && (s.CurrentStep.Phase != "model" || len(s.CurrentStep.Calls) != 0) {
 		return nil, fmt.Errorf("cannot compact unfinished execution")
 	}
 	scale := 1.0

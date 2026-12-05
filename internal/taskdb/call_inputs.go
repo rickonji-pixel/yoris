@@ -17,10 +17,13 @@ type callInput struct {
 	Invocation *tool.Invocation `json:"invocation,omitempty"`
 }
 
-// The key identifies the exact authorized invocation; the value is the hash of
+// The key identifies the exact spilled invocation; the value is the hash of
 // bytes verified in remote storage. Proofs live only for this save attempt.
 type dispatchEvidence map[string]string
 
+// prepareDispatch only uploads side-effectful call inputs that exceed
+// InlineBodyLimit (> 32 KiB). Smaller call inputs live directly inside
+// task_checkpoints in MySQL and are already durable across workers.
 func (d *DB) prepareDispatch(ctx context.Context, s taskstate.State) (dispatchEvidence, error) {
 	proofs := make(dispatchEvidence)
 	if s.CurrentStep == nil {
@@ -29,17 +32,16 @@ func (d *DB) prepareDispatch(ctx context.Context, s taskstate.State) (dispatchEv
 	if f, ok := d.content.(*sessionarchive.Files); ok && f.Store == nil {
 		return proofs, nil
 	}
-	calls := append([]taskstate.Call(nil), s.CurrentStep.Calls...)
-	if p := s.CurrentStep.RecoveryProbe; p != nil {
-		calls = append(calls, p.Call)
-	}
-	for _, call := range calls {
+	for _, call := range s.CurrentStep.Calls {
 		if call.Semantics == "no_effect" {
 			continue
 		}
 		b, err := json.Marshal(callInput{Arguments: call.Arguments, Invocation: call.Invocation})
 		if err != nil {
 			return nil, err
+		}
+		if len(b) <= InlineBodyLimit {
+			continue
 		}
 		ref, sha := inputObjectID(b), taskstate.Hash(b)
 		var archived int
@@ -70,31 +72,26 @@ func (d *DB) prepareDispatch(ctx context.Context, s taskstate.State) (dispatchEv
 	return proofs, nil
 }
 
-// SQL records that the operation happened and which exact bytes were authorized.
-// A write_file payload (including the frozen invocation) never enters SQL.
+// freezeCall keeps call arguments/invocation inline inside task_checkpoints
+// when <= InlineBodyLimit (32 KiB), and spills oversized payloads to objects/.
 func (d *DB) freezeCall(tx *sql.Tx, task string, call *taskstate.Call, c *compactCheckpoint, proofs dispatchEvidence) error {
 	b, err := json.Marshal(callInput{Arguments: call.Arguments, Invocation: call.Invocation})
 	if err != nil {
 		return err
 	}
+	if len(b) <= InlineBodyLimit {
+		return nil
+	}
 	ref, err := d.objectBytes(tx, task, b)
 	if err != nil {
 		return err
 	}
+	if c.CallRefs == nil {
+		c.CallRefs = make(map[string]string)
+	}
 	c.CallRefs[call.ID] = ref
 	call.Arguments = nil
 	call.Invocation = nil
-	if len(call.Recovery) > 0 {
-		recovery, e := json.Marshal(call.Recovery)
-		if e != nil {
-			return e
-		}
-		c.RecoveryRefs[call.ID], err = d.objectBytes(tx, task, recovery)
-		if err != nil {
-			return err
-		}
-		call.Recovery = nil
-	}
 	if proofs == nil || call.Semantics == "no_effect" {
 		return nil
 	}

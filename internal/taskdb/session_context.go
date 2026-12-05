@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
@@ -12,9 +11,9 @@ import (
 )
 
 type SessionView struct {
-	Version             int
-	CoveredThroughSeq   int64
-	Summary, MemoryView string
+	Version           int
+	CoveredThroughSeq int64
+	Summary           string
 }
 
 type SessionMessage struct {
@@ -23,9 +22,8 @@ type SessionMessage struct {
 	TaskID  string
 }
 
-// SessionTail reads the current summary and the accepted prior-task tail in one
-// RepeatableRead snapshot, pulling message bodies sequentially from segments
-// and local active.jsonl rather than a per-message entries table.
+// SessionTail reads the session's single authoritative summary from MySQL and
+// the accepted prior-task log tail sequentially from sealed segments + active.jsonl.
 func (d *DB) SessionTail(task string) (SessionView, []SessionMessage, error) {
 	return d.sessionTail(task, 32<<20, 100000)
 }
@@ -44,33 +42,9 @@ func (d *DB) sessionTail(task string, maxTailBytes int64, maxItems int) (Session
 		return v, nil, err
 	}
 	var committedSeq, archivedSeq int64
-	var summaryRef, memoryRef string
-	if err = tx.QueryRow("SELECT committed_seq,archived_seq,summary_version,summary_covered_seq,summary_ref,memory_ref FROM sessions WHERE id=?", session).Scan(
-		&committedSeq, &archivedSeq, &v.Version, &v.CoveredThroughSeq, &summaryRef, &memoryRef); err != nil {
+	if err = tx.QueryRow("SELECT committed_seq,archived_seq,summary_version,summary_covered_seq,summary FROM sessions WHERE id=?", session).Scan(
+		&committedSeq, &archivedSeq, &v.Version, &v.CoveredThroughSeq, &v.Summary); err != nil {
 		return v, nil, err
-	}
-
-	for _, pair := range []struct {
-		ref string
-		dst *string
-	}{{summaryRef, &v.Summary}, {memoryRef, &v.MemoryView}} {
-		if pair.ref == "" {
-			continue
-		}
-		b, e := d.content.GetContent(context.Background(), pair.ref)
-		if e != nil {
-			if errors.Is(e, sessionarchive.ErrContentUnavailable) {
-				var published bool
-				if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM objects o JOIN tasks t ON t.id=o.task_id WHERE t.session_id=? AND o.body_sha=? AND o.archived=1)", session, pair.ref).Scan(&published); err != nil {
-					return v, nil, err
-				}
-				if published {
-					e = publishedError(pair.ref, e)
-				}
-			}
-			return v, nil, e
-		}
-		*pair.dst = string(b)
 	}
 
 	type priorTask struct {
@@ -128,19 +102,6 @@ func (d *DB) sessionTail(task string, maxTailBytes int64, maxItems int) (Session
 		committedSeq: committedSeq,
 		archivedSeq:  archivedSeq,
 	}
-	allCompleted := true
-	for _, pt := range eligible {
-		if pt.status != "completed" {
-			allCompleted = false
-			break
-		}
-	}
-	if allCompleted {
-		if view := d.snapshotView(context.Background(), tx, session, ord-1, v.CoveredThroughSeq); view != nil {
-			logReader.seed(view.Messages, view.MessageSeqs)
-		}
-	}
-
 	records, err := logReader.readRange(context.Background(), tx, minSeq, maxSeq)
 	if err != nil {
 		return v, nil, err
@@ -148,14 +109,6 @@ func (d *DB) sessionTail(task string, maxTailBytes int64, maxItems int) (Session
 	var items []SessionMessage
 	var size int64
 	for _, rec := range records {
-		if rec.TaskID == "" {
-			for tid, pt := range eligible {
-				if rec.Seq >= pt.firstSeq && rec.Seq <= pt.lastSeq {
-					rec.TaskID = tid
-					break
-				}
-			}
-		}
 		pt, ok := eligible[rec.TaskID]
 		if !ok {
 			continue
@@ -201,18 +154,6 @@ func (d *DB) publishSessionView(tx *sql.Tx, s taskstate.State) error {
 	if latest+1 != c.SessionVersion || c.CoveredThroughSeq <= cut || c.SessionSummary == "" {
 		return fmt.Errorf("session summary version or boundary conflict")
 	}
-	var summary, memory string
-	for _, v := range []struct {
-		text string
-		hash *string
-	}{{c.SessionSummary, &summary}, {c.SessionMemory, &memory}} {
-		if v.text != "" {
-			if _, err := d.objectBytes(tx, s.ID, []byte(v.text)); err != nil {
-				return err
-			}
-			*v.hash = taskstate.Hash([]byte(v.text))
-		}
-	}
-	return changed(tx.Exec("UPDATE sessions SET summary_version=?,summary_covered_seq=?,summary_ref=?,memory_ref=? WHERE id=? AND summary_version=?",
-		c.SessionVersion, c.CoveredThroughSeq, summary, memory, s.SessionID, latest))
+	return changed(tx.Exec("UPDATE sessions SET summary_version=?,summary_covered_seq=?,summary=? WHERE id=? AND summary_version=?",
+		c.SessionVersion, c.CoveredThroughSeq, c.SessionSummary, s.SessionID, latest))
 }

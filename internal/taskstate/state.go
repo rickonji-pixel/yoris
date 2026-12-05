@@ -39,62 +39,50 @@ type Message struct {
 	ReasoningDetails json.RawMessage `json:"reasoning_details,omitempty"`
 }
 type Call struct {
-	ID         string            `json:"call_id"`
-	Tool       string            `json:"tool"`
-	Arguments  json.RawMessage   `json:"arguments"`
-	Status     string            `json:"status"`
-	Identity   string            `json:"identity,omitempty"`
-	Invocation *tool.Invocation  `json:"invocation,omitempty"`
-	Semantics  string            `json:"execution_semantics,omitempty"`
-	Result     *tool.Response    `json:"result,omitempty"`
-	Attempts   int               `json:"attempts"`
-	Recovery   []json.RawMessage `json:"recovery,omitempty"`
+	ID         string           `json:"call_id"`
+	Tool       string           `json:"tool"`
+	Arguments  json.RawMessage  `json:"arguments"`
+	Status     string           `json:"status"`
+	Identity   string           `json:"identity,omitempty"`
+	Invocation *tool.Invocation `json:"invocation,omitempty"`
+	Semantics  string           `json:"execution_semantics,omitempty"`
+	Result     *tool.Response   `json:"result,omitempty"`
+	Attempts   int              `json:"attempts"`
 }
 type Step struct {
-	Number         int            `json:"number"`
-	Phase          string         `json:"phase"`
-	AssistantIndex int            `json:"assistant_message_index"`
-	Calls          []Call         `json:"calls,omitempty"`
-	RecoveryProbe  *RecoveryProbe `json:"recovery_probe,omitempty"`
-}
-
-// One observation at a time, journaled separately from the original model batch.
-type RecoveryProbe struct {
-	ParentCallID string `json:"parent_call_id"`
-	Call         Call   `json:"call"`
+	Number         int    `json:"number"`
+	Phase          string `json:"phase"`
+	AssistantIndex int    `json:"assistant_message_index"`
+	Calls          []Call `json:"calls,omitempty"`
 }
 type State struct {
-	AppliedRecoveryID string          `json:"-"`
-	SteeringIDs       []string        `json:"-"`
-	MessageSeqs       []int64         `json:"-"` // parallel to Messages in MySQL v6: >0 is session log seq, 0 is synthetic
-	RecoveredSeqs     []int64         `json:"-"` // parallel to RecoveredMessages
-	FirstSeq          int64           `json:"-"` // first session log seq assigned to this task (0 before start)
-	Version           int             `json:"schema_version"`
-	Revision          int64           `json:"revision"`
-	ID                string          `json:"task_id"`
-	SessionID         string          `json:"session_id"`
-	Goal              string          `json:"goal"`
-	Signature         string          `json:"environment_signature"`
-	Status            string          `json:"status"`
-	PauseReason       string          `json:"pause_reason,omitempty"`
-	Error             string          `json:"error,omitempty"`
-	PriorMessages     int             `json:"prior_messages,omitempty"` // bounded earlier user/assistant pairs in the stable prefix
-	Messages          []Message       `json:"messages"`
-	Context           *Context        `json:"context,omitempty"`
-	Memory            Memory          `json:"task_memory,omitempty"`
-	Objects           []Object        `json:"objects,omitempty"`
-	History           []History       `json:"history_segments,omitempty"`
-	CurrentStep       *Step           `json:"current_step"`
-	CompletedSteps    int             `json:"completed_steps"`
-	RecoveredMessages []Message       `json:"-"`                          // verified suffix while the system prompt is being reconstructed
-	LastEffectStep    *int            `json:"last_effect_step,omitempty"` // nil predates tracking or no dispatch has happened
-	RecoveryNotice    string          `json:"-"`                          // inserted once into the next model input after cold-tail loss
-	Calls             int             `json:"tool_calls"`
-	Successful        int             `json:"successful_calls"`
-	ModelCalls        int             `json:"model_calls"`
-	Denied            map[string]bool `json:"denied,omitempty"`
-	Uncertain         map[string]bool `json:"uncertain,omitempty"`
-	Updated           time.Time       `json:"updated"`
+	SteeringIDs    []string        `json:"-"`
+	MessageSeqs    []int64         `json:"-"` // parallel to Messages in MySQL v6: >0 is session log seq, 0 is synthetic
+	FirstSeq       int64           `json:"-"` // first session log seq assigned to this task (0 before start)
+	Version        int             `json:"schema_version"`
+	Revision       int64           `json:"revision"`
+	ID             string          `json:"task_id"`
+	SessionID      string          `json:"session_id"`
+	Goal           string          `json:"goal"`
+	Signature      string          `json:"environment_signature"`
+	Status         string          `json:"status"`
+	PauseReason    string          `json:"pause_reason,omitempty"`
+	Error          string          `json:"error,omitempty"`
+	PriorMessages  int             `json:"prior_messages,omitempty"` // bounded earlier user/assistant pairs in the stable prefix
+	Messages       []Message       `json:"messages"`
+	Context        *Context        `json:"context,omitempty"`
+	Memory         Memory          `json:"task_memory,omitempty"`
+	Objects        []Object        `json:"objects,omitempty"`
+	History        []History       `json:"history_segments,omitempty"`
+	CurrentStep    *Step           `json:"current_step"`
+	CompletedSteps int             `json:"completed_steps"`
+	LastEffectStep *int            `json:"last_effect_step,omitempty"` // nil predates tracking or no dispatch has happened
+	Calls          int             `json:"tool_calls"`
+	Successful     int             `json:"successful_calls"`
+	ModelCalls     int             `json:"model_calls"`
+	Denied         map[string]bool `json:"denied,omitempty"`
+	Uncertain      map[string]bool `json:"uncertain,omitempty"`
+	Updated        time.Time       `json:"updated"`
 }
 
 func (s *State) Call(id string) *Call {
@@ -103,9 +91,6 @@ func (s *State) Call(id string) *Call {
 			if s.CurrentStep.Calls[i].ID == id {
 				return &s.CurrentStep.Calls[i]
 			}
-		}
-		if p := s.CurrentStep.RecoveryProbe; p != nil && p.Call.ID == id {
-			return &p.Call
 		}
 	}
 	return nil
@@ -169,15 +154,6 @@ func Decode(b []byte, id string) (State, error) {
 				}
 			default:
 				return s, fmt.Errorf("invalid call status")
-			}
-		}
-		if p := step.RecoveryProbe; p != nil {
-			parent := s.Call(p.ParentCallID)
-			if p.Call.ID == "" || seen[p.Call.ID] || parent == nil || parent.Status != "inflight" || p.ParentCallID == p.Call.ID || !json.Valid(p.Call.Arguments) {
-				return s, fmt.Errorf("invalid recovery probe binding")
-			}
-			if p.Call.Status != "pending" && p.Call.Status != "inflight" && p.Call.Status != "done" || p.Call.Status == "done" && p.Call.Result == nil {
-				return s, fmt.Errorf("invalid recovery probe state")
 			}
 		}
 	}

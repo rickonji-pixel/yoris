@@ -483,22 +483,6 @@ func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr err
 				return *last.Content, nil
 			}
 		}
-		if disk.State.RecoveryNotice != "" {
-			messages = append(messages, disk.State.RecoveredMessages...)
-			if disk.DB.IsMySQL() {
-				disk.State.MessageSeqs = append(disk.State.MessageSeqs, disk.State.RecoveredSeqs...)
-				for len(disk.State.MessageSeqs) < len(messages) {
-					disk.State.MessageSeqs = append(disk.State.MessageSeqs, 0)
-				}
-			}
-			disk.State.RecoveredMessages = nil
-			disk.State.RecoveredSeqs = nil
-			messages = append(messages, textMessage("user", disk.State.RecoveryNotice))
-			if disk.DB.IsMySQL() {
-				disk.State.MessageSeqs = append(disk.State.MessageSeqs, 0)
-			}
-			disk.State.RecoveryNotice = ""
-		}
 		if e := disk.CheckControl(); e != nil {
 			checkpointStarted = true
 			return "", e

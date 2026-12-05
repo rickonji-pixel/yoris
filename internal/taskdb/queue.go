@@ -229,7 +229,7 @@ func wakeReady(tx *sql.Tx, task string) error {
 	_, err := tx.Exec(`UPDATE tasks SET status='queued',lease_until=NULL,updated_at=?
 	WHERE id=? AND status='paused' AND owner='' AND lease_epoch>0 AND
 	(pause_reason='resolved' OR EXISTS(SELECT 1 FROM control_requests c WHERE c.task_id=tasks.id
-	AND c.step_no=tasks.step AND c.kind IN ('approval','recovery') AND c.decision<>'' AND c.applied=0))`, now(), task)
+	AND c.step_no=tasks.step AND c.kind='approval' AND c.decision<>'' AND c.applied=0))`, now(), task)
 	return err
 }
 

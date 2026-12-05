@@ -329,7 +329,7 @@ def verify(binary, sock, directory, redis_url, expect_stream):
                 and r.get("step") == crash_step
                 and r.get("position", 0) == 0
             ) == 1
-            assert field(crash, "final_answer_ref") != ""
+            assert field(crash, "final_answer") == "Clock result recovered"
             snapshot = api("/api/runs/" + crash)
             assert snapshot["done"] and snapshot["final"] == "Clock result recovered", snapshot
             assert api("/api/runs")["active_ids"] == []

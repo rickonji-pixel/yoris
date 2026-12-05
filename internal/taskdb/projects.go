@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/go-sql-driver/mysql"
 	"modernc.org/sqlite"
@@ -139,9 +140,6 @@ func (d *DB) lockSession(tx *sql.Tx, session string) (string, error) {
 	return project, err
 }
 func (d *DB) defaultSessionTitle(goal string) string {
-	if d.mysql {
-		return "新会话"
-	}
 	return sessionTitle(goal)
 }
 func sessionTitle(goal string) string {
@@ -321,7 +319,12 @@ func (d *DB) submit(project, session, id, requestID, goal string, steer bool) (s
 			if key == "" {
 				key = id
 			}
-			body, _ := json.Marshal(map[string]string{"content_ref": goalRef})
+			var body []byte
+			if strings.HasPrefix(goalRef, spilledObjectPrefix) {
+				body, _ = json.Marshal(map[string]string{"content_ref": goalRef})
+			} else {
+				body, _ = json.Marshal(map[string]string{"text": goalRef})
+			}
 			_, err = tx.Exec("INSERT INTO control_requests(id,task_id,kind,binding,payload,created_at) VALUES(?,?,'steer','',?,?)", "steer-"+key, active, string(body), now())
 			if err != nil {
 				return "", false, err

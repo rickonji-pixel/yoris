@@ -327,7 +327,7 @@ func (d *DB) Decide(id, task, decision string) error {
 	if e != nil {
 		return e
 	}
-	valid := c.TaskID == task && ((c.Kind == "approval" && (decision == "approve" || decision == "reject")) || (c.Kind == "recovery" && (decision == "retry" || decision == "skip")))
+	valid := c.TaskID == task && c.Kind == "approval" && (decision == "approve" || decision == "reject")
 	if !valid {
 		return fmt.Errorf("decision does not match control request")
 	}

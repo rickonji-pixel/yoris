@@ -946,7 +946,7 @@
           card.append(details);
         } else if (task.status !== 'cancelled') {
           const button = element('button', '', '继续任务');
-          button.disabled = task.blocked || (task.controls || []).some(c => ['approval','recovery'].includes(c.kind) && !c.decision) || busy()
+          button.disabled = task.blocked || (task.controls || []).some(c => c.kind === 'approval' && !c.decision) || busy()
             || state.tasks.some(r => r.task_id === task.id && ['running', 'waiting_approval'].includes(r.status));
           button.onclick = () => startRun({mode:'agent', resume_id:task.id, session_id:task.session_id, goal:task.goal});
           card.append(button);
@@ -963,16 +963,14 @@
           card.append(stop);
         }
         for (const control of task.controls || []) {
-          if (task.status === 'cancelled' || control.decision || control.applied || !['approval','recovery'].includes(control.kind)) continue;
+          if (task.status === 'cancelled' || control.decision || control.applied || control.kind !== 'approval') continue;
           const panel = element('div', 'panel');
           const payload = control.payload || {};
           panel.append(element('p', '', payload.reason || '需要确认后才能继续'));
           panel.append(element('p', '', actionName(payload.tool)));
           if (payload.arguments) panel.append(element('pre', '', readable(payload.arguments)));
           if (payload.warning) panel.append(element('small', '', payload.warning));
-          const choices = control.kind === 'recovery'
-            ? [['retry', '重新执行（可能重复）'], ['skip', '跳过（结果仍未知）']]
-            : [['approve', '批准'], ['reject', '拒绝']];
+          const choices = [['approve', '批准'], ['reject', '拒绝']];
           for (const [decision, label] of choices) {
             const button = element('button', '', label);
             button.onclick = async () => {

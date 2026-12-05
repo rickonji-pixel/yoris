@@ -156,7 +156,7 @@ func TestLeaseTakesOverAfterPodDiskLoss(t *testing.T) {
 			}
 			same := New(reopened, home, prefix, c, serviceconfig.SessionArchiveConfig{})
 			reopened.SetArchiveReader(same.files)
-			exact, err := LoadCheckpoint(home, prefix, id, reopened, c)
+			exact, err := reopened.RuntimeCheckpoint(id)
 			reopened.Close()
 			if err != nil || !reflect.DeepEqual(exact.Messages, s.Messages) {
 				t.Fatal("same disk restart lost model protocol", err)
@@ -180,18 +180,17 @@ func TestLeaseTakesOverAfterPodDiskLoss(t *testing.T) {
 			resumed, err := b.RecoverLeased(ctx, l)
 			if effect {
 				row, e := next.Task(id)
-				guard, eg := next.RecoveryControl(id)
+				guard, _, eg := next.RecoveryControl(id)
 				if err == nil || e != nil || eg != nil || row.Status != "paused" || !guard.Blocked() {
 					t.Fatal("unknown refund not fenced", err, e, eg, row.Status)
 				}
 				return
 			}
-			if err != nil || resumed.CurrentStep != nil || resumed.RecoveryNotice == "" || !reflect.DeepEqual(resumed.Messages, baseline) || resumed.CompletedSteps != 2 {
+			noticeText := ColdTakeoverNoticeText
+			wantResumed := append(append([]taskstate.Message(nil), baseline...), taskstate.Message{Role: "user", Content: &noticeText})
+			if err != nil || resumed.CurrentStep != nil || !reflect.DeepEqual(resumed.Messages, wantResumed) || resumed.CompletedSteps != 2 {
 				t.Fatal("ordinary recovery", resumed, err)
 			}
-			text := resumed.RecoveryNotice
-			resumed.Messages = append(resumed.Messages, taskstate.Message{Role: "user", Content: &text})
-			resumed.MessageSeqs = append(resumed.MessageSeqs, 0)
 			resumed.Revision++
 			if err := next.SaveRuntime(&resumed, l.Owner, nil, false); err != nil {
 				t.Fatal("new owner cannot continue", err)
@@ -204,8 +203,8 @@ func TestLeaseTakesOverAfterPodDiskLoss(t *testing.T) {
 				t.Fatal("expected gap segment", segments, err)
 			}
 			lines, err := b.files.ReadSegment(ctx, id, segments[0])
-			if err != nil || len(lines) != 2 || !lines[0].Missing || !lines[1].Missing {
-				t.Fatal("missing explicit gap markers", lines, err)
+			if err != nil || len(lines) != 3 || !lines[0].Missing || !lines[1].Missing || lines[2].Missing || lines[2].Message.Content == nil || *lines[2].Message.Content != ColdTakeoverNoticeText {
+				t.Fatal("missing explicit gap markers and ordinary notice record", lines, err)
 			}
 		})
 	}

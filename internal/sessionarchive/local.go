@@ -17,7 +17,6 @@ import (
 
 const (
 	activeName       = "active.jsonl"
-	snapshotName     = "snapshot.json"
 	defaultMaxSegs   = 16
 	defaultMaxBytes  = 16 << 20
 	sealedFilePrefix = "sealed_"
@@ -32,8 +31,8 @@ func (f *Files) sessionDir(session string) (string, error) {
 	return filepath.Join(f.Root, "sessions", taskstate.Hash([]byte(session))), nil
 }
 
-// Lock the stable lock file, not active.jsonl: both compaction/trimming and
-// snapshot updates rename temporary files over the old inode.
+// Lock the stable lock file, not active.jsonl: trimming renames a temporary
+// file over the old inode.
 func (f *Files) locked(session string, fn func(dir string) error) error {
 	dir, err := f.sessionDir(session)
 	if err != nil {
@@ -377,44 +376,4 @@ func (f *Files) evictLocalSegments(dir string) {
 		total -= segs[0].size
 		segs = segs[1:]
 	}
-}
-
-func (f *Files) saveLocalSnapshot(session string, b []byte, revision int64) error {
-	return f.locked(session, func(dir string) error {
-		target := filepath.Join(dir, snapshotName)
-		old, err := taskstate.Read(target)
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		if err == nil {
-			prev, parseErr := unpackSnapshot(old)
-			if parseErr == nil {
-				if prev.Revision > revision {
-					return nil
-				}
-				if prev.Revision == revision && bytes.Equal(old, b) {
-					return nil
-				}
-			}
-		}
-		return replaceFile(target, b)
-	})
-}
-
-func (f *Files) cachedSnapshot(session string, ref Object) ([]byte, bool) {
-	var payload []byte
-	_ = f.locked(session, func(dir string) error {
-		b, err := taskstate.Read(filepath.Join(dir, snapshotName))
-		if err != nil {
-			return err
-		}
-		if int64(len(b)) == ref.Bytes && taskstate.Hash(b) == ref.Hash {
-			s, err := unpackSnapshot(b)
-			if err == nil && s.Revision == ref.Last {
-				payload = s.Payload
-			}
-		}
-		return nil
-	})
-	return payload, payload != nil
 }

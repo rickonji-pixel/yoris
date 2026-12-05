@@ -46,22 +46,22 @@ func (d *DB) OlderCompleted(task string) ([]PriorTurn, error) {
 	return turns, nil
 }
 
-// FinalAnswer loads a completed task's final assistant message directly from
-// tasks.final_answer_ref (discrete object), falling back to the task's last
-// log record if needed.
+// FinalAnswer reads a completed task's final assistant message directly from
+// tasks.final_answer (resolving a spilled object only when > 32 KiB), falling
+// back to the task's last log record if needed.
 func (d *DB) FinalAnswer(id string) (string, error) {
 	if !d.mysql {
 		return "", sql.ErrNoRows
 	}
-	var session, ref string
+	var session, stored string
 	var lastSeq, committed, archived int64
-	if err := d.QueryRow(`SELECT t.session_id,t.final_answer_ref,t.last_seq,s.committed_seq,s.archived_seq
+	if err := d.QueryRow(`SELECT t.session_id,t.final_answer,t.last_seq,s.committed_seq,s.archived_seq
 		FROM tasks t JOIN sessions s ON s.id=t.session_id
-		WHERE t.id=? AND t.status='completed'`, id).Scan(&session, &ref, &lastSeq, &committed, &archived); err != nil {
+		WHERE t.id=? AND t.status='completed'`, id).Scan(&session, &stored, &lastSeq, &committed, &archived); err != nil {
 		return "", err
 	}
 	ctx := context.Background()
-	if hash, ok := strings.CutPrefix(ref, contentReferencePrefix); ok && hash != "" {
+	if hash, spilled := strings.CutPrefix(stored, spilledObjectPrefix); spilled {
 		m, err := readMessage(ctx, d.content, hash)
 		if err == nil {
 			if m.Content == nil {
@@ -72,9 +72,11 @@ func (d *DB) FinalAnswer(id string) (string, error) {
 		if !errors.Is(err, sessionarchive.ErrContentUnavailable) || lastSeq <= 0 {
 			return "", err
 		}
+	} else if stored != "" {
+		return stored, nil
 	}
 	if lastSeq <= 0 {
-		return "", sql.ErrNoRows
+		return "", nil
 	}
 	reader := &sessionLogReader{
 		source:       d.reader,

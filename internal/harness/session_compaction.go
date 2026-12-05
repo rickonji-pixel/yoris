@@ -16,7 +16,7 @@ func sessionSummaryPrefix(s *taskstate.State) []Message {
 	if c == nil || c.SessionVersion == 0 {
 		return nil
 	}
-	messages := []Message{textMessage("user", c.SessionMemory), textMessage("user", c.SessionSummary)}
+	messages := []Message{textMessage("user", c.SessionSummary)}
 	if c.PinnedGoal {
 		messages = append(messages, textMessage("user", s.Goal))
 	}
@@ -79,8 +79,6 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 		}
 		return nil
 	}
-	// Size the removed prefix by binary search. Reserve space for the actual summary.
-	// Keep task goal/notes accessible even when its original user entry is covered.
 	assets, err := d.DB.SessionArtifacts(ctx, s.ID, "", 0)
 	if err != nil {
 		return err
@@ -89,18 +87,18 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 	if err != nil {
 		return err
 	}
-	memory := sessionMemoryText(s, assets, registered, cfg.InputBudget)
+	// Merge key files / objects digest directly into the single session summary
+	// (no separate session_memory column or object).
+	filesFooter := sessionFilesDigest(s, assets, registered, cfg.InputBudget)
 
 	build := func(summary string, cut int, pin bool) []Message {
-		out := []Message{s.Messages[0], textMessage("user", memory), textMessage("user", summary)}
+		out := []Message{s.Messages[0], textMessage("user", summary)}
 		if pin {
 			out = append(out, textMessage("user", s.Goal))
 		}
 		return append(out, raw[cut:]...)
 	}
-	reserve := strings.Repeat("x", 3*cfg.SummaryTokens)
-	// Prefer a raw recent group. A large final tool batch can otherwise make
-	// forward progress impossible even though it is already safely in the session log.
+	reserve := strings.Repeat("x", 3*cfg.SummaryTokens) + "\n" + filesFooter
 	if groups[keep-1].End == len(raw) {
 		if keep == 1 && before < cfg.InputBudget {
 			return nil
@@ -155,8 +153,12 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 	if err != nil {
 		return err
 	}
+	combinedSummary := summary
+	if filesFooter != "" {
+		combinedSummary = summary + "\n\n" + filesFooter
+	}
 	pinned := c.PinnedGoal || goalCovered
-	next := build(summary, cut, pinned)
+	next := build(combinedSummary, cut, pinned)
 	count := contextmgr.Estimate(next, tools, c.EstimateScale)
 	if count >= before && before < cfg.InputBudget {
 		return nil
@@ -164,19 +166,8 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 	if count >= before || count >= cfg.InputBudget {
 		return fmt.Errorf("context limit: compressed input still requires %d tokens", count)
 	}
-	if c.SessionVersion > 0 {
-		old, err := json.Marshal(map[string]any{"session_id": s.SessionID, "version": c.SessionVersion, "covered_through_seq": c.CoveredThroughSeq, "summary": c.SessionSummary, "memory": c.SessionMemory})
-		if err != nil {
-			return err
-		}
-		o, err := d.writeObject("history", old)
-		if err != nil {
-			return err
-		}
-		s.AddObject(o)
-	}
 	nextSeqs := make([]int64, 0, len(next))
-	nextSeqs = append(nextSeqs, 0, 0, 0) // system, memory, summary
+	nextSeqs = append(nextSeqs, 0, 0) // system, summary
 	if pinned {
 		nextSeqs = append(nextSeqs, 0) // pinned goal
 	}
@@ -187,8 +178,7 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 	s.MessageSeqs = nextSeqs
 	c.SessionVersion++
 	c.CoveredThroughSeq = seq
-	c.SessionSummary = summary
-	c.SessionMemory = memory
+	c.SessionSummary = combinedSummary
 	c.PinnedGoal = pinned
 	c.InputEstimate = count
 	s.CurrentStep = nil
@@ -199,10 +189,9 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 	return nil
 }
 
-// Keep whole file references. The durable registries remain pageable when the
-// model window cannot accommodate a large catalog or unusually long notes.
-func sessionMemoryText(s *taskstate.State, objects taskdb.FilePage, files taskdb.RegisteredPage, budget int) string {
-	limit := min(3500, budget/5)
+// Keep whole file references bounded and appended to the single session summary.
+func sessionFilesDigest(s *taskstate.State, objects taskdb.FilePage, files taskdb.RegisteredPage, budget int) string {
+	limit := min(2500, budget/6)
 	m := s.Memory
 	text := contextmgr.MemoryText(m)
 	for len(m.Artifacts) > 0 && contextmgr.TextTokens(text) > limit {

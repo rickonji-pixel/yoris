@@ -1,15 +1,13 @@
-// Package sessionpersist seals local active.jsonl WAL segments to COS,
-// uploads discrete dependency objects, and publishes replaceable snapshots.
+// Package sessionpersist seals local active.jsonl WAL segments to COS and
+// uploads large spilled objects (> 32 KiB) asynchronously.
 package sessionpersist
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"sync"
 	"time"
 
@@ -19,8 +17,6 @@ import (
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
-
-type sessionSnapshot = taskdb.SnapshotView
 
 type Archiver struct {
 	db     *taskdb.DB
@@ -37,41 +33,14 @@ func New(db *taskdb.DB, home, prefix string, cloud archive.Store, limits service
 }
 
 // Flush seals committed records from local active.jsonl into immutable COS
-// segments, uploads pending discrete objects, and (on force) publishes the
-// current context snapshot for the newest started task.
+// segments and uploads pending large discrete objects.
 func (a *Archiver) Flush(ctx context.Context, session string, force bool) error {
-	if force {
-		current, err := a.db.ArchiveUpToDate(ctx, session)
-		if err != nil {
-			return err
-		}
-		if current {
-			return a.publishDependencies(ctx, session)
-		}
-	}
 	wm, err := a.db.SessionWatermarks(ctx, session)
 	if err != nil {
 		return err
 	}
 	head := wm.ArchivedSeq
 	target := wm.CommittedSeq
-
-	var state taskstate.State
-	var ord int64
-	hasView := false
-	if force {
-		var through int64
-		state, ord, through, err = a.db.ArchiveView(ctx, session)
-		if errors.Is(err, sql.ErrNoRows) {
-			// Session has no started (reported_revision > 0) task yet.
-			hasView = false
-		} else if err != nil {
-			return err
-		} else {
-			hasView = true
-			target = through
-		}
-	}
 
 	for head < target {
 		if err = ctx.Err(); err != nil {
@@ -145,16 +114,7 @@ func (a *Archiver) Flush(ctx context.Context, session string, force bool) error 
 	if !force {
 		return nil
 	}
-	if head < target {
-		return fmt.Errorf("archive has only reached %d of %d", head, target)
-	}
-	if err := a.publishDependencies(ctx, session); err != nil {
-		return err
-	}
-	if !hasView {
-		return nil
-	}
-	return a.publishCurrent(ctx, session, state, ord, target)
+	return a.publishDependencies(ctx, session)
 }
 
 func (a *Archiver) publishDependencies(ctx context.Context, session string) error {
@@ -173,87 +133,6 @@ func (a *Archiver) publishDependencies(ctx context.Context, session string) erro
 			return err
 		}
 	}
-}
-
-func (a *Archiver) publishCurrent(ctx context.Context, session string, s taskstate.State, ord, through int64) error {
-	if s.Revision <= 0 {
-		return nil
-	}
-	prev, err := a.db.ArchiveSnapshot(ctx, session)
-	if err != nil {
-		return err
-	}
-	if prev.TaskSeq > ord || prev.TaskSeq == ord && prev.Revision >= s.Revision && prev.Object.Key != "" {
-		return nil
-	}
-	if ord <= 0 || ord > math.MaxInt32 || s.Revision < 0 || s.Revision > math.MaxUint32 {
-		return fmt.Errorf("session snapshot generation overflow")
-	}
-	nextStepSeq := through + 1
-	if p := s.CurrentStep; p != nil && p.Phase == "tools" && p.AssistantIndex >= 0 && p.AssistantIndex < len(s.MessageSeqs) && s.MessageSeqs[p.AssistantIndex] > 0 {
-		nextStepSeq = s.MessageSeqs[p.AssistantIndex]
-	}
-	view := sessionSnapshot{
-		Session:        session,
-		Task:           s.ID,
-		Revision:       s.Revision,
-		Through:        through,
-		NextStepSeq:    nextStepSeq,
-		Messages:       s.Messages,
-		MessageSeqs:    s.MessageSeqs,
-		CompletedSteps: s.CompletedSteps,
-		PriorMessages:  s.PriorMessages,
-		Context:        s.Context,
-		Memory:         s.Memory,
-		Objects:        s.Objects,
-		History:        s.History,
-	}
-	if s.Context != nil {
-		view.Covered, view.SummaryVersion = s.Context.CoveredThroughSeq, s.Context.SessionVersion
-	}
-	payload, err := json.Marshal(view)
-	if err != nil {
-		return err
-	}
-	object, err := a.files.WriteSnapshot(ctx, session, (ord<<32)|s.Revision, payload)
-	if err != nil {
-		return err
-	}
-	replaced, err := a.db.PublishSnapshot(ctx, session, taskdb.SnapshotRef{
-		TaskID:   s.ID,
-		TaskSeq:  ord,
-		Revision: s.Revision,
-		Through:  through,
-		Object:   object,
-	})
-	if err != nil {
-		return err
-	}
-	if err := a.files.DeleteReplacedSnapshot(ctx, session, replaced.Object, object); err != nil {
-		slog.Warn("published snapshot; could not remove old object", "session", session, "key", replaced.Object.Key, "error", err)
-	}
-	return nil
-}
-
-func LoadCheckpoint(home, prefix, id string, db *taskdb.DB, cloud archive.Store) (taskstate.State, error) {
-	if cloud != nil {
-		row, err := db.TaskMetadata(id)
-		if err != nil {
-			return taskstate.State{}, err
-		}
-		ref, err := db.ArchiveSnapshot(context.Background(), row.SessionID)
-		if err == nil && ref.TaskID == id && row.Revision >= ref.Revision && ref.Object.Key != "" {
-			files := sessionarchive.Files{Root: home, Prefix: prefix, Store: cloud}
-			data, e := files.ReadSnapshot(context.Background(), row.SessionID, ref.Object)
-			var snap sessionSnapshot
-			if e == nil && json.Unmarshal(data, &snap) == nil && snap.Task == id && snap.Session == row.SessionID && snap.Revision == ref.Revision && snap.Through == ref.Through {
-				if state, e := db.RuntimeCheckpointFromPreviousMessages(id, ref.Revision, snap.Messages, snap.MessageSeqs); e == nil {
-					return state, nil
-				}
-			}
-		}
-	}
-	return db.RuntimeCheckpoint(id)
 }
 
 // Wakeups are hints. SQL retains watermarks even if this process exits before

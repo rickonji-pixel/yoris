@@ -246,7 +246,6 @@ func (t *TaskStore) save(dispatch bool) error {
 			return t.persistErr
 		}
 		t.State.SteeringIDs = nil
-		t.State.AppliedRecoveryID = ""
 		t.State.MessageSeqs = next.MessageSeqs
 		t.State.FirstSeq = next.FirstSeq
 		t.State.Revision, t.State.Updated = next.Revision, next.Updated
@@ -275,11 +274,6 @@ func (t *TaskStore) save(dispatch bool) error {
 				if e := t.DB.CompleteApprovals(t.State.ID, t.State.CurrentStep.Number, c.ID); e != nil {
 					return e
 				}
-			}
-		}
-		if p := t.State.CurrentStep.RecoveryProbe; p != nil && p.Call.Status == "done" {
-			if e := t.DB.CompleteApprovals(t.State.ID, t.State.CurrentStep.Number, p.Call.ID); e != nil {
-				return e
 			}
 		}
 	}
@@ -464,9 +458,6 @@ func ResolveTask(s *Store, id, key string, result Response) error {
 		return e
 	}
 	defer t.Close()
-	if t.State.CurrentStep != nil && t.State.CurrentStep.RecoveryProbe != nil {
-		return fmt.Errorf("a recovery inspection is pending; resume it before resolving the original call")
-	}
 	step, callID, qualified := strings.Cut(key, ":")
 	if qualified {
 		if t.State.CurrentStep == nil || step != strconv.Itoa(t.State.CurrentStep.Number) {
@@ -524,9 +515,8 @@ func (t *TaskStore) CompleteCall(id string, r Response) error {
 	if c != nil && c.Status == "done" {
 		return nil
 	}
-	probe := t.State.CurrentStep != nil && t.State.CurrentStep.RecoveryProbe != nil && t.State.CurrentStep.RecoveryProbe.Call.ID == id
 	view := r
-	if !probe && t.State.Version >= 3 {
+	if t.State.Version >= 3 {
 		var e error
 		view, e = t.contextResult(c, r)
 		if e != nil {
@@ -541,9 +531,6 @@ func (t *TaskStore) CompleteCall(id string, r Response) error {
 			// only the registered reference in the restart image and normalized entry.
 			c.Result = &view
 		}
-	}
-	if probe {
-		return nil // observations belong to recovery evidence, not main-model tool replies
 	}
 	t.State.Calls++
 	if r.OK {

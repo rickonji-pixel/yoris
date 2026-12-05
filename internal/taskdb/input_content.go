@@ -5,16 +5,31 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
-const contentReferencePrefix = "sha256:"
+// InlineBodyLimit is the threshold above which user inputs, final answers,
+// call arguments, or synthetic messages spill to objects/<sha[:2]>/<sha>.
+const InlineBodyLimit = 32 * 1024
 
-// User inputs must be available to a worker on another machine before admission.
+// ApprovalPreviewLimit bounds the serialized arguments preview stored in
+// control_requests for human approval popups. Exact execution verification
+// relies on the 64-char binding SHA-256 column, never on the preview text.
+const (
+	approvalFieldPreviewBytes = 512
+	approvalArgsPreviewBytes  = 1024
+)
+
+const spilledObjectPrefix = "\x00sha256:"
+
+// storeGoal keeps ordinary user inputs inline in MySQL (zero file/COS IO).
+// Only oversized inputs (> 32 KiB) spill to objects/<sha[:2]>/<sha> and sync
+// to COS so any worker can claim the task.
 func (d *DB) storeGoal(ctx context.Context, text string) (string, error) {
-	if !d.mysql {
+	if !d.mysql || (len(text) <= InlineBodyLimit && !strings.HasPrefix(text, spilledObjectPrefix)) {
 		return text, nil
 	}
 	b, err := json.Marshal(taskstate.Message{Role: "user", Content: &text})
@@ -34,14 +49,18 @@ func (d *DB) storeGoal(ctx context.Context, text string) (string, error) {
 			return "", err
 		}
 	}
-	return contentReferencePrefix + h, nil
+	return spilledObjectPrefix + h, nil
 }
-func (d *DB) resolveGoal(ctx context.Context, ref string) (string, error) {
+
+func (d *DB) resolveGoal(ctx context.Context, stored string) (string, error) {
 	if !d.mysql {
-		return ref, nil
+		return stored, nil
 	}
-	hash, ok := strings.CutPrefix(ref, contentReferencePrefix)
-	if !ok || !taskstate.ObjectID.MatchString(hash) {
+	hash, spilled := strings.CutPrefix(stored, spilledObjectPrefix)
+	if !spilled {
+		return stored, nil
+	}
+	if !taskstate.ObjectID.MatchString(hash) {
 		return "", fmt.Errorf("%w: invalid task input reference", sessionarchive.ErrContentCorrupt)
 	}
 	b, err := d.inputBytes(ctx, hash)
@@ -58,7 +77,7 @@ func (d *DB) resolveGoal(ctx context.Context, ref string) (string, error) {
 	return *m.Content, nil
 }
 
-// Accepted inputs and approval objects are synchronously published in cloud mode.
+// Accepted oversized inputs are synchronously published in cloud mode.
 // A missing published input must never enter the ordinary unarchived-tail fallback.
 func (d *DB) inputBytes(ctx context.Context, hash string) ([]byte, error) {
 	b, err := d.content.GetContent(ctx, hash)
@@ -67,65 +86,96 @@ func (d *DB) inputBytes(ctx context.Context, hash string) ([]byte, error) {
 	}
 	return b, err
 }
+
 func (d *DB) submissionDigest(goal string) string {
 	if d.mysql {
 		return taskstate.Hash([]byte(goal))
 	}
 	return goal
 }
+
 func (d *DB) steeringText(ctx context.Context, payload []byte) (string, error) {
 	var p struct {
-		Text       string
+		Text       string `json:"text"`
 		ContentRef string `json:"content_ref"`
 	}
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return "", err
 	}
-	if !d.mysql {
-		return p.Text, nil
+	if p.ContentRef != "" {
+		return d.resolveGoal(ctx, p.ContentRef)
 	}
-	return d.resolveGoal(ctx, p.ContentRef)
+	return p.Text, nil
 }
 
-// Approval/recovery descriptions may include complete file contents in arguments.
-// Persist only the payload hash and the call ID used by SQL decision predicates.
+// storedControlPayload keeps control_requests 100% in MySQL (never touches
+// local files or COS). Human approval payloads store a bounded display preview
+// (~1-2 KiB max); tamper-proof execution verification uses control_requests.binding.
 func (d *DB) storedControlPayload(c Control) (string, error) {
 	if !d.mysql || c.Kind == "cancel" || c.Kind == "steer" {
 		return string(c.Payload), nil
 	}
-	h, err := d.content.PutContent(context.Background(), c.Payload)
-	if err != nil {
+	return compactApprovalPayload(c.Payload)
+}
+
+func (d *DB) resolvedControlPayload(_ Control, payload string) (json.RawMessage, error) {
+	return json.RawMessage(payload), nil
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return fmt.Sprintf("%s... (truncated, %d bytes total)", s[:n], len(s))
+}
+
+func compactApprovalPayload(raw []byte) (string, error) {
+	if len(raw) == 0 {
+		return "{}", nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
 		return "", err
 	}
-	if files, ok := d.content.(*sessionarchive.Files); !ok || files.Store != nil {
-		if err = d.content.ArchiveContents(context.Background(), []string{h}); err != nil {
-			return "", err
+	if args, ok := obj["arguments"]; ok && args != nil {
+		argsBytes, _ := json.Marshal(args)
+		if len(argsBytes) > approvalArgsPreviewBytes {
+			if m, ok := args.(map[string]any); ok {
+				preview := make(map[string]any, len(m))
+				for k, v := range m {
+					switch s := v.(type) {
+					case string:
+						preview[k] = truncateUTF8(s, approvalFieldPreviewBytes)
+					default:
+						vb, _ := json.Marshal(v)
+						if len(vb) > approvalFieldPreviewBytes {
+							preview[k] = truncateUTF8(string(vb), approvalFieldPreviewBytes)
+						} else {
+							preview[k] = v
+						}
+					}
+				}
+				pb, _ := json.Marshal(preview)
+				if len(pb) <= approvalArgsPreviewBytes*2 {
+					obj["arguments"] = preview
+				} else {
+					obj["arguments"] = map[string]any{
+						"preview":     truncateUTF8(string(argsBytes), approvalArgsPreviewBytes),
+						"total_bytes": len(argsBytes),
+					}
+				}
+			} else {
+				obj["arguments"] = map[string]any{
+					"preview":     truncateUTF8(string(argsBytes), approvalArgsPreviewBytes),
+					"total_bytes": len(argsBytes),
+				}
+			}
 		}
 	}
-	var meta struct {
-		CallID string `json:"call_id"`
-	}
-	if err = json.Unmarshal(c.Payload, &meta); err != nil {
-		return "", err
-	}
-	b, err := json.Marshal(struct {
-		Hash   string `json:"payload_sha"`
-		CallID string `json:"call_id"`
-	}{h, meta.CallID})
+	b, err := json.Marshal(obj)
 	return string(b), err
-}
-func (d *DB) resolvedControlPayload(c Control, payload string) (json.RawMessage, error) {
-	if !d.mysql || c.Kind == "cancel" || c.Kind == "steer" {
-		return json.RawMessage(payload), nil
-	}
-	var ref struct {
-		Hash string `json:"payload_sha"`
-	}
-	if err := json.Unmarshal([]byte(payload), &ref); err != nil {
-		return nil, err
-	}
-	if !taskstate.ObjectID.MatchString(ref.Hash) {
-		return nil, fmt.Errorf("control payload reference is missing")
-	}
-	return d.inputBytes(context.Background(), ref.Hash)
 }

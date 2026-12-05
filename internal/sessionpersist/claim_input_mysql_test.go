@@ -5,11 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"io/fs"
+	"strings"
 	"testing"
 	"time"
 
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/serviceconfig"
-	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskdb"
 )
 
@@ -44,7 +44,8 @@ func TestClaimUnavailableInput(t *testing.T) {
 			const prefix = "qa/claim"
 			db.SetArchiveReader(New(db, home, prefix, cloud, serviceconfig.SessionArchiveConfig{}).files)
 			const id = "cold-input"
-			if _, _, e := db.SubmitOrSteer(taskdb.DefaultProjectID, "", id, "req", "accepted goal"); e != nil {
+			largeGoal := strings.Repeat("accepted oversized goal ", 2000) // > 32 KiB spills to COS
+			if _, _, e := db.SubmitOrSteer(taskdb.DefaultProjectID, "", id, "req", largeGoal); e != nil {
 				t.Fatal(e)
 			}
 			if e := db.Request(taskdb.Control{ID: "review", TaskID: id, Kind: "approval", Payload: []byte(`{"call_id":"r"}`)}); e != nil {
@@ -53,10 +54,9 @@ func TestClaimUnavailableInput(t *testing.T) {
 			cold := t.TempDir()
 			db.SetArchiveReader(New(db, cold, prefix, cloud, serviceconfig.SessionArchiveConfig{}).files)
 			cloud.err, cloud.corrupt = sc.err, sc.corrupt
-			if sc.name == "deleted" {
-				if _, e := db.Control("review"); !errors.Is(e, taskdb.ErrPublishedContentUnavailable) || errors.Is(e, sessionarchive.ErrContentUnavailable) {
-					t.Fatal("published approval treated as expendable", e)
-				}
+			// Approval previews live purely in MySQL and remain readable even during COS outages.
+			if _, e := db.Control("review"); e != nil {
+				t.Fatal("DB-resident approval failed during COS outage", e)
 			}
 			l, e := db.ClaimNext(ctx, "worker", time.Minute)
 			if e == nil || l.Owner != "" {
@@ -80,7 +80,7 @@ func TestClaimUnavailableInput(t *testing.T) {
 			} else if e := db.EnqueueResume(id); e != nil {
 				t.Fatal(e)
 			}
-			if l, e = db.ClaimNext(ctx, "healthy", time.Minute); e != nil || l.Goal != "accepted goal" {
+			if l, e = db.ClaimNext(ctx, "healthy", time.Minute); e != nil || l.Goal != largeGoal {
 				t.Fatal("restored input", l, e)
 			}
 			row, e = db.Task(id)

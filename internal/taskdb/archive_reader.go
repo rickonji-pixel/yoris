@@ -3,11 +3,9 @@ package taskdb
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
-	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
 // LogStore manages the per-session local append-only WAL (active.jsonl).
@@ -31,23 +29,10 @@ type sessionLogReader struct {
 	committedSeq int64
 	archivedSeq  int64
 
-	seeded        map[int64]taskstate.Message
 	cachedSeg     sessionarchive.Object
 	cachedRecords []sessionarchive.Record
 	activeLoaded  bool
 	activeBySeq   map[int64]sessionarchive.Record
-}
-
-func (r *sessionLogReader) seed(messages []taskstate.Message, seqs []int64) {
-	if len(messages) == 0 || len(messages) != len(seqs) {
-		return
-	}
-	r.seeded = make(map[int64]taskstate.Message, len(messages))
-	for i, seq := range seqs {
-		if seq > 0 {
-			r.seeded[seq] = messages[i]
-		}
-	}
 }
 
 func (r *sessionLogReader) ensureActive() error {
@@ -109,23 +94,6 @@ func (r *sessionLogReader) readRange(ctx context.Context, q queryExecutor, start
 }
 
 func (r *sessionLogReader) readSealedRange(ctx context.Context, q queryExecutor, start, end int64) ([]sessionarchive.Record, error) {
-	// Fast path: if seeded snapshot cache covers every requested seq, avoid segment IO.
-	if len(r.seeded) > 0 {
-		allHit := true
-		for seq := start; seq <= end; seq++ {
-			if _, ok := r.seeded[seq]; !ok {
-				allHit = false
-				break
-			}
-		}
-		if allHit {
-			out := make([]sessionarchive.Record, 0, end-start+1)
-			for seq := start; seq <= end; seq++ {
-				out = append(out, sessionarchive.Record{Seq: seq, Message: r.seeded[seq]})
-			}
-			return out, nil
-		}
-	}
 	if r.source == nil {
 		return nil, fmt.Errorf("session %s range %d..%d requires the configured archive reader", r.session, start, end)
 	}
@@ -183,42 +151,4 @@ func (r *sessionLogReader) readSealedRange(ctx context.Context, q queryExecutor,
 		return nil, fmt.Errorf("missing archived segment covering sequence %d", next)
 	}
 	return out, nil
-}
-
-// verifySnapshotMessages verifies that a snapshot's message/seq lists are
-// consistent with the checkpoint's ordered reference list.
-func verifySnapshotMessages(refs []messageRef, msgs []taskstate.Message, seqs []int64) error {
-	if len(msgs) != len(seqs) {
-		return fmt.Errorf("snapshot message/sequence count mismatch")
-	}
-	cursor := 0
-	for _, r := range refs {
-		if r.Object != "" {
-			if cursor >= len(msgs) {
-				return fmt.Errorf("short snapshot")
-			}
-			b, err := json.Marshal(msgs[cursor])
-			if err != nil {
-				return err
-			}
-			if inputObjectID(b) != r.Object {
-				return fmt.Errorf("snapshot object hash mismatch")
-			}
-			cursor++
-			continue
-		}
-		if r.Start <= 0 || r.End < r.Start || r.End-r.Start >= int64(len(msgs)-cursor) {
-			return fmt.Errorf("invalid snapshot range")
-		}
-		for seq := r.Start; seq <= r.End; seq++ {
-			if cursor >= len(msgs) || seqs[cursor] != seq {
-				return fmt.Errorf("snapshot sequence mismatch at %d", seq)
-			}
-			cursor++
-		}
-	}
-	if cursor != len(msgs) {
-		return fmt.Errorf("snapshot has extra messages")
-	}
-	return nil
 }

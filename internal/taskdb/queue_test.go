@@ -3,6 +3,7 @@ package taskdb
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 	"github.com/go-sql-driver/mysql"
 )
 
@@ -161,8 +163,8 @@ func TestMySQLQueueLeaseAndGuidance(t *testing.T) {
 
 	for _, decideFirst := range []bool{false, true} {
 		t.Run(fmt.Sprintf("decide-first-%v", decideFirst), func(t *testing.T) {
-			id := fmt.Sprintf("recovery-%v", decideFirst)
-			if _, _, err := a.SubmitOrSteer(DefaultProjectID, "", id, id, "recovery"); err != nil {
+			id := fmt.Sprintf("approval-wake-%v", decideFirst)
+			if _, _, err := a.SubmitOrSteer(DefaultProjectID, "", id, id, "approval wake"); err != nil {
 				t.Fatal(err)
 			}
 			l, err := b.ClaimNext(ctx, "worker", time.Minute)
@@ -175,11 +177,12 @@ func TestMySQLQueueLeaseAndGuidance(t *testing.T) {
 			}
 			s.Revision++
 			s.Status = "paused"
-			s.PauseReason = "recovery_required"
+			s.PauseReason = "approval"
+			s.CurrentStep = &taskstate.Step{Number: 1, Phase: "tools", Calls: []taskstate.Call{{ID: "c1", Tool: "write_file", Arguments: json.RawMessage(`{}`), Status: "pending"}}}
 			if err = b.SaveRuntime(&s, l.Owner, nil, false); err != nil {
 				t.Fatal(err)
 			}
-			control := Control{ID: id + "-choose", TaskID: id, Kind: "recovery", Payload: []byte("{}")}
+			control := Control{ID: id + "-approve", TaskID: id, Step: 1, Kind: "approval", Payload: []byte(`{"call_id":"c1"}`)}
 			if err = b.RequestOwned(l.Owner, control); err != nil {
 				t.Fatal(err)
 			}
@@ -190,7 +193,7 @@ func TestMySQLQueueLeaseAndGuidance(t *testing.T) {
 				t.Fatal("resume must not revoke a live worker", err)
 			}
 			if decideFirst {
-				if err = a.Decide(control.ID, id, "skip"); err != nil {
+				if err = a.Decide(control.ID, id, "approve"); err != nil {
 					t.Fatal(err)
 				}
 				if err = b.Release(id, l.Owner); err != nil {
@@ -203,7 +206,7 @@ func TestMySQLQueueLeaseAndGuidance(t *testing.T) {
 				if _, err = a.ClaimNext(ctx, "should-stay-asleep", time.Minute); !errors.Is(err, sql.ErrNoRows) {
 					t.Fatalf("unanswered pause became runnable: %v", err)
 				}
-				if err = a.Decide(control.ID, id, "skip"); err != nil {
+				if err = a.Decide(control.ID, id, "approve"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -213,9 +216,10 @@ func TestMySQLQueueLeaseAndGuidance(t *testing.T) {
 			}
 			s.Revision++
 			s.Status = "running"
-			s.AppliedRecoveryID = control.ID
+			s.CurrentStep.Calls[0].Status = "done"
+			s.CurrentStep.Calls[0].Result = &tool.Response{ProtocolVersion: 1, CallID: "c1", OK: true, Result: json.RawMessage(`{"ok":true}`)}
 			if err = a.SaveRuntime(&s, l.Owner, nil, false); err == nil {
-				t.Fatal("stale recovery decision consumed")
+				t.Fatal("stale owner committed")
 			}
 			if err = b.SaveRuntime(&s, next.Owner, nil, false); err != nil {
 				t.Fatal(err)

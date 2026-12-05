@@ -35,10 +35,10 @@ type SessionArchiveConfig struct {
 
 func (c SessionArchiveConfig) WithDefaults() SessionArchiveConfig {
 	if c.MaxEntries == 0 {
-		c.MaxEntries = 16
+		c.MaxEntries = 64
 	}
 	if c.MaxBytes == 0 {
-		c.MaxBytes = 32 << 10
+		c.MaxBytes = 256 << 10
 	}
 	if c.MaxAgeSeconds == 0 {
 		c.MaxAgeSeconds = 600

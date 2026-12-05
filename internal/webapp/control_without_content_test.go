@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
@@ -45,7 +46,8 @@ func TestMySQLCancelDoesNotLoadTaskContent(t *testing.T) {
 			cloud := &controlContentCloud{data: map[string][]byte{}}
 			s.db.SetArchiveReader(&sessionarchive.Files{Root: t.TempDir(), Prefix: "test/control", Store: cloud})
 			id := "control-" + randomID()
-			if _, _, err := s.db.Submit(taskdb.DefaultProjectID, "", id, id, "a durable user question"); err != nil {
+			largeGoal := strings.Repeat("a durable oversized user question ", 1200) // > 32 KiB spills to COS
+			if _, _, err := s.db.Submit(taskdb.DefaultProjectID, "", id, id, largeGoal); err != nil {
 				t.Fatal(err)
 			}
 			row, err := s.db.TaskMetadata(id)

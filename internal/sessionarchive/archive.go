@@ -1,6 +1,6 @@
 // Package sessionarchive stores append-only session logs, sealed immutable
-// segments, replaceable context snapshots, and discrete content-addressed
-// objects. SQL owns committed/archived watermarks and segment/snapshot pointers.
+// segments, and discrete large content-addressed objects. SQL owns
+// committed/archived watermarks and segment pointers.
 package sessionarchive
 
 import (
@@ -76,14 +76,10 @@ func EncodeRecords(records []Record) ([]byte, error) {
 
 func (f *Files) objectKey(session string, first, last int64, hash string) (string, error) {
 	base := strings.Trim(f.Prefix, "/")
-	if base == "" || path.Clean(base) != base || strings.HasPrefix(base, "../") || base == ".." || !taskstate.ValidID.MatchString(session) || !taskstate.ObjectID.MatchString(hash) || last < 1 || first < 0 || first > last {
+	if base == "" || path.Clean(base) != base || strings.HasPrefix(base, "../") || base == ".." || !taskstate.ValidID.MatchString(session) || !taskstate.ObjectID.MatchString(hash) || first < 1 || last < first {
 		return "", errors.New("invalid session archive address")
 	}
-	base = path.Join(base, "sessions", session)
-	if first == 0 {
-		return path.Join(base, "snapshot", fmt.Sprintf("%020d-%s.jsonl", last, hash)), nil
-	}
-	return path.Join(base, "logs", fmt.Sprintf("part_%020d_%020d_%s.jsonl", first, last, hash)), nil
+	return path.Join(base, "sessions", session, "logs", fmt.Sprintf("part_%020d_%020d_%s.jsonl", first, last, hash)), nil
 }
 
 func (f *Files) get(ctx context.Context, session string, ref Object) ([]byte, error) {
@@ -185,97 +181,4 @@ func (f *Files) ReadSegment(ctx context.Context, session string, ref Object) ([]
 	}
 	_ = f.saveLocalSegment(session, ref, b)
 	return records, nil
-}
-
-type snapshot struct {
-	Revision int64           `json:"revision"`
-	Payload  json.RawMessage `json:"payload"`
-}
-
-func unpackSnapshot(b []byte) (snapshot, error) {
-	var s snapshot
-	if err := json.Unmarshal(b, &s); err != nil {
-		return s, err
-	}
-	if s.Revision <= 0 || len(s.Payload) == 0 || s.Payload[0] != '{' {
-		return s, errors.New("invalid session snapshot")
-	}
-	return s, nil
-}
-
-func (f *Files) WriteSnapshot(ctx context.Context, session string, revision int64, payload []byte) (Object, error) {
-	data := bytes.TrimSpace(payload)
-	if revision <= 0 || len(data) == 0 || data[0] != '{' {
-		return Object{}, errors.New("invalid session snapshot")
-	}
-	b, err := json.Marshal(snapshot{revision, data})
-	if err != nil {
-		return Object{}, err
-	}
-	b = append(b, '\n')
-	if len(b) > taskstate.MaxBytes {
-		return Object{}, errors.New("session snapshot exceeds size limit")
-	}
-	ref, err := f.put(ctx, session, 0, revision, b)
-	if err != nil {
-		return Object{}, err
-	}
-	if _, err = f.get(ctx, session, ref); err != nil {
-		return Object{}, err
-	}
-	if err = f.saveLocalSnapshot(session, b, revision); err != nil {
-		return Object{}, err
-	}
-	return ref, nil
-}
-
-func (f *Files) ReadSnapshot(ctx context.Context, session string, ref Object) ([]byte, error) {
-	if ref.First != 0 {
-		return nil, errors.New("expected a session snapshot")
-	}
-	if f.Prefix != "" {
-		if key, err := f.objectKey(session, ref.First, ref.Last, ref.Hash); err != nil || key != ref.Key || ref.Bytes < 1 || ref.Bytes > taskstate.MaxBytes {
-			return nil, errors.New("invalid snapshot address")
-		}
-	} else if ref.Bytes < 1 || ref.Bytes > taskstate.MaxBytes || !taskstate.ObjectID.MatchString(ref.Hash) {
-		return nil, errors.New("invalid snapshot address")
-	}
-	if cached, ok := f.cachedSnapshot(session, ref); ok {
-		return cached, nil
-	}
-	b, err := f.get(ctx, session, ref)
-	if err != nil {
-		return nil, err
-	}
-	s, err := unpackSnapshot(b)
-	if err != nil {
-		return nil, err
-	}
-	if s.Revision != ref.Last {
-		return nil, errors.New("session snapshot revision mismatch")
-	}
-	_ = f.saveLocalSnapshot(session, b, s.Revision)
-	return s.Payload, nil
-}
-
-// DeleteReplacedSnapshot is called only after the new manifest pointer commits.
-func (f *Files) DeleteReplacedSnapshot(ctx context.Context, session string, old, current Object) error {
-	if old == (Object{}) || old == current {
-		return nil
-	}
-	if old.Last >= current.Last {
-		return errors.New("snapshot cleanup requires an older generation")
-	}
-	for _, ref := range []Object{old, current} {
-		key, err := f.objectKey(session, 0, ref.Last, ref.Hash)
-		if ref.First != 0 || ref.Bytes < 1 || ref.Bytes > taskstate.MaxBytes || err != nil || key != ref.Key {
-			return errors.New("snapshot cleanup rejected an invalid session reference")
-		}
-	}
-	if d, ok := f.Store.(interface {
-		Delete(context.Context, string) error
-	}); ok {
-		return d.Delete(ctx, old.Key)
-	}
-	return nil
 }

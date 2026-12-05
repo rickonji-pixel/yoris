@@ -38,19 +38,19 @@ func TestLocalRestartAfterSegmentWithoutCOS(t *testing.T) {
 		t.Fatal(err)
 	}
 	cloud.offline = true
-	if _, err := LoadCheckpoint(home, a.files.Prefix, s.ID, db, cloud); err != nil {
+	if _, err := db.RuntimeCheckpoint(s.ID); err != nil {
 		t.Fatal("local recovery before archive", err)
 	}
 	cloud.offline = false
 	if err := a.Flush(ctx, s.SessionID, false); err != nil {
 		t.Fatal(err)
 	}
-	ref, err := db.ArchiveSnapshot(ctx, s.SessionID)
-	if err != nil || ref.Object.Key != "" {
-		t.Fatal("fixture must have a sealed segment but no snapshot", ref, err)
+	head, err := db.ArchiveHead(ctx, s.SessionID)
+	if err != nil || head != 1 {
+		t.Fatal("fixture must have sealed segment 1", head, err)
 	}
 	cloud.offline = true
-	restored, err := LoadCheckpoint(home, a.files.Prefix, s.ID, db, cloud)
+	restored, err := db.RuntimeCheckpoint(s.ID)
 	if err != nil || len(restored.Messages) != 2 || restored.Messages[1].Content == nil || *restored.Messages[1].Content != s.Goal {
 		t.Fatal("same-disk recovery after archive must not depend on COS", restored.Messages, err)
 	}

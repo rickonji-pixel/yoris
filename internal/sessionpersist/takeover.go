@@ -3,9 +3,7 @@ package sessionpersist
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"sort"
 
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/sessionarchive"
@@ -13,17 +11,19 @@ import (
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 )
 
+const ColdTakeoverNoticeText = "[系统提示] 运行节点发生切换，最近一段尚未归档的对话原文无法取回。请依据当前可见记录继续任务，缺失部分的分析或工具结果不能当作已知事实。"
+
 // RecoverLeased is the executing worker's takeover path. Inspectors cannot mark
 // an unarchived range unavailable or move a task into a recovery pause.
 func (a *Archiver) RecoverLeased(ctx context.Context, lease taskdb.Lease) (taskstate.State, error) {
-	s, err := LoadCheckpoint(a.files.Root, a.files.Prefix, lease.TaskID, a.db, a.files.Store)
+	s, err := a.db.RuntimeCheckpoint(lease.TaskID)
 	if !errors.Is(err, sessionarchive.ErrContentUnavailable) {
 		return s, err
 	}
 	if e := a.db.CheckLease(ctx, lease); e != nil {
 		return s, e
 	}
-	s, err = a.db.RecoveryControl(lease.TaskID)
+	s, sysMsg, err := a.db.RecoveryControl(lease.TaskID)
 	if err != nil {
 		return s, err
 	}
@@ -34,28 +34,8 @@ func (a *Archiver) RecoverLeased(ctx context.Context, lease taskdb.Lease) (tasks
 	if err != nil {
 		return s, err
 	}
-	ref := wm.Snapshot
-	var snap sessionSnapshot
-	var sessionContext *taskstate.Context
-	if ref.Object.Key != "" {
-		payload, err := a.files.ReadSnapshot(ctx, lease.SessionID, ref.Object)
-		if err != nil {
-			return s, err
-		}
-		var archived sessionSnapshot
-		if err := json.Unmarshal(payload, &archived); err != nil || archived.Session != lease.SessionID || archived.Task != ref.TaskID || archived.Revision != ref.Revision || archived.Through != ref.Through {
-			return s, fmt.Errorf("invalid archive recovery snapshot")
-		}
-		sessionContext = archived.Context
-		if archived.Task == lease.TaskID {
-			snap = archived
-		}
-	}
 
 	minEvidenceSeq := s.FirstSeq
-	if snap.Task == lease.TaskID && snap.NextStepSeq > 0 {
-		minEvidenceSeq = snap.NextStepSeq
-	}
 	if minEvidenceSeq <= 0 {
 		minEvidenceSeq = 1
 	}
@@ -63,8 +43,8 @@ func (a *Archiver) RecoverLeased(ctx context.Context, lease taskdb.Lease) (tasks
 	// Losing model text cannot turn a recorded dispatch into another dispatch.
 	// The SQL control record survives independently of the original tool output.
 	risky := s.LastEffectStep == nil && s.Calls > 0
-	if s.LastEffectStep != nil && *s.LastEffectStep > snap.CompletedSteps {
-		closed, err := a.db.HasClosedStepEvidence(ctx, lease.SessionID, lease.TaskID, snap.CompletedSteps, *s.LastEffectStep, minEvidenceSeq)
+	if s.LastEffectStep != nil && *s.LastEffectStep > 0 {
+		closed, err := a.db.HasClosedStepEvidence(ctx, lease.SessionID, lease.TaskID, 0, *s.LastEffectStep, minEvidenceSeq)
 		if err != nil {
 			return s, err
 		}
@@ -85,7 +65,6 @@ func (a *Archiver) RecoverLeased(ctx context.Context, lease taskdb.Lease) (tasks
 			}
 			risky = !closed
 		}
-		risky = risky || p.RecoveryProbe != nil
 	}
 	if risky {
 		const reason = "任务已暂停：有工具已派发，当前节点缺少完整执行证据。恢复原持久卷后可重试；原卷永久丢失时，请核对外部执行结果并终止本任务。"
@@ -99,8 +78,8 @@ func (a *Archiver) RecoverLeased(ctx context.Context, lease taskdb.Lease) (tasks
 		return s, err
 	}
 	for _, c := range controls {
-		if !c.Applied && (c.Kind == "approval" || c.Kind == "recovery") {
-			const reason = "任务已暂停：未完成的审批或恢复决定绑定了缺少原文的调用。恢复原持久卷后可重试；原卷永久丢失时，请核对外部执行结果并终止本任务。"
+		if !c.Applied && c.Kind == "approval" {
+			const reason = "任务已暂停：未完成的审批绑定了缺少原文的调用。恢复原持久卷后可重试；原卷永久丢失时，请核对外部执行结果并终止本任务。"
 			if err := a.db.PauseLeaseForEvidence(ctx, lease, reason); err != nil {
 				return s, err
 			}
@@ -108,21 +87,34 @@ func (a *Archiver) RecoverLeased(ctx context.Context, lease taskdb.Lease) (tasks
 		}
 	}
 
-	// Load archived records after ref.Through and any unsealed consumed steering
-	// (published to COS before admission).
-	archivedRecs, err := a.db.ReplayArchivedTask(ctx, lease.SessionID, lease.TaskID, ref.Through)
+	// If the session summary only covered archived records, preserve it; if it
+	// covered lost unarchived records, rewind it and replay from 0.
+	summaryValid := wm.SummaryVersion > 0 && wm.SummaryCoveredSeq <= wm.ArchivedSeq && wm.Summary != ""
+	afterSeq := int64(0)
+	if summaryValid {
+		afterSeq = wm.SummaryCoveredSeq
+	}
+
+	archivedRecs, err := a.db.ReplayArchivedTask(ctx, lease.SessionID, lease.TaskID, afterSeq)
 	if err != nil {
 		return s, err
 	}
-	unsealedSteer, err := a.db.UnsealedConsumedSteering(ctx, lease.TaskID, max(ref.Through, wm.ArchivedSeq))
+	unsealedSteer, err := a.db.UnsealedConsumedSteering(ctx, lease.TaskID, wm.ArchivedSeq)
 	if err != nil {
 		return s, err
 	}
 
+	nextCompleted := s.CompletedSteps
+	if s.CurrentStep != nil {
+		nextCompleted = max(nextCompleted, s.CurrentStep.Number)
+	}
+
 	// Materialize a contiguous active.jsonl covering (ArchivedSeq, CommittedSeq]
 	// with recovered goal/steering records and explicit gap markers for lost lines,
-	// so future segment sealing and WriteSessionLog stay gap-free.
+	// plus one ordinary user notice record at CommittedSeq+1 when a gap occurred.
 	var gapMaxSeq int64
+	newCommitted := wm.CommittedSeq
+	var noticeRec *sessionarchive.Record
 	if wm.CommittedSeq > wm.ArchivedSeq {
 		steerBySeq := make(map[int64]sessionarchive.Record, len(unsealedSteer))
 		for _, r := range unsealedSteer {
@@ -152,50 +144,104 @@ func (a *Archiver) RecoverLeased(ctx context.Context, lease taskdb.Lease) (tasks
 			})
 			gapMaxSeq = seq
 		}
+		if gapMaxSeq > 0 {
+			newCommitted = wm.CommittedSeq + 1
+			text := ColdTakeoverNoticeText
+			rec := sessionarchive.Record{
+				Seq:      newCommitted,
+				TaskID:   lease.TaskID,
+				Step:     nextCompleted,
+				Position: 0,
+				Message:  taskstate.Message{Role: "user", Content: &text},
+			}
+			activeTail = append(activeTail, rec)
+			noticeRec = &rec
+		}
 		if err := a.files.ResetActive(lease.SessionID, activeTail); err != nil {
 			return s, err
 		}
 	}
 
-	// Merge archived records after ref.Through and unsealed steering in seq order.
+	if err := a.db.CommitColdTakeover(ctx, lease, wm.CommittedSeq, wm.ArchivedSeq, gapMaxSeq, newCommitted); err != nil && !(gapMaxSeq == 0 && errors.Is(err, sql.ErrNoRows)) {
+		return s, err
+	}
+
+	// Build the clean, ready-to-run message slice directly (no special RecoveryNotice
+	// or RecoveredMessages fields).
+	var messages []taskstate.Message
+	var seqs []int64
+	if sysMsg != nil {
+		messages = append(messages, *sysMsg)
+		seqs = append(seqs, 0)
+	}
+	if summaryValid {
+		c := s.EnsureContext()
+		c.SessionManaged = true
+		c.SessionVersion = wm.SummaryVersion
+		c.CoveredThroughSeq = wm.SummaryCoveredSeq
+		c.SessionSummary = wm.Summary
+		c.PinnedGoal = s.FirstSeq > 0 && s.FirstSeq <= wm.SummaryCoveredSeq
+		sumText := wm.Summary
+		messages = append(messages, taskstate.Message{Role: "user", Content: &sumText})
+		seqs = append(seqs, 0)
+		if c.PinnedGoal {
+			goalText := s.Goal
+			messages = append(messages, taskstate.Message{Role: "user", Content: &goalText})
+			seqs = append(seqs, 0)
+		}
+	} else if s.Context != nil && s.Context.SessionManaged {
+		s.Context.SessionVersion = 0
+		s.Context.CoveredThroughSeq = 0
+		s.Context.SessionSummary = ""
+		s.Context.PinnedGoal = false
+	}
+
+	// Inherit archived prior-task tail (if any) when reconstructing from scratch.
+	if _, priorTail, tailErr := a.db.SessionTail(lease.TaskID); tailErr == nil && len(priorTail) > 0 {
+		for _, item := range priorTail {
+			messages = append(messages, item.Message)
+			seqs = append(seqs, item.Seq)
+		}
+	}
+
+	// Ensure task goal appears if it wasn't pinned above and wasn't archived.
+	goalPinned := summaryValid && s.FirstSeq > 0 && s.FirstSeq <= wm.SummaryCoveredSeq
+	goalInArchived := false
+	for _, r := range archivedRecs {
+		if r.Step == 0 && r.Position == 0 && r.Message.Role == "user" {
+			goalInArchived = true
+			break
+		}
+	}
+	if !goalPinned && !goalInArchived && s.Goal != "" {
+		goalText := s.Goal
+		messages = append(messages, taskstate.Message{Role: "user", Content: &goalText})
+		seqs = append(seqs, s.FirstSeq)
+	}
+
 	combined := make([]sessionarchive.Record, 0, len(archivedRecs)+len(unsealedSteer))
 	combined = append(combined, archivedRecs...)
 	combined = append(combined, unsealedSteer...)
 	sort.Slice(combined, func(i, j int) bool { return combined[i].Seq < combined[j].Seq })
 
-	snapSeqs := make([]int64, len(snap.Messages))
-	copy(snapSeqs, snap.MessageSeqs)
-	messages, seqs := replayOrdered(snap.Messages, snapSeqs, combined)
-
-	if err := a.db.MarkUnavailableTail(ctx, lease, gapMaxSeq); err != nil && !(gapMaxSeq == 0 && errors.Is(err, sql.ErrNoRows)) {
-		return s, err
-	}
-	if err := a.db.RestoreSessionView(ctx, lease, ref, sessionContext); err != nil {
-		return s, err
+	messages, seqs = replayOrdered(messages, seqs, combined)
+	if noticeRec != nil {
+		messages = append(messages, noticeRec.Message)
+		seqs = append(seqs, noticeRec.Seq)
 	}
 
 	s.Messages, s.MessageSeqs = messages, seqs
-	if len(snap.Messages) == 0 {
-		// Harness installs system prompt, prior session history and original goal
-		// before appending the verified recovered suffix.
-		s.Messages, s.MessageSeqs = nil, nil
-		s.RecoveredMessages, s.RecoveredSeqs = messages, seqs
-	}
-	s.Context, s.Memory, s.PriorMessages = snap.Context, snap.Memory, snap.PriorMessages
-	s.Objects, s.History = snap.Objects, snap.History
 	if s.Goal == "" {
 		s.Goal = lease.Goal
 	}
 	if s.CurrentStep != nil {
-		s.CompletedSteps = max(s.CompletedSteps, s.CurrentStep.Number)
+		s.CompletedSteps = nextCompleted
 		s.CurrentStep = nil
 	}
-	s.RecoveryNotice = "运行节点发生切换，最近一段尚未归档的对话原文无法取回。请依据当前可见记录继续任务，缺失部分的分析或工具结果不能当作已知事实。"
 	return s, s.ValidateContext()
 }
 
 func replayOrdered(base []taskstate.Message, baseSeqs []int64, records []sessionarchive.Record) ([]taskstate.Message, []int64) {
-	havePrefix := len(base) != 0
 	messages := append([]taskstate.Message(nil), base...)
 	seqs := append([]int64(nil), baseSeqs...)
 	for _, line := range records {
@@ -204,9 +250,6 @@ func replayOrdered(base []taskstate.Message, baseSeqs []int64, records []session
 			continue
 		}
 		m := line.Message
-		if !havePrefix && line.Step == 0 && line.Position == 0 && m.Role == "user" {
-			continue
-		}
 		if m.Role == "tool" {
 			if !matchesOpenCall(messages, m.ToolCallID) {
 				continue
@@ -239,8 +282,7 @@ func matchesOpenCall(messages []taskstate.Message, id string) bool {
 	return false
 }
 
-// A timer snapshot may end inside a parallel tool batch. A replayed input must
-// contain either the whole call/reply group or none of it.
+// A recovered context must contain either a whole call/reply group or none of it.
 func closedMessages(messages []taskstate.Message, seqs []int64) ([]taskstate.Message, []int64) {
 	for i := len(messages) - 1; i >= 0; i-- {
 		m := messages[i]
@@ -248,12 +290,12 @@ func closedMessages(messages []taskstate.Message, seqs []int64) ([]taskstate.Mes
 			continue
 		}
 		if len(m.ToolCalls) > 0 {
-			replied := make(map[string]bool)
-			for _, r := range messages[i+1:] {
-				replied[r.ToolCallID] = true
+			seen := make(map[string]bool, len(m.ToolCalls))
+			for _, t := range messages[i+1:] {
+				seen[t.ToolCallID] = true
 			}
-			for _, c := range m.ToolCalls {
-				if !replied[c.ID] {
+			for _, call := range m.ToolCalls {
+				if !seen[call.ID] {
 					return messages[:i], seqs[:i]
 				}
 			}

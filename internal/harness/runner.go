@@ -87,9 +87,6 @@ func (r *Runner) event(e Event) {
 					break
 				}
 			}
-			if p.RecoveryProbe != nil && p.RecoveryProbe.Call.ID == id {
-				attempt = p.RecoveryProbe.Call.Attempts
-			}
 		}
 		if e.Type == "tool_start" {
 			attempt++

@@ -1,3 +1,12 @@
+## 2026-12-05 存储极简化（v6 终版）与恢复合入主流程
+
+最新整体方案见 [SESSION_STORAGE.md](outputs/SESSION_STORAGE.md) 与 [DESIGN.md](outputs/DESIGN.md)，优先于下方所有旧版记录。取消“MySQL 绝对零正文”限制并去除历史叠加包袱，收敛为极简三层存储 + 主流程恢复：
+- **MySQL 9 表**：`sessions` 保留水位与唯一 1 份 `summary`（覆盖写，合并文件清单；删掉 8 个 `snapshot_*` 列、`summary_ref`、`memory_ref` 及独立 `session_memory`/`history`）；`tasks.goal` / `tasks.final_answer` 小正文（<=32 KiB）直存明文、超阈值再溢写 `objects/`；`task_checkpoints` 内联 `task_memory` 与短合成消息、不再重复存 `summary`/`goal`；`control_requests` 精简为 `approval`（1~2 KB 截断展示预览 + 64 字符 `binding` 哈希，100% 纯 DB）/ `cancel` / `steer`（直存正文 + `applied_seq`）。
+- **顺序日志与 COS（无 snapshot）**：彻底删除 `snapshot.json` 与 COS `snapshot/`；本地仅 `active.jsonl` + 有界缓存 `sealed_*.jsonl`（最旧段优先淘汰）+ 仅大块 `objects/<sha[:2]>/<sha>`，COS 上 100% 为不可变只写对象。默认封段阈值 `64 条 / 256 KiB / 600 秒`。跨机丢盘冷接管取消 `RecoveryNotice`/`RecoveredMessages` 特例字段，直接按普通日志消息追加节点切换提示。
+- **中断工具恢复合入主流程**：删除独立恢复模型包 `internal/recovery`、`RecoveryProbe`、`Call.Recovery` 与 `control_requests(kind='recovery')`；重启时内置 `no_effect`/`idempotent` 调用重置为 `pending`，其余 `inflight` 调用闭合为标准 `EFFECTS_UNKNOWN` 并登记 `Uncertain` 阻止盲目重放，直接回到主流程由主模型只读核对或询问用户。
+
+验收：隔离临时 MySQL 8.4.11 下，全仓 `go test -race -p 1 -count=1 ./...`（全部 13 个有测试包通过，0 失败/0 竞态）、`go vet ./...`、Node UI 校验与构建 `.work/yoris-v6` 均通过；双 worker 进程强杀接管冒烟通过（5.97 秒接管，租约 1→2，工具回执不重复，`tasks.final_answer` 明文落库，2 任务完成）。日志 `.work/v6-final-*.log`。未调用真实模型/COS，未重启既有服务。
+
 ## 2026-12-04 v6 存储架构重构（顺序 WAL 切段 + 离散对象分桶 + 9 表）
 
 最新整体方案见 [SESSION_STORAGE.md](outputs/SESSION_STORAGE.md) 与 [DESIGN.md](outputs/DESIGN.md)，优先于下方 v5 及更早记录。按路线 1 将 v5 重构为分层存储：普通顺序对话流只写 `<home>/sessions/<sha256(session_id)>/active.jsonl`（按 `sessions.committed_seq` 截断脏尾），后台封段传 COS 并落有界本地缓存 `sealed_<first>_<last>.jsonl`（默认 16 段 / 16 MiB 最旧段优先淘汰）+ 单文件 `snapshot.json`；仅离散交接/随机读对象（`goal`/`steer`/审批恢复正文/副作用冻结参数/大工具结果/摘要/笔记/探针/`final_answer`）进 `objects/<sha[:2]>/<sha>`。MySQL 从 13 表精简为 9 表，删除 `entries`、`model_attempts`、`context_views`、`session_snapshots`，水位/摘要/快照并入 `sessions`，任务边界与最终答复引用并入 `tasks`，已消费提醒序号记入 `control_requests.applied_seq`。

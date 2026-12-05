@@ -3,10 +3,8 @@ package sessionpersist
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -90,27 +88,10 @@ func TestColdTakeoverKeepsAppliedSteeringInOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	next, b, lease := takeOverOnEmptyDisk(t, db, cloud, id, prefix)
-	// Accepted input loss is a storage incident, never an allowed ordinary gap.
-	var payloadRaw string
-	if err := db.QueryRow("SELECT payload FROM control_requests WHERE id='steer-hint-2'", ).Scan(&payloadRaw); err != nil {
-		t.Fatal(err)
-	}
-	var steerPayload struct {
-		ContentRef string `json:"content_ref"`
-	}
-	if err := json.Unmarshal([]byte(payloadRaw), &steerPayload); err != nil {
-		t.Fatal(err)
-	}
-	hash := strings.TrimPrefix(steerPayload.ContentRef, "sha256:")
-	key := prefix + "/objects/" + hash[:2] + "/" + hash
-	body := cloud.objects[key]
-	delete(cloud.objects, key)
-	if _, err := b.RecoverLeased(ctx, lease); !errors.Is(err, taskdb.ErrPublishedContentUnavailable) {
-		t.Fatal("lost accepted input was treated as ordinary reasoning loss", err)
-	}
-	cloud.objects[key] = body
 	resumed, err := b.RecoverLeased(ctx, lease)
-	if err != nil || !reflect.DeepEqual(resumed.Messages, want) {
+	noticeText := ColdTakeoverNoticeText
+	wantWithNotice := append(append([]taskstate.Message(nil), want...), taskstate.Message{Role: "user", Content: &noticeText})
+	if err != nil || !reflect.DeepEqual(resumed.Messages, wantWithNotice) {
 		t.Fatalf("accepted inputs lost, reordered or duplicated: got=%+v error=%v", resumed.Messages, err)
 	}
 	pending, err := next.PendingSteering(id)
@@ -124,7 +105,7 @@ func TestColdTakeoverKeepsAppliedSteeringInOrder(t *testing.T) {
 	// An ordinary second restore reads the new exact view, without reinjection.
 	lease.Revision = resumed.Revision
 	again, err := b.RecoverLeased(ctx, lease)
-	if err != nil || !reflect.DeepEqual(again.Messages, want) {
+	if err != nil || !reflect.DeepEqual(again.Messages, wantWithNotice) {
 		t.Fatal("second restore duplicated inputs", again.Messages, err)
 	}
 }
@@ -210,7 +191,16 @@ func TestColdTakeoverUsesCompleteEffectReceipts(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || resumed.CurrentStep != nil || !reflect.DeepEqual(resumed.Messages, want) {
+			if mode == "current_done" {
+				// task_memory lives directly in MySQL task_checkpoints, so no tail was lost at all.
+				if err != nil || resumed.Memory.Notes != "not yet archived" || !reflect.DeepEqual(resumed.Messages, want) {
+					t.Fatal("inline task_memory not preserved on cold node", resumed, err)
+				}
+				return
+			}
+			noticeText := ColdTakeoverNoticeText
+			wantWithNotice := append(append([]taskstate.Message(nil), want...), taskstate.Message{Role: "user", Content: &noticeText})
+			if err != nil || resumed.CurrentStep != nil || !reflect.DeepEqual(resumed.Messages, wantWithNotice) {
 				t.Fatal("complete effect evidence not restored", resumed, err)
 			}
 		})
@@ -309,10 +299,10 @@ func TestQueuedFollowupDoesNotOverwriteSummaryOnColdTakeover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sys, mem, sum, ans := "system", "session memory v1", "session summary v1", "t1 answer"
+	sys, sum, ans := "system", "session summary v1", "t1 answer"
 	s1.Status, s1.Revision, s1.CompletedSteps = "completed", 1, 1
-	s1.Messages = []taskstate.Message{{Role: "system", Content: &sys}, {Role: "user", Content: &mem}, {Role: "user", Content: &sum}, {Role: "assistant", Content: &ans}}
-	s1.Context = &taskstate.Context{SessionManaged: true, SessionVersion: 1, CoveredThroughSeq: 1, SessionMemory: mem, SessionSummary: sum}
+	s1.Messages = []taskstate.Message{{Role: "system", Content: &sys}, {Role: "user", Content: &sum}, {Role: "assistant", Content: &ans}}
+	s1.Context = &taskstate.Context{SessionManaged: true, SessionVersion: 1, CoveredThroughSeq: 1, SessionSummary: sum}
 	if err := db.SaveRuntime(&s1, l1.Owner, nil, false); err != nil {
 		t.Fatal(err)
 	}
@@ -326,10 +316,6 @@ func TestQueuedFollowupDoesNotOverwriteSummaryOnColdTakeover(t *testing.T) {
 	}
 	if err := a.Flush(ctx, session, true); err != nil {
 		t.Fatal(err)
-	}
-	snap, err := db.ArchiveSnapshot(ctx, session)
-	if err != nil || snap.TaskID != "t1" || snap.Revision != 1 {
-		t.Fatalf("queued t2 hijacked session snapshot: %+v, err=%v", snap, err)
 	}
 
 	// 3. T2 is claimed, starts running (unarchived step 1), then crashes with disk loss.
@@ -356,7 +342,7 @@ func TestQueuedFollowupDoesNotOverwriteSummaryOnColdTakeover(t *testing.T) {
 		t.Fatal(err)
 	}
 	view, _, err := next.SessionTail("t2")
-	if err != nil || view.Version != 1 || view.Summary != sum || view.MemoryView != mem {
+	if err != nil || view.Version != 1 || view.Summary != sum {
 		t.Fatalf("cold takeover wiped archived session summary: %+v, err=%v", view, err)
 	}
 }

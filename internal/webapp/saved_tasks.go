@@ -125,7 +125,7 @@ func (s *Server) taskControls(w http.ResponseWriter, r *http.Request) {
 		c, err := s.db.ControlMetadata(q.RequestID)
 		e = err
 		if e == nil {
-			valid := c.TaskID == q.TaskID && ((c.Kind == "recovery" && (q.Decision == "retry" || q.Decision == "skip")) || (c.Kind == "approval" && (q.Decision == "approve" || q.Decision == "reject")))
+			valid := c.TaskID == q.TaskID && c.Kind == "approval" && (q.Decision == "approve" || q.Decision == "reject")
 			if !valid {
 				apiError(w, 400, "invalid control decision")
 				return
