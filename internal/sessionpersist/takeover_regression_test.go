@@ -98,6 +98,12 @@ func TestColdTakeoverKeepsAppliedSteeringInOrder(t *testing.T) {
 	if err != nil || len(pending) != 0 {
 		t.Fatal("applied steering was queued again", pending, err)
 	}
+	// Crash immediately after RecoverLeased (before first SaveRuntime) must read
+	// the persisted recovered checkpoint directly without duplicating the notice.
+	beforeSave, err := b.RecoverLeased(ctx, lease)
+	if err != nil || !reflect.DeepEqual(beforeSave.Messages, wantWithNotice) {
+		t.Fatalf("crash right after RecoverLeased duplicated notice or failed: got=%+v err=%v", beforeSave.Messages, err)
+	}
 	resumed.Revision++
 	if err := next.SaveRuntime(&resumed, lease.Owner, nil, false); err != nil {
 		t.Fatal(err)

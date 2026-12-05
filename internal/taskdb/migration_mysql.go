@@ -35,6 +35,12 @@ func hasTable(ctx context.Context, conn *sql.Conn, table string) (bool, error) {
 	return n != 0, err
 }
 
+func hasColumn(ctx context.Context, conn *sql.Conn, table, column string) (bool, error) {
+	var n int
+	err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=?", table, column).Scan(&n)
+	return n != 0, err
+}
+
 func initMySQL(db *sql.DB) error {
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
@@ -71,7 +77,7 @@ func initMySQL(db *sql.DB) error {
 			return fmt.Errorf("legacy unversioned MySQL data (%s) requires offline migration before v6", table)
 		}
 	}
-	for _, v := range [][2]string{{"objects", "body"}, {"objects", "storage_key"}, {"tasks", "archive_status"}, {"sessions", "snapshot_key"}, {"sessions", "summary_ref"}} {
+	for _, v := range [][2]string{{"objects", "body"}, {"objects", "storage_key"}, {"objects", "body_sha"}, {"tasks", "archive_status"}, {"tasks", "closed_step"}, {"sessions", "snapshot_key"}, {"sessions", "summary_ref"}} {
 		existing, e := hasColumn(ctx, conn, v[0], v[1])
 		if e != nil {
 			return e

@@ -13,29 +13,11 @@ type Citation struct {
 	Position int    `json:"position"`
 }
 
-type HistoryHit struct {
-	Citation
-	SessionID string `json:"session_id"`
-	Role      string `json:"role"`
-	Excerpt   string `json:"excerpt"`
-	Offset    int    `json:"offset"`
-}
-
 type HistoryPage struct {
 	Citation
 	Text string `json:"text"`
 	Next int    `json:"next_offset"`
 	More bool   `json:"has_more"`
-}
-
-// Search indexing is an independent capability. This storage mode does not
-// retain searchable copies of conversation bodies in MySQL.
-func (d *DB) SearchProjectHistory(ctx context.Context, caller, query string) ([]HistoryHit, error) {
-	var exists int
-	if err := d.QueryRowContext(ctx, "SELECT 1 FROM tasks WHERE id=?", caller).Scan(&exists); err != nil {
-		return nil, err
-	}
-	return nil, fmt.Errorf("历史全文检索尚未配置；可通过任务和步骤坐标读取已保存的原文")
 }
 
 // ReadProjectHistory reads either the initial question (step=0, pos=0) or final

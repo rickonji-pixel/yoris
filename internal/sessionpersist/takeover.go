@@ -162,10 +162,6 @@ func (a *Archiver) RecoverLeased(ctx context.Context, lease taskdb.Lease) (tasks
 		}
 	}
 
-	if err := a.db.CommitColdTakeover(ctx, lease, wm.CommittedSeq, wm.ArchivedSeq, gapMaxSeq, newCommitted); err != nil && !(gapMaxSeq == 0 && errors.Is(err, sql.ErrNoRows)) {
-		return s, err
-	}
-
 	// Build the clean, ready-to-run message slice directly (no special RecoveryNotice
 	// or RecoveredMessages fields).
 	var messages []taskstate.Message
@@ -197,7 +193,7 @@ func (a *Archiver) RecoverLeased(ctx context.Context, lease taskdb.Lease) (tasks
 	}
 
 	// Inherit archived prior-task tail (if any) when reconstructing from scratch.
-	if _, priorTail, tailErr := a.db.SessionTail(lease.TaskID); tailErr == nil && len(priorTail) > 0 {
+	if _, priorTail, tailErr := a.db.SessionTailAfter(lease.TaskID, afterSeq); tailErr == nil && len(priorTail) > 0 {
 		for _, item := range priorTail {
 			messages = append(messages, item.Message)
 			seqs = append(seqs, item.Seq)
@@ -238,7 +234,13 @@ func (a *Archiver) RecoverLeased(ctx context.Context, lease taskdb.Lease) (tasks
 		s.CompletedSteps = nextCompleted
 		s.CurrentStep = nil
 	}
-	return s, s.ValidateContext()
+	if err := s.ValidateContext(); err != nil {
+		return s, err
+	}
+	if err := a.db.CommitColdTakeover(ctx, lease, wm.CommittedSeq, wm.ArchivedSeq, gapMaxSeq, newCommitted, &s); err != nil && !(gapMaxSeq == 0 && errors.Is(err, sql.ErrNoRows)) {
+		return s, err
+	}
+	return s, nil
 }
 
 func replayOrdered(base []taskstate.Message, baseSeqs []int64, records []sessionarchive.Record) ([]taskstate.Message, []int64) {

@@ -3,7 +3,6 @@ package approval
 import (
 	"bytes"
 	"context"
-	"e.coding.net/xverse-git/rickon-self/yoris/internal/modelconfig"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"e.coding.net/xverse-git/rickon-self/yoris/internal/modelconfig"
 	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
@@ -64,9 +64,6 @@ func NewReviewer(key, base, model string, client *http.Client) ReviewFunc {
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+key)
-		if err = modelconfig.RecordRequest(callCtx, "approval", payload); err != nil {
-			return fallback("审批模型请求无法保存，请人工确认")
-		}
 		resp, err := client.Do(req)
 		if err != nil {
 			return fallback("审批服务暂时不可用，请人工确认")

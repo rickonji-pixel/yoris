@@ -43,18 +43,14 @@ func (d *DB) prepareDispatch(ctx context.Context, s taskstate.State) (dispatchEv
 		if len(b) <= InlineBodyLimit {
 			continue
 		}
-		ref, sha := inputObjectID(b), taskstate.Hash(b)
+		sha := taskstate.Hash(b)
 		var archived int
-		var stored string
-		err = d.QueryRowContext(ctx, "SELECT archived,body_sha FROM objects WHERE task_id=? AND object_id=?", s.ID, ref).Scan(&archived, &stored)
+		err = d.QueryRowContext(ctx, "SELECT archived FROM objects WHERE task_id=? AND object_id=? AND kind='model_input'", s.ID, sha).Scan(&archived)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
-		if err == nil && stored != sha {
-			return nil, fmt.Errorf("dispatch content hash mismatch")
-		}
 		if err != nil || archived != 1 {
-			stored, err = d.content.PutContent(ctx, b)
+			stored, err := d.content.PutContent(ctx, b)
 			if err != nil {
 				return nil, err
 			}
@@ -67,7 +63,7 @@ func (d *DB) prepareDispatch(ctx context.Context, s taskstate.State) (dispatchEv
 				return nil, err
 			}
 		}
-		proofs[ref] = sha
+		proofs[sha] = sha
 	}
 	return proofs, nil
 }
@@ -100,21 +96,17 @@ func (d *DB) freezeCall(tx *sql.Tx, task string, call *taskstate.Call, c *compac
 	}
 	// This transaction only checks the exact prepublished bytes. Changed input
 	// cannot inherit a proof for an earlier invocation, even within one save.
-	if proofs[ref] != taskstate.Hash(b) {
+	if proofs[ref] != ref {
 		return fmt.Errorf("dispatch input was not published or changed after publication")
 	}
 	var archived int
-	var sha string
-	if err = tx.QueryRow("SELECT archived,body_sha FROM objects WHERE task_id=? AND object_id=?", task, ref).Scan(&archived, &sha); err != nil {
+	if err = tx.QueryRow("SELECT archived FROM objects WHERE task_id=? AND object_id=? AND kind='model_input'", task, ref).Scan(&archived); err != nil {
 		return err
-	}
-	if sha != proofs[ref] {
-		return fmt.Errorf("dispatch content reference mismatch")
 	}
 	if archived == 1 {
 		return nil
 	}
-	_, err = tx.Exec("UPDATE objects SET archived=1 WHERE task_id=? AND object_id=?", task, ref)
+	_, err = tx.Exec("UPDATE objects SET archived=1 WHERE task_id=? AND object_id=? AND kind='model_input'", task, ref)
 	return err
 }
 

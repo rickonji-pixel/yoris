@@ -116,22 +116,6 @@ func (f *Files) remoteContent(ctx context.Context, hash string) ([]byte, error) 
 	return data, nil
 }
 
-// GetLocalContent only reads and verifies the local discrete object file.
-func (f *Files) GetLocalContent(ctx context.Context, hash string) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	name, err := f.objectFile(hash)
-	if err != nil {
-		return nil, err
-	}
-	data, err := readContentFile(name, hash)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("%w: %s (local cache)", ErrContentUnavailable, hash)
-	}
-	return data, err
-}
-
 // GetContent reads a discrete object locally first, falling back to remote
 // object storage and caching the verified bytes locally on cold hosts.
 func (f *Files) GetContent(ctx context.Context, hash string) ([]byte, error) {

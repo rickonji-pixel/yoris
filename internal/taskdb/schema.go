@@ -201,7 +201,7 @@ var mysqlTables = []string{
 		goal MEDIUMTEXT NOT NULL,
 		final_answer MEDIUMTEXT NOT NULL DEFAULT (''),
 		status VARCHAR(32) NOT NULL,
-		pause_reason TEXT NOT NULL DEFAULT (''),
+		pause_reason VARCHAR(64) NOT NULL DEFAULT '',
 		step BIGINT NOT NULL DEFAULT 0,
 		phase VARCHAR(64) NOT NULL DEFAULT '',
 		owner VARCHAR(255) NOT NULL DEFAULT '',
@@ -210,7 +210,6 @@ var mysqlTables = []string{
 		reported_revision BIGINT NOT NULL DEFAULT 0,
 		first_seq BIGINT NOT NULL DEFAULT 0,
 		last_seq BIGINT NOT NULL DEFAULT 0,
-		closed_step INT NOT NULL DEFAULT 0,
 		gap_max_seq BIGINT NOT NULL DEFAULT 0,
 		error LONGTEXT NOT NULL DEFAULT (''),
 		created_at VARCHAR(32) NOT NULL,
@@ -225,7 +224,7 @@ var mysqlTables = []string{
 		id VARCHAR(512) PRIMARY KEY,
 		task_id VARCHAR(128) NOT NULL,
 		kind VARCHAR(32) NOT NULL,
-		binding LONGTEXT NOT NULL,
+		binding VARCHAR(255) NOT NULL DEFAULT '',
 		step_no BIGINT NOT NULL DEFAULT 0,
 		payload JSON NOT NULL,
 		decision VARCHAR(32) NOT NULL DEFAULT '',
@@ -252,10 +251,9 @@ var mysqlTables = []string{
 		kind VARCHAR(32) NOT NULL,
 		step_no INT NOT NULL DEFAULT 0,
 		byte_size BIGINT NOT NULL,
-		body_sha CHAR(64) NOT NULL,
 		archived TINYINT NOT NULL DEFAULT 0,
-		KEY pending_body(task_id,archived,body_sha),
-		PRIMARY KEY(task_id,object_id)
+		KEY pending_obj(task_id,archived,object_id),
+		PRIMARY KEY(task_id,object_id,kind)
 	)`,
 	`CREATE TABLE IF NOT EXISTS session_segments(
 		session_id VARCHAR(128) NOT NULL,

@@ -41,11 +41,11 @@ COS 上 **100% 是不可变只写对象**，不再覆写或删除旧快照文件
 | `taskdb_schema` | 结构版本 6 | 启动校验；拒绝打开 v1–v5 或带旧列的遗留库 |
 | `projects` | 项目归属与创建时间 | 接入创建；权限范围校验 |
 | `sessions` | `committed_seq`、`archived_seq` + **唯一一份当前摘要**（`summary_version`、`summary_covered_seq`、`summary` 覆盖写，内含关键文件/对象清单） | 接入建会话；worker 推进 `committed_seq` 与摘要；后台推进 `archived_seq` |
-| `tasks` | `goal`、`final_answer`（`<= 32 KiB` 直存明文，`> 32 KiB` 溢写 `objects/`）、租约、状态、`first_seq`、`last_seq`、`closed_step`、`gap_max_seq` | 接入入队；worker 领取/续租/提交进度；列表/详情/历史直读 |
+| `tasks` | `goal`、`final_answer`（`<= 32 KiB` 直存明文，`> 32 KiB` 溢写 `objects/`）、租约、状态、`pause_reason VARCHAR(64)`、`first_seq`、`last_seq`、`gap_max_seq`（已闭合步数由 `(step, phase)` 实时推导） | 接入入队；worker 领取/续租/提交进度；列表/详情/历史直读 |
 | `task_submissions` | 请求编号、输入摘要、归属任务 | 接入去重 |
-| `control_requests` | 3 种控制指令（`approval`、`cancel`、`steer`）；`steer` 直存正文 + `applied_seq`（冷接管保序补回未封段提醒）；人工 `approval` 仅存 1~2 KB 截断展示预览 + 64 字符 `binding` 防篡改签名 | 100% 纯 DB 读写，不碰 COS；自动审批（审批模型判 `allow`/`deny`）不写此表 |
+| `control_requests` | 3 种控制指令（`approval`、`cancel`、`steer`）；`steer` 直存正文 + `applied_seq`（冷接管保序补回未封段提醒）；人工 `approval` 仅存 1~2 KB 截断展示预览 + 64 字符 `binding VARCHAR(255)` 防篡改签名 | 100% 纯 DB 读写，不碰 COS；自动审批（审批模型判 `allow`/`deny`）不写此表 |
 | `task_checkpoints` | 瘦身版 `state.json`（每 task 1 行）：内联 `task_memory`（<=12 KiB）、短合成消息（如 `system` 提示词）、当前步控制状态与日志连续区间 `{s, e}`；**不再重复存 `summary` 和 `goal`** | 每个持久化边界乐观锁覆盖；恢复时通过 `JOIN sessions/tasks` 还原唯一真源 |
-| `objects` | 仅登记超过 32 KiB 的大块溢写对象（大 `tool_result`、超大 `call_input` 等）与归档状态 `archived`（0 待传 / 1 已确认 / 2 确认丢失） | 后台异步上传（超大有副作用调用派发前事务外同步上传） |
+| `objects` | 仅登记超过 32 KiB 的大块溢写对象（大 `tool_result`、超大 `call_input` 等），以内容 SHA-256 为 `object_id` 按 `(task_id, object_id, kind)` 主键去重，记录 `archived`（0 待传 / 1 已确认 / 2 确认丢失） | 后台异步上传（超大有副作用调用派发前事务外同步上传） |
 | `session_segments` | `[first_seq, last_seq]` → COS `logs/part_*.jsonl`、整段 SHA-256、字节数 | 封段校验后登记；顺序回读与副作用闭合证据核对 |
 
 ## 3. 核心执行、压缩与恢复规则
@@ -56,11 +56,11 @@ COS 上 **100% 是不可变只写对象**，不再覆写或删除旧快照文件
 4. **工具中断恢复（`inflight`）合入主流程**：重启遇到 `inflight` 工具调用时，可信内置 `no_effect` / `idempotent` 工具自动重置为 `pending` 重试；其余有副作用或外部 MCP 调用直接以标准 `EFFECTS_UNKNOWN` 错误回执闭合（`effects_unknown=true`、`unsafe_to_retry=true`）并登记 `State.Uncertain[tool]=true`（阻止主模型盲目重放同一写工具），立刻回到主流程由主模型通过普通只读工具核对外部状态或向用户确认。不再维护独立的恢复模型状态机、`RecoveryProbe`、`Call.Recovery` 或 `control_requests(kind='recovery')`。
 5. **跨机冷接管（无 `RecoveryNotice` 特例字段）**：
    - 优先通过 `session_segments` 校验历史副作用步骤是否完整闭合；若缺少副作用证据或存在未完成审批，直接暂停任务等待人工处理。
-   - 若仅缺失普通未封段热尾：保留 `summary_covered_seq <= archived_seq` 的有效摘要（否则回退），按 `session_segments` 与 `control_requests.applied_seq > archived_seq` 补回已封存记录和未封段提醒，在本地重建连续 `active.jsonl`（丢失行填 `missing: true`），并在末尾追加**一条普通日志消息**（节点切换提示，正常分配 `seq`），由 `CommitColdTakeover` 原子提交。
+   - 若仅缺失普通未封段热尾：保留 `summary_covered_seq <= archived_seq` 的有效摘要（否则回退并按 `SessionTailAfter(..., 0)` 补读已归档前序任务），按 `session_segments` 与 `control_requests.applied_seq > archived_seq` 补回已封存记录和未封段提醒，在本地重建连续 `active.jsonl`（丢失行填 `missing: true`），并在末尾追加**一条普通日志消息**（节点切换提示，正常分配 `seq`），由 `CommitColdTakeover` 在同一事务中原子推进水位并覆写恢复后的 `task_checkpoints.payload`（确保紧接崩溃重启也不重复注入提示）。
 
 ## 4. 代码入口与验收
 
-**2026-12-05 实际验收**：在隔离临时 MySQL 8.4.11（Unix socket）及空配置下，全仓 `go test -race -p 1 -count=1 ./...`（13 个有测试包全通过，0 失败/0 竞态，日志 `.work/v6-final-tests.log`）、`go vet ./...`（`.work/v6-final-vet.log`）、Node UI 校验与 `.work/yoris-v6` 构建均通过；双 worker 强杀接管冒烟通过（5.97 秒接管，租约 1→2，工具回执与最终回复各 1 条，`tasks.final_answer` 明文落库，日志 `.work/v6-final-workers.log`）。未调用真实模型/COS，未重启既有服务。
+**2026-12-05 实际验收**：在隔离临时 MySQL 8.4.11（Unix socket）及空配置下，完成死代码与冗余列（`objects.body_sha`/`tasks.closed_step`）清理及冷接管原子写回加固后，全仓 `go test -race -p 1 -count=1 ./...`（13 个有测试包全通过，0 失败/0 竞态）、`go vet ./...`、Node UI 校验与 `.work/yoris-v6` 构建均通过；双 worker 强杀接管冒烟通过（5.93 秒接管，租约 1→2，工具回执与最终回复各 1 条，`tasks.final_answer` 明文落库）。未调用真实模型/COS，未重启既有服务。
 
 | 阅读入口 | 内容 |
 |---|---|

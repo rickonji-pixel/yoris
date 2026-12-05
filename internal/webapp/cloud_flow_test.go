@@ -205,10 +205,6 @@ func TestMySQLProjectHistoryRead(t *testing.T) {
 	if _, err = db.ReadProjectHistory(context.Background(), outside, ref, 0); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("foreign citation: %v", err)
 	}
-	hits, err := db.SearchProjectHistory(context.Background(), outside, "复购率")
-	if err == nil || !strings.Contains(err.Error(), "尚未配置") || len(hits) != 0 {
-		t.Fatal(hits, err)
-	}
 	page, err := db.ReadProjectHistory(context.Background(), reader, ref, 0)
 	if err != nil || !page.More || page.Next != 1200 {
 		t.Fatal(page, err)

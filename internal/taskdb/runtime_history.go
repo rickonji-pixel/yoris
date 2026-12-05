@@ -30,19 +30,6 @@ func (d *DB) OlderCompleted(task string) ([]PriorTurn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if d.mysql {
-		for i := range turns {
-			row, e := d.Task(turns[i].ID)
-			if e != nil {
-				return nil, e
-			}
-			turns[i].Question = row.Goal
-			turns[i].Answer, e = d.FinalAnswer(row.ID)
-			if e != nil {
-				return nil, e
-			}
-		}
-	}
 	return turns, nil
 }
 

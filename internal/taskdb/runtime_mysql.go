@@ -11,8 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
-	"os"
 	"strings"
 	"time"
 
@@ -126,15 +124,12 @@ type RuntimeObject struct {
 
 func (d *DB) RuntimeObject(task, id string) (RuntimeObject, error) {
 	var o RuntimeObject
-	var sha string
-	err := d.QueryRow(`SELECT object_id,kind,step_no,byte_size,body_sha FROM objects WHERE task_id=? AND object_id=?`, task, id).Scan(&o.ID, &o.Kind, &o.Step, &o.Size, &sha)
+	err := d.QueryRow(`SELECT object_id,kind,step_no,byte_size FROM objects WHERE task_id=? AND object_id=? AND kind='tool_result'`, task, id).Scan(&o.ID, &o.Kind, &o.Step, &o.Size)
 	if err == nil {
-		o.Data, err = d.content.GetContent(context.Background(), sha)
+		o.Data, err = d.content.GetContent(context.Background(), o.ID)
 	}
 	return o, err
 }
-
-var diagnosticLog = slog.New(slog.NewJSONHandler(os.Stderr, nil))
 
 func (d *DB) SaveRuntime(s *taskstate.State, owner string, objects map[string]RuntimeObject, dispatch bool) error {
 	if s == nil {
@@ -197,8 +192,8 @@ func (d *DB) SaveRuntime(s *taskstate.State, owner string, objects map[string]Ru
 	if s.CurrentStep != nil {
 		step, phase = s.CurrentStep.Number, s.CurrentStep.Phase
 	}
-	if err = changed(tx.Exec(`UPDATE tasks SET status=?,pause_reason=?,step=?,phase=?,reported_revision=?,closed_step=?,error=?,updated_at=? WHERE id=? AND owner=? AND (lease_until IS NULL OR lease_until>UTC_TIMESTAMP(6)) AND reported_revision=? AND session_id=?`,
-		s.Status, s.PauseReason, step, phase, s.Revision, s.CompletedSteps, s.Error, now(), s.ID, owner, s.Revision-1, s.SessionID)); err != nil {
+	if err = changed(tx.Exec(`UPDATE tasks SET status=?,pause_reason=?,step=?,phase=?,reported_revision=?,error=?,updated_at=? WHERE id=? AND owner=? AND (lease_until IS NULL OR lease_until>UTC_TIMESTAMP(6)) AND reported_revision=? AND session_id=?`,
+		s.Status, s.PauseReason, step, phase, s.Revision, s.Error, now(), s.ID, owner, s.Revision-1, s.SessionID)); err != nil {
 		return err
 	}
 	if dispatch {

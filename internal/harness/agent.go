@@ -91,7 +91,7 @@ func (c *ModelClient) Complete(ctx context.Context, messages []Message, tools []
 // CompleteStream 只把正文增量交给 onText；返回值仍是经过完整校验的 assistant 消息。
 // onText 是展示回调，不能把收到部分正文等同于模型本轮已经完成。
 func (c *ModelClient) CompleteStream(ctx context.Context, messages []Message, tools []any, onText func(string)) (Message, error) {
-	return c.completeStream(ctx, messages, tools, onText, nil, 4096, "main")
+	return c.completeStream(ctx, messages, tools, onText, nil, 4096)
 }
 
 type ModelUsage struct {
@@ -100,7 +100,7 @@ type ModelUsage struct {
 	TotalTokens      int `json:"total_tokens"`
 }
 
-func (c *ModelClient) completeStream(ctx context.Context, messages []Message, tools []any, onText func(string), onUsage func(ModelUsage), maxOutput int, purpose string) (Message, error) {
+func (c *ModelClient) completeStream(ctx context.Context, messages []Message, tools []any, onText func(string), onUsage func(ModelUsage), maxOutput int) (Message, error) {
 	if c.Key == "" {
 		return Message{}, fmt.Errorf("HARNESS_MODEL_API_KEY is missing; load the local model configuration")
 	}
@@ -145,9 +145,6 @@ func (c *ModelClient) completeStream(ctx context.Context, messages []Message, to
 	// 禁止重定向，避免 Authorization 头被带到非预期主机。
 	if client == nil {
 		client = &http.Client{Timeout: 65 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return fmt.Errorf("API redirects are not allowed") }}
-	}
-	if err = modelconfig.RecordRequest(requestCtx, purpose, data); err != nil {
-		return Message{}, err
 	}
 	res, err := client.Do(req)
 	if err != nil {
@@ -590,7 +587,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr err
 			if disk != nil {
 				usage = a.usageObserver(disk, messages, tools)
 			}
-			m, err = a.Client.completeStream(ctx, messages, tools, batch.Add, usage, 4096, "main")
+			m, err = a.Client.completeStream(ctx, messages, tools, batch.Add, usage, 4096)
 		}
 		// Close 串行完成最后一次发送，之后不会再有 timer 向前一 step 发事件。
 		batch.Close()

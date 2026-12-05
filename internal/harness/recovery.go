@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
 	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
 )
 
@@ -51,8 +50,4 @@ func (a *Agent) recoverCalls(_ context.Context, d *TaskStore, bindings map[strin
 		return d.Save()
 	}
 	return nil
-}
-
-func resetRecoveryCall(c *taskstate.Call) {
-	c.Status, c.Identity, c.Invocation, c.Result = "pending", "", nil, nil
 }

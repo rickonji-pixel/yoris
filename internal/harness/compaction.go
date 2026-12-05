@@ -51,7 +51,7 @@ func (a *Agent) compactContext(ctx context.Context, d *TaskStore, tools []any, m
 		if err := d.Save(); err != nil {
 			return "", err
 		}
-		m, err := a.Client.completeStream(ctx, messages, nil, nil, a.usageObserver(d, messages, nil), 4096, "summary")
+		m, err := a.Client.completeStream(ctx, messages, nil, nil, a.usageObserver(d, messages, nil), 4096)
 		if err != nil {
 			return "", fmt.Errorf("context summary: %w", err)
 		}

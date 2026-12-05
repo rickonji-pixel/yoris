@@ -56,10 +56,10 @@ func TestMySQLImmutableObjectPublicationAndFencing(t *testing.T) {
 	if err = d.Save(); err != nil {
 		t.Fatal(err)
 	}
-	var bodySHA string
+	var objectID string
 	var archived int
-	if err = d.DB.QueryRow("SELECT body_sha,archived FROM objects WHERE task_id=? AND kind='tool_result'", id).Scan(&bodySHA, &archived); err != nil || bodySHA == "" || archived != 0 {
-		t.Fatal(bodySHA, archived, err)
+	if err = d.DB.QueryRow("SELECT object_id,archived FROM objects WHERE task_id=? AND kind='tool_result'", id).Scan(&objectID, &archived); err != nil || objectID == "" || archived != 0 {
+		t.Fatal(objectID, archived, err)
 	}
 	// Reopen a surviving volume; local discrete object serves canonical result.
 	fresh, _ = NewStore(store.Workspace, store.Home)
@@ -86,7 +86,7 @@ func TestMySQLImmutableObjectPublicationAndFencing(t *testing.T) {
 	if err = d.DB.SaveRuntime(&stale, "another-owner", nil, false); err == nil {
 		t.Fatal("wrong owner committed")
 	}
-	objPath := filepath.Join(store.Home, "objects", bodySHA[:2], bodySHA)
+	objPath := filepath.Join(store.Home, "objects", objectID[:2], objectID)
 	if err = os.WriteFile(objPath, []byte("corrupt"), 0600); err != nil {
 		t.Fatal(err)
 	}

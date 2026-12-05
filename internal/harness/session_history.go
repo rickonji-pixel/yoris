@@ -35,19 +35,16 @@ func (t *TaskStore) priorConversation(store *Store, base []Message, tools []any)
 	initial := contextmgr.Estimate(base, tools, 1)
 	budget := max(0, min(t.contextConfig.InputBudget/4, t.contextConfig.InputBudget-initial-4096))
 	for _, row := range rows {
-		question, answer := row.Question, row.Answer
-		if !t.DB.IsMySQL() {
-			var prior TaskState
-			prior, err = loadTask(store, row.ID, t.DB, t.Archive, false)
-			if err != nil {
-				return nil, nil, err
-			}
-			question = prior.Goal
-			if len(prior.Messages) > 0 {
-				last := prior.Messages[len(prior.Messages)-1]
-				if last.Role == "assistant" && last.Content != nil {
-					answer = *last.Content
-				}
+		var prior TaskState
+		prior, err = loadTask(store, row.ID, t.DB, t.Archive, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		question, answer := prior.Goal, ""
+		if len(prior.Messages) > 0 {
+			last := prior.Messages[len(prior.Messages)-1]
+			if last.Role == "assistant" && last.Content != nil {
+				answer = *last.Content
 			}
 		}
 		if strings.TrimSpace(question) == "" || strings.TrimSpace(answer) == "" {

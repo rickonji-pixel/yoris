@@ -9,14 +9,14 @@
 1. **三层极简存储边界（小而高频正文直存 DB，长对话流走 WAL/封段，仅超 32 KiB 大块溢写 `objects/`）**：
    - **① MySQL（9 表，瘦身）**：
      - `sessions`：只存水位（`committed_seq`、`archived_seq`）与**全会话唯一一份当前摘要**（`summary_version`、`summary_covered_seq`、`summary MEDIUMTEXT` 覆盖写，摘要内直接附带关键文件/大对象清单）。**彻底删除 8 个 `snapshot_*` 列、删除 `summary_ref`/`memory_ref`、取消独立的 `session_memory` 概念与 `kind='history'` 旧摘要备份对象**。
-     - `tasks`：`goal`、`final_answer` 直接存 DB（`<= 32 KiB` 直存明文，`> 32 KiB` 才溢写 `objects/` 并记 `goal_sha`/`final_answer_sha`），并保留租约与日志边界（`first_seq`/`last_seq`/`closed_step`/`gap_max_seq`）。
+     - `tasks`：`goal`、`final_answer` 直接存 DB（`<= 32 KiB` 直存明文，`> 32 KiB` 才溢写 `objects/` 并记 `goal_sha`/`final_answer_sha`），保留租约与日志边界（`first_seq`/`last_seq`/`gap_max_seq`）；`closed_step` 由 `(step, phase)` 直接推导（`IF(phase='', step, GREATEST(step-1, 0))`），不再冗余落列，`pause_reason` 收紧为 `VARCHAR(64)`。
      - `task_checkpoints`：瘦身版 `state.json`（每 task 1 行），直接内联 `task_memory`（<=12 KiB）、当前步控制状态、短合成消息（如 `system` 提示词）以及对话日志连续区间 `{s, e}`；**不再重复存 `summary` 和 `goal`**（加载时通过 `JOIN sessions/tasks` 读取唯一真源），仅当单个调用参数 > 32 KiB 时才溢写到 `call_refs`。
      - `control_requests`：精简为 **3 种指令**（`approval`、`cancel`、`steer`），全部纯 DB 存储、不碰 COS：
        - `steer`：正文直存（超 32 KiB 极端情况再溢写），保留 `applied_seq` 给冷接管精准补回未封段提醒；
-       - `approval`：仅在审批模型判 `ask` 需人工确认时写入，`payload` 只存 1~2 KB 给前端展示的精简预览（工具名、理由、关键参数截断预览）+ 64 字符 `binding` 防篡改签名，不再写大对象；
+       - `approval`：仅在审批模型判 `ask` 需人工确认时写入，`payload` 只存 1~2 KB 给前端展示的精简预览（工具名、理由、关键参数截断预览）+ 64 字符 `binding VARCHAR(255)` 防篡改签名，不再写大对象；
        - `cancel`：取消指令，无正文。
      - `session_segments`：已封历史段目录（`[first_seq, last_seq]` → COS key + sha + bytes）。
-     - `objects`：回归纯粹——**仅登记超过 32 KiB 阈值的大块溢写对象**（大 `tool_result`、超大 `call_input` / 超大用户输入），日常普通任务几乎不产生离散文件。
+     - `objects`：回归纯粹——**仅登记超过 32 KiB 阈值的大块溢写对象**（大 `tool_result`、超大 `call_input` / 超大用户输入），统一以内容 SHA-256 为 `object_id` 并按 `(task_id, object_id, kind)` 主键去重（删去冗余 `body_sha` 列与二次哈希 `inputObjectID`），日常普通任务几乎不产生离散文件。
    - **② 顺序对话流（WAL + 有界本地缓存 + COS 不可变封段，彻底取消 `snapshot`）**：
      - **取消 `snapshot.json` 与 COS `snapshot/` 目录**（删掉重写与删旧快照生命周期、写放大与快照陈旧状态边界）。
      - 本地 `<home>/sessions/<sha256(session_id)>/` 只保留 `.lock`、`active.jsonl`（未归档热尾 WAL，写前按 `committed_seq` 截断脏尾与半行）、`sealed_<first>_<last>.jsonl`（已封段本地有界只读缓存，按最旧段优先自动淘汰）。
@@ -29,12 +29,13 @@
    - 删除独立的恢复模型包 `internal/recovery`、`harness/recovery_context.go`、`RecoveryProbe`、`Call.Recovery` 与 `control_requests(kind='recovery')`。
    - 恢复时遇到 `inflight` 工具调用：可信内置 `no_effect` / `idempotent` 工具照常重置为 `pending` 自动重试；其余有副作用或外部 MCP 调用直接以标准错误回执闭合（`code="EFFECTS_UNKNOWN"`、`effects_unknown=true`、`unsafe_to_retry=true`，并登记 `State.Uncertain[tool]=true` 禁止主模型盲目重放同一写工具），直接回到主流程由主模型通过普通只读工具核对外部状态或向用户确认。
 
-### 实际验收（2026-12-05）
+### 实际验收（2026-12-05，含死代码/冗余列清理与冷接管复核加固）
+- **死代码清理与复核修复**：删除 4 个无用文件（`internal/modelconfig/request.go`、`internal/taskdb/archive_scan_lock.go`、`internal/taskdb/archive_watermark.go`、`internal/taskdb/migration_context.go`）及历史残余死代码（`SearchProjectHistory`、`GetLocalContent`、`TaskSeqBounds`、`resetRecoveryCall`、`diagnosticLog`、`completeStream` 冗余 `purpose` 参数等）；删除数据库冗余列 `objects.body_sha` 与 `tasks.closed_step`（并纳入旧库拒绝清单），收紧 `tasks.pause_reason`/`control_requests.binding` 列型；修复 `CommitColdTakeover` 事务内原子回写重建后的 `task_checkpoints.payload` 与 `tasks.step/phase`，消除 `RecoverLeased` 后、首次 `SaveRuntime` 前立刻崩溃导致的重复追加提示消息窗口，并新增 `SessionTailAfter` 修复回退未归档摘要时读取前序已归档任务尾部的切点偏差。
 - **环境与范围**：macOS arm64，使用隔离临时 MySQL 8.4.11（Unix socket）、空服务配置与受控 COS/模型替身；未连接真实模型/COS，未重启或修改现有常驻服务（如 8764）、用户库或工作区。完整方案见 [SESSION_STORAGE.md](SESSION_STORAGE.md)。
-- **全仓静态检查、前端校验与构建**：`go vet ./...`（`.work/v6-final-vet.log`）、`go build -o .work/yoris-v6 ./cmd/harness` 与 `node --check internal/webapp/static/app.js && node tests/stream_ui.test.cjs` 均通过。
-- **全仓 Go race 回归**：设置专用 `TASKDB_TEST_MYSQL_DSN`、`TASKDB_MIGRATION_TEST_MYSQL_DSN`、空 `HARNESS_CONFIG` 与 `TMPDIR=$PWD/.work/tmp`，`go test -race -p 1 -count=1 ./...` 全部 13 个有测试包通过（0 失败、0 竞态，日志 `.work/v6-final-tests.log`）。
-  - 覆盖验证：9 表无 `entries`/`model_attempts`/`context_views`/`session_snapshots` 且 `sessions` 无 `snapshot_*`/`summary_ref`/`memory_ref`；小正文（`goal`/`steer`/`final_answer`/`summary`/`task_memory`/1~2 KB 截断审批预览）直存 MySQL 且 0 COS 上传；超 32 KiB 载荷自动溢写 `objects/` 且不污染 `task_checkpoints`；无 `snapshot.json` 时的冷机恢复与丢尾追加普通日志提示消息（选型 A）；`inflight` 写工具崩溃后在主流程闭合为 `EFFECTS_UNKNOWN` 并禁止盲目重放（`RETRY_UNSAFE`），允许主模型用只读工具核对状态。
-- **双 worker 真实进程强杀接管**：`python3 scripts/mysql_workers_smoke.py --mysql-socket <sock> --harness .work/yoris-v6` 通过（`.work/v6-final-workers.log`）。两任务由 `beta`/`alpha` 并发领取，SIGKILL 强杀 `beta` 后 `alpha` 在 5.97 秒接管，租约代次 1→2，复用原工具回执，会话 `active.jsonl` 中工具回执与最终回复各 1 条、`tasks.final_answer` 为明文 `"Clock result recovered"`，两任务完成（共享持久目录、未启用 Redis）。
+- **全仓静态检查、前端校验与构建**：`go vet ./...`、`go build -o .work/yoris-v6 ./cmd/harness` 与 `node --check internal/webapp/static/app.js && node tests/stream_ui.test.cjs` 均通过。
+- **全仓 Go race 回归**：设置专用 `TASKDB_TEST_MYSQL_DSN`、`TASKDB_MIGRATION_TEST_MYSQL_DSN`、空 `HARNESS_CONFIG` 与 `TMPDIR=$PWD/.work/tmp`，`go test -race -p 1 -count=1 ./...` 全部 13 个有测试包通过（0 失败、0 竞态）。
+  - 覆盖验证：9 表无 `entries`/`model_attempts`/`context_views`/`session_snapshots` 且不含 `snapshot_*`/`summary_ref`/`memory_ref`/`body_sha`/`closed_step`；小正文直存 MySQL 且 0 COS 上传；超 32 KiB 载荷自动溢写 `objects/` 且不污染 `task_checkpoints`；无 `snapshot.json` 时的冷机恢复、丢尾追加普通日志提示消息（选型 A）及 `RecoverLeased` 后立即崩溃重启不重复注入提示消息；`inflight` 写工具崩溃后在主流程闭合为 `EFFECTS_UNKNOWN` 并禁止盲目重放（`RETRY_UNSAFE`），允许主模型用只读工具核对状态。
+- **双 worker 真实进程强杀接管**：`python3 scripts/mysql_workers_smoke.py --mysql-socket <sock> --harness .work/yoris-v6` 通过。两任务由 `beta`/`alpha` 并发领取，SIGKILL 强杀 `beta` 后 `alpha` 在 5.93 秒接管，租约代次 1→2，复用原工具回执，会话 `active.jsonl` 中工具回执与最终回复各 1 条、`tasks.final_answer` 为明文，两任务完成（共享持久目录、未启用 Redis）。
 - **未覆盖项**：离散 `objects/` 本地淘汰与上传失败孤儿对象全局 GC、历史原文检索、v1–v5 离线迁移工具以及真实 COS/真实模型的生产压测均不在本轮范围内。
 
 ## 2026-12-04 会话存储重构 v6（历史中间版本，已由上方 12-05 终版收敛）

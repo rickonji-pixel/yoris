@@ -141,7 +141,7 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 		if err := d.Save(); err != nil {
 			return "", err
 		}
-		m, err := a.Client.completeStream(ctx, request, nil, nil, a.usageObserver(d, request, nil), 4096, "summary")
+		m, err := a.Client.completeStream(ctx, request, nil, nil, a.usageObserver(d, request, nil), 4096)
 		if err != nil {
 			return "", err
 		}

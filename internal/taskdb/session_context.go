@@ -25,10 +25,14 @@ type SessionMessage struct {
 // SessionTail reads the session's single authoritative summary from MySQL and
 // the accepted prior-task log tail sequentially from sealed segments + active.jsonl.
 func (d *DB) SessionTail(task string) (SessionView, []SessionMessage, error) {
-	return d.sessionTail(task, 32<<20, 100000)
+	return d.sessionTail(task, 32<<20, 100000, nil)
 }
 
-func (d *DB) sessionTail(task string, maxTailBytes int64, maxItems int) (SessionView, []SessionMessage, error) {
+func (d *DB) SessionTailAfter(task string, afterSeq int64) (SessionView, []SessionMessage, error) {
+	return d.sessionTail(task, 32<<20, 100000, &afterSeq)
+}
+
+func (d *DB) sessionTail(task string, maxTailBytes int64, maxItems int, overrideCut *int64) (SessionView, []SessionMessage, error) {
 	var v SessionView
 	tx, err := d.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
@@ -46,6 +50,10 @@ func (d *DB) sessionTail(task string, maxTailBytes int64, maxItems int) (Session
 		&committedSeq, &archivedSeq, &v.Version, &v.CoveredThroughSeq, &v.Summary); err != nil {
 		return v, nil, err
 	}
+	cut := v.CoveredThroughSeq
+	if overrideCut != nil {
+		cut = *overrideCut
+	}
 
 	type priorTask struct {
 		status     string
@@ -54,9 +62,9 @@ func (d *DB) sessionTail(task string, maxTailBytes int64, maxItems int) (Session
 		firstSeq   int64
 		lastSeq    int64
 	}
-	rows, err := tx.Query(`SELECT id,status,closed_step,gap_max_seq,first_seq,last_seq
+	rows, err := tx.Query(`SELECT id,status,IF(phase='',step,GREATEST(step-1,0)),gap_max_seq,first_seq,last_seq
 		FROM tasks WHERE session_id=? AND session_seq<? AND last_seq>? ORDER BY session_seq`,
-		session, ord, v.CoveredThroughSeq)
+		session, ord, cut)
 	if err != nil {
 		return v, nil, err
 	}
@@ -69,7 +77,7 @@ func (d *DB) sessionTail(task string, maxTailBytes int64, maxItems int) (Session
 			rows.Close()
 			return v, nil, err
 		}
-		if pt.gapMaxSeq > v.CoveredThroughSeq {
+		if pt.gapMaxSeq > cut {
 			// A prior task with a confirmed lost tail after the summary boundary
 			// cannot contribute a potentially partial tool group to new tasks.
 			continue
@@ -78,7 +86,7 @@ func (d *DB) sessionTail(task string, maxTailBytes int64, maxItems int) (Session
 			continue
 		}
 		eligible[id] = pt
-		start := max(pt.firstSeq, v.CoveredThroughSeq+1)
+		start := max(pt.firstSeq, cut+1)
 		if minSeq == 0 || start < minSeq {
 			minSeq = start
 		}

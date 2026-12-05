@@ -5,9 +5,7 @@ package taskdb
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 
@@ -33,27 +31,19 @@ type compactCheckpoint struct {
 	Refs             []messageRef      `json:"messages,omitempty"`
 }
 
-// Keep private spilled objects in a separate hash domain from user-visible artifacts.
-func inputObjectID(b []byte) string {
-	h := sha256.New()
-	h.Write([]byte("model-input\x00"))
-	h.Write(b)
-	return hex.EncodeToString(h.Sum(nil))
-}
-
 func (d *DB) objectBytes(tx *sql.Tx, task string, b []byte) (string, error) {
-	return d.storeTaskObject(tx, task, "model_input", 0, inputObjectID(b), b)
+	return d.storeTaskObject(tx, task, "model_input", 0, taskstate.Hash(b), b)
 }
 
 func (d *DB) storeTaskObject(tx *sql.Tx, task, kind string, step int, objectID string, b []byte) (string, error) {
 	var archived int
-	err := tx.QueryRow("SELECT archived FROM objects WHERE task_id=? AND object_id=?", task, objectID).Scan(&archived)
+	err := tx.QueryRow("SELECT archived FROM objects WHERE task_id=? AND object_id=? AND kind=?", task, objectID, kind).Scan(&archived)
 	if err == nil {
 		if archived == 2 {
 			if _, err = d.content.PutContent(context.Background(), b); err != nil {
 				return "", err
 			}
-			_, err = tx.Exec("UPDATE objects SET archived=0 WHERE task_id=? AND object_id=? AND archived=2", task, objectID)
+			_, err = tx.Exec("UPDATE objects SET archived=0 WHERE task_id=? AND object_id=? AND kind=? AND archived=2", task, objectID, kind)
 			if err != nil {
 				return "", err
 			}
@@ -67,24 +57,26 @@ func (d *DB) storeTaskObject(tx *sql.Tx, task, kind string, step int, objectID s
 	if err != nil {
 		return "", err
 	}
-	_, err = tx.Exec("INSERT INTO objects(task_id,object_id,kind,step_no,byte_size,body_sha) VALUES(?,?,?,?,?,?)", task, objectID, kind, step, len(b), sha)
+	if sha != objectID {
+		return "", fmt.Errorf("object digest mismatch")
+	}
+	_, err = tx.Exec("INSERT INTO objects(task_id,object_id,kind,step_no,byte_size) VALUES(?,?,?,?,?)", task, objectID, kind, step, len(b))
 	return objectID, err
 }
 
 func refBytes(content ContentStore, tx *sql.Tx, task, object string) ([]byte, error) {
-	var sha string
 	var archived int
-	if err := tx.QueryRow("SELECT body_sha,archived FROM objects WHERE task_id=? AND object_id=?", task, object).Scan(&sha, &archived); err != nil {
+	if err := tx.QueryRow("SELECT archived FROM objects WHERE task_id=? AND object_id=? AND kind='model_input'", task, object).Scan(&archived); err != nil {
 		return nil, err
 	}
-	b, err := content.GetContent(context.Background(), sha)
+	b, err := content.GetContent(context.Background(), object)
 	if archived == 1 {
-		err = publishedError(sha, err)
+		err = publishedError(object, err)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if inputObjectID(b) != object && taskstate.Hash(b) != object {
+	if taskstate.Hash(b) != object {
 		return nil, fmt.Errorf("corrupt input object %s", object)
 	}
 	return b, nil

@@ -61,7 +61,7 @@ func TestMySQLInheritClosedPartOfInterruptedTask(t *testing.T) {
 			tx.Rollback()
 			t.Fatal(err)
 		}
-		if _, err = tx.Exec("UPDATE tasks SET phase='tools',step=2,closed_step=1,first_seq=1,last_seq=?,status=? WHERE id=?", len(recs), status, id); err != nil {
+		if _, err = tx.Exec("UPDATE tasks SET phase='tools',step=2,first_seq=1,last_seq=?,status=? WHERE id=?", len(recs), status, id); err != nil {
 			tx.Rollback()
 			t.Fatal(err)
 		}
@@ -75,7 +75,7 @@ func TestMySQLInheritClosedPartOfInterruptedTask(t *testing.T) {
 		if err != nil || len(tail) != 2 || *tail[0].Message.Content != "first" || *tail[1].Message.Content != "closed" {
 			t.Fatalf("bad terminal prefix: %v %v", tail, err)
 		}
-		if _, truncated, e := db.sessionTail(next, 10000, 1); e == nil || len(truncated) != 0 {
+		if _, truncated, e := db.sessionTail(next, 10000, 1, nil); e == nil || len(truncated) != 0 {
 			t.Fatal("oversize history silently truncated", truncated, e)
 		}
 	}

@@ -137,36 +137,6 @@ func TestMySQLArchivePublicationAndFrozenInputs(t *testing.T) {
 	}
 }
 
-func TestMySQLArchiveScanLock(t *testing.T) {
-	dsn := os.Getenv("TASKDB_TEST_MYSQL_DSN")
-	if dsn == "" {
-		t.Skip("requires a disposable MySQL database")
-	}
-	db, err := openMySQL(dsn, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	ctx := context.Background()
-	run, cancel := context.WithCancel(ctx)
-	defer cancel()
-	ok, err := db.WithArchiveScanLock(run, func(context.Context) error {
-		second, e := db.WithArchiveScanLock(ctx, func(context.Context) error { t.Fatal("concurrent scanner entered"); return nil })
-		if e != nil || second {
-			t.Fatal(second, e)
-		}
-		cancel()
-		return run.Err()
-	})
-	if !ok || !errors.Is(err, context.Canceled) {
-		t.Fatal(ok, err)
-	}
-	ok, err = db.WithArchiveScanLock(ctx, func(context.Context) error { return nil })
-	if !ok || err != nil {
-		t.Fatal("lock leaked after cancellation", ok, err)
-	}
-}
-
 // A COS 404 on a confirmed published spilled object is a storage error, never
 // an ordinary lost tail.
 func TestMySQLPublishedContentCannotBeTreatedAsLostTail(t *testing.T) {

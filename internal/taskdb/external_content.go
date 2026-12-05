@@ -50,7 +50,7 @@ func (d *DB) PendingContent(ctx context.Context, session string, limit int) ([]s
 	if limit <= 0 || limit > 4096 {
 		return nil, fmt.Errorf("invalid content page limit")
 	}
-	rows, err := d.QueryContext(ctx, "SELECT DISTINCT o.body_sha FROM objects o JOIN tasks t ON t.id=o.task_id WHERE t.session_id=? AND o.archived=0 ORDER BY o.body_sha LIMIT ?", session, limit)
+	rows, err := d.QueryContext(ctx, "SELECT DISTINCT o.object_id FROM objects o JOIN tasks t ON t.id=o.task_id WHERE t.session_id=? AND o.archived=0 ORDER BY o.object_id LIMIT ?", session, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -80,14 +80,8 @@ func (d *DB) MarkContentArchived(ctx context.Context, session string, ids []stri
 		}
 		args = append(args, hash)
 	}
-	_, err := d.ExecContext(ctx, "UPDATE objects o JOIN tasks t ON t.id=o.task_id SET o.archived=1 WHERE t.session_id=? AND o.body_sha IN ("+strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")+")", args...)
+	_, err := d.ExecContext(ctx, "UPDATE objects o JOIN tasks t ON t.id=o.task_id SET o.archived=1 WHERE t.session_id=? AND o.object_id IN ("+strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")+")", args...)
 	return err
-}
-
-// TaskSeqBounds returns the first and last log sequence numbers assigned to task.
-func (d *DB) TaskSeqBounds(ctx context.Context, id string) (first, last int64, err error) {
-	err = d.QueryRowContext(ctx, "SELECT first_seq,last_seq FROM tasks WHERE id=?", id).Scan(&first, &last)
-	return first, last, err
 }
 
 // RecoveryControl loads authoritative execution control facts and the saved
@@ -166,10 +160,12 @@ func (d *DB) PauseLeaseForEvidence(ctx context.Context, l Lease, reason string) 
 // CommitColdTakeover atomically records the cold-takeover gap, advances
 // sessions.committed_seq / tasks.last_seq if an ordinary recovery notice was
 // appended to active.jsonl, rewinds the session summary ONLY if it covered
-// lost unarchived records, and marks unavailable pending objects (archived=2).
-func (d *DB) CommitColdTakeover(ctx context.Context, l Lease, prevCommitted, prevArchived, gapMaxSeq, newCommitted int64) error {
+// lost unarchived records, marks unavailable pending objects (archived=2), and
+// persists the clean recovered task_checkpoints payload so a subsequent crash
+// before the first SaveRuntime never re-triggers gap recovery or duplicates notices.
+func (d *DB) CommitColdTakeover(ctx context.Context, l Lease, prevCommitted, prevArchived, gapMaxSeq, newCommitted int64, recovered *taskstate.State) error {
 	var missingObjs []string
-	rows, err := d.QueryContext(ctx, "SELECT DISTINCT body_sha FROM objects WHERE task_id=? AND archived=0", l.TaskID)
+	rows, err := d.QueryContext(ctx, "SELECT DISTINCT object_id FROM objects WHERE task_id=? AND archived=0", l.TaskID)
 	if err != nil {
 		return err
 	}
@@ -240,7 +236,19 @@ func (d *DB) CommitColdTakeover(ctx context.Context, l Lease, prevCommitted, pre
 		}
 	}
 	for _, sha := range missingObjs {
-		if _, err = tx.ExecContext(ctx, "UPDATE objects SET archived=2 WHERE task_id=? AND body_sha=? AND archived=0", l.TaskID, sha); err != nil {
+		if _, err = tx.ExecContext(ctx, "UPDATE objects SET archived=2 WHERE task_id=? AND object_id=? AND archived=0", l.TaskID, sha); err != nil {
+			return err
+		}
+	}
+	if recovered != nil {
+		payload, err := d.encodeCheckpoint(tx, *recovered, recovered.MessageSeqs, 0, nil, nil)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE tasks SET step=?,phase='',updated_at=? WHERE id=?", recovered.CompletedSteps, now(), l.TaskID); err != nil {
+			return err
+		}
+		if err = changed(tx.ExecContext(ctx, "UPDATE task_checkpoints SET payload=? WHERE task_id=? AND revision=?", payload, l.TaskID, recovered.Revision)); err != nil {
 			return err
 		}
 	}

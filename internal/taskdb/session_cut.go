@@ -7,7 +7,7 @@ import (
 
 // artifactScope scopes session_files objects to the current task and eligible
 // prior turns (completed tasks, or closed steps of failed/cancelled tasks).
-const artifactScope = ` FROM tasks self JOIN tasks src ON src.session_id=self.session_id AND src.session_seq<=self.session_seq JOIN objects o ON o.task_id=src.id WHERE self.id=? AND o.kind='tool_result' AND (src.id=self.id OR src.status='completed' OR (src.status IN ('failed','cancelled') AND src.closed_step>0 AND o.step_no<=src.closed_step))`
+const artifactScope = ` FROM tasks self JOIN tasks src ON src.session_id=self.session_id AND src.session_seq<=self.session_seq JOIN objects o ON o.task_id=src.id WHERE self.id=? AND o.kind='tool_result' AND (src.id=self.id OR src.status='completed' OR (src.status IN ('failed','cancelled') AND IF(src.phase='',src.step,GREATEST(src.step-1,0))>0 AND o.step_no<=IF(src.phase='',src.step,GREATEST(src.step-1,0))))`
 
 type FileRef struct {
 	Task string `json:"task_id"`
@@ -55,10 +55,9 @@ func (d *DB) SessionArtifacts(ctx context.Context, task, source string, offset i
 
 func (d *DB) SessionArtifact(ctx context.Context, task, source, id string) (RuntimeObject, error) {
 	var o RuntimeObject
-	var hash string
-	err := d.QueryRowContext(ctx, "SELECT o.object_id,o.kind,o.step_no,o.byte_size,o.body_sha"+artifactScope+" AND src.id=? AND o.object_id=?", task, source, id).Scan(&o.ID, &o.Kind, &o.Step, &o.Size, &hash)
+	err := d.QueryRowContext(ctx, "SELECT o.object_id,o.kind,o.step_no,o.byte_size"+artifactScope+" AND src.id=? AND o.object_id=?", task, source, id).Scan(&o.ID, &o.Kind, &o.Step, &o.Size)
 	if err == nil {
-		o.Data, err = d.content.GetContent(ctx, hash)
+		o.Data, err = d.content.GetContent(ctx, o.ID)
 	}
 	return o, err
 }
