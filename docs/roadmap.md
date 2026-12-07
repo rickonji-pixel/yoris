@@ -1,21 +1,20 @@
 # 演进路线（Roadmap）
 
-在 v6 存储/恢复与 Docker 沙盒底座稳固的基础上，下一阶段目标是对标一线通用 Agent（Claude Code / Codex / Manus / Antigravity），按以下 5 项核心能力逐一攻克（建议按顺序推进，先建评测基线再做能力迭代）：
+在 v6 存储/恢复与 Docker 沙盒底座稳固的基础上，下一阶段目标是对标一线通用 Agent（Claude Code / Codex / Manus / Antigravity），按以下 5 项核心能力逐一攻克（按优先级顺序推进）：
 
-## 1. 评测体系（Eval）
-- **定位**：先建基线，驱动后续压缩、缓存、检索、记忆与工具链迭代，避免盲改。
+## 1. 三层上下文压缩 + Prompt Caching 与前缀稳定性工程（Layer 0 & Layer 1 已落地，详阅 [compaction.md](compaction.md)）
+- **三层漏斗**：
+  1. **源头限流（已完成）**：`read_file`（250 行 / 16 KiB 分页）、原生 `rg` `grep`（glob / ignore_case / context_lines / files_with_matches / count / 12 KiB 上限）自限流且不落 `objects/`；`exec_command` / MCP 超 12 KiB 落 `objects/` 并返回头尾预览。
+  2. **程序性可逆压缩（已完成）**：统一 `80%` 触发线 + 保护最近 6 轮（6 个 step 全部 tool）+ 必须压至 `<= 60%` 的余量升级门禁；通过 `State.Context.PrunedToolThroughSeq` + 纯函数 `ProjectMessages` 按工具差异化折叠，不修改 WAL，与 v6 存储正交；同步修复 `EstimateScale` 非对称 EMA 校准。
+  3. **大模型摘要升级与超限兜底（待做）**：6 段锚定结构化模板、Fork 前缀缓存摘要（复用主对话 KV-Cache）、`context_length_exceeded` 响应式兜底，以及显式 cache breakpoint 适配。
+
+## 2. 评测体系（Eval）
+- **定位**：验证并量化压缩、缓存、检索、记忆与工具链迭代的真实收益，避免盲改。
 - **结构**：
   - **快评层**：压缩前后 token 削减率、KV-Cache 前缀命中率、关键事实/路径召回率，以及独立审批器边界准确率。
   - **端到端编码集**：精选真实仓库修 bug / 加功能 / 重构任务，在隔离 Docker 沙盒内以真实单测结果判定 Pass@1。
   - **端到端办公集**：CSV/Excel 数据整理与报告/文档生成，结合脚本硬断言（格式、数值、公式）与 Judge 质量打分。
 - **核心观测指标**：`Pass@1`、总费用与 Cached Token 占比、步数与耗时、压缩次数、失败轨迹归因。
-
-## 2. 三层上下文压缩 + Prompt Caching 与前缀稳定性工程
-- **三层漏斗**：
-  1. **源头限流**：大工具输出默认仅向模型返回有界头尾预览 + 对象/文件坐标，完整原文落 `objects/` 或工作区。
-  2. **程序性可逆压缩（优先于大模型摘要）**：在 `State.Context` 引入 `PrunedToolThroughSeq` 水位，按水位批量触发，将早于水位的冗长 `role="tool"` 回执确定性折叠为紧凑占位符，完整保留工具调用参数、路径、决策链与最近 N 轮原文；不修改 WAL 与已封段，与 v6 存储完全正交。
-  3. **大模型摘要压缩（兜底）**：程序性裁剪后仍触顶时，再触发结构化大模型摘要并覆盖更新 `sessions.summary`。
-- **Prompt Caching 与前缀稳定性**：固定 System Prompt（不注入每轮变化的动态字段）、工具列表按确定顺序冻结、历史消息只追加不改旧前缀、按水位批量裁剪而非每轮滑动窗口，并适配主流模型商的显式 cache breakpoint。
 
 ## 3. 历史上下文回溯检索（Agentic Search）
 - **原则**：单 session 内历史回溯不引入重型 ES / 向量 RAG，采用**目录 + 精确/正则检索 + 按 `seq` 定点回读**，避免语义模糊与旧结论污染。

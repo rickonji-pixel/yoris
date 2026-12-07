@@ -10,17 +10,20 @@ import (
 // The stable prefix is system, optional prior user/assistant pairs, current goal.
 // A compacted context adds a frozen memory view and summary before native history.
 type Context struct {
-	SessionManaged    bool    `json:"session_managed,omitempty"`
-	PinnedGoal        bool    `json:"pinned_goal,omitempty"`
-	SessionVersion    int     `json:"session_version,omitempty"`
-	CoveredThroughSeq int64   `json:"covered_through_seq,omitempty"`
-	SessionSummary    string  `json:"session_summary,omitempty"`
-	Compactions       int     `json:"compactions"`
-	ArchivedSteps     int     `json:"archived_steps"`
-	SummaryCalls      int     `json:"summary_calls"`
-	EstimateScale     float64 `json:"estimate_scale,omitempty"`
-	PromptTokens      int     `json:"last_prompt_tokens,omitempty"`
-	InputEstimate     int     `json:"last_input_estimate,omitempty"`
+	SessionManaged        bool    `json:"session_managed,omitempty"`
+	PinnedGoal            bool    `json:"pinned_goal,omitempty"`
+	SessionVersion        int     `json:"session_version,omitempty"`
+	CoveredThroughSeq     int64   `json:"covered_through_seq,omitempty"`
+	SessionSummary        string  `json:"session_summary,omitempty"`
+	PrunedToolThroughSeq  int64   `json:"pruned_tool_through_seq,omitempty"`
+	PrunedToolThroughStep int     `json:"pruned_tool_through_step,omitempty"`
+	PruneCount            int     `json:"prune_count,omitempty"`
+	Compactions           int     `json:"compactions"`
+	ArchivedSteps         int     `json:"archived_steps"`
+	SummaryCalls          int     `json:"summary_calls"`
+	EstimateScale         float64 `json:"estimate_scale,omitempty"`
+	PromptTokens          int     `json:"last_prompt_tokens,omitempty"`
+	InputEstimate         int     `json:"last_input_estimate,omitempty"`
 }
 
 type Artifact struct {

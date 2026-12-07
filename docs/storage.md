@@ -50,7 +50,10 @@ COS 上 **100% 为不可变只写对象**，不再覆写或删除旧快照。
 
 1. **接入与常规执行零 COS 依赖**：`<= 32 KiB` 的 `goal`、`steer`、人工审批预览、`final_answer`、`summary`、`task_memory` 均直接落 MySQL。HTTP 接入不写本地 `active.jsonl`，也不推进 `committed_seq`。
 2. **后台封段**：默认阈值 `64 条 / 256 KiB / 600 秒`（可经 `session_archive.*` 配置），压缩与任务终态主动唤醒。定时扫描仅扫描本机存在 `active.jsonl`（`HasActive`）或待传大对象的会话；封段校验通过后登记 `session_segments` 并推进 `archived_seq`，落本地有界缓存 `sealed_*.jsonl` 并裁剪 `active.jsonl`。
-3. **会话压缩**：运行时在内存维护 `MessageSeqs`，O(1) 取得压缩切点 `seq`；压缩结果合并关键文件/对象清单后覆盖写入 `sessions.summary`，不保留旧摘要历史对象。
+3. **分层上下文压缩（Layer 0 + Layer 1 + Layer 2，详阅 [compaction.md](compaction.md)）**：
+   - **源头限流（Layer 0）**：工作区读工具（`read_file`/`grep`/`list`/`find`）自身限流分页且不重复落 `objects/`；瞬态大输出（`exec_command`/MCP > 12 KiB）落 `objects/` 并提供头尾预览。
+   - **程序性可逆折叠（Layer 1）**：在 `State.Context` 记录 `PrunedToolThroughSeq` 水位，WAL 原文不改；达到 `80%` 触发线时优先在内存投影（`ProjectMessages`）中批量折叠早于最近 6 轮的旧工具输出，仅当能压至 `<= 60%` 时提交，否则当场升级 Layer 2，彻底避免缓存抖动。
+   - **大模型兜底摘要（Layer 2）**：运行时维护内存 `MessageSeqs` O(1) 取切点，摘要合并关键文件/大对象清单后覆盖写入 `sessions.summary`，并清理已被摘要覆盖的旧折叠水位。
 4. **工具中断恢复（`inflight` 合入主流程）**：
    - 重启遇到 `inflight` 工具调用时，可信内置 `no_effect` / `idempotent` 工具自动重置为 `pending` 重试；
    - 其余有副作用或外部 MCP 调用直接以标准 `EFFECTS_UNKNOWN` 错误回执闭合（`effects_unknown=true`、`unsafe_to_retry=true`）并登记 `State.Uncertain[tool]=true`（阻止主模型盲目重放同一写工具），立刻回到主流程由主模型通过普通只读工具核对外部状态或向用户确认。

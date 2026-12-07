@@ -85,6 +85,9 @@ func Worker(ctx context.Context, args []string) error {
 			return err
 		}
 		p, _ := in.Arguments["path"].(string)
+		if p == "" && in.Tool == "grep" {
+			p = "."
+		}
 		base := "/workspace"
 		if strings.HasPrefix(p, "/workspace/") {
 			p = strings.TrimPrefix(p, "/workspace/")
@@ -103,13 +106,14 @@ func Worker(ctx context.Context, args []string) error {
 		if !fs.ValidPath(p) {
 			return fmt.Errorf("path outside granted directories")
 		}
-		root, e := os.OpenRoot(filepath.Clean(base))
+		cleanBase := filepath.Clean(base)
+		root, e := os.OpenRoot(cleanBase)
 		if e != nil {
 			return e
 		}
 		defer root.Close()
 		in.Arguments["path"] = p
-		result, err = runFilePolicy(ctx, in, root, "/usr/bin/rg", true)
+		result, err = runFilePolicy(ctx, in, root, cleanBase, "/usr/bin/rg", true)
 	}
 	v := toolspec.Response{ProtocolVersion: 1, CallID: in.CallID, Source: "sandbox", OK: err == nil}
 	if err != nil {

@@ -63,8 +63,8 @@ def main():
         for name in ('cmd/harness/main.go', 'plugins/workspace/main.py',
                      'plugins/reports/main.py', 'examples/echo-plugin/plugin.json',
                      'README.md', 'AGENTS.md', 'docs/architecture.md', 'docs/storage.md',
-                     'docs/sandbox.md', 'docs/mcp-plugins.md',
-                     'sandbox/Dockerfile', 'internal/webapp/static/wire-json.js'):
+                     'docs/compaction.md', 'docs/sandbox.md', 'docs/mcp-plugins.md',
+                     'docs/roadmap.md', 'sandbox/Dockerfile', 'internal/webapp/static/wire-json.js'):
             assert name in names, name
     target = ROOT / 'outputs/harness-source.zip'
     os.replace(temporary, target)

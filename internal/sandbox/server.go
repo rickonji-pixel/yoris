@@ -258,7 +258,7 @@ func (e *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		// Serialize mutations and reads through this executor; another OS process is outside this lock.
 		e.filesMu.Lock()
-		result, err = runFile(ctx, in, e.root, e.rg)
+		result, err = runFile(ctx, in, e.root, e.info.Workspace, e.rg)
 		e.filesMu.Unlock()
 	}
 	v := toolspec.Response{ProtocolVersion: 1, CallID: q.CallID, Source: "executor", OK: err == nil}

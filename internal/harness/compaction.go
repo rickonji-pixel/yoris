@@ -19,7 +19,17 @@ func (a *Agent) usageObserver(d *TaskStore, messages []Message, tools []any) fun
 		}
 		c := d.State.EnsureContext()
 		c.PromptTokens = usage.PromptTokens
-		c.EstimateScale = math.Max(math.Max(c.EstimateScale, 1), math.Min(64, float64(usage.PromptTokens)/float64(estimate)*1.05))
+		observed := math.Max(1, math.Min(64, float64(usage.PromptTokens)/float64(estimate)*1.05))
+		switch {
+		case c.EstimateScale <= 1:
+			c.EstimateScale = observed
+		case observed > c.EstimateScale:
+			// React quickly to upward spikes so we don't blow context limits.
+			c.EstimateScale = 0.4*c.EstimateScale + 0.6*observed
+		default:
+			// Smoothly decay back after transient outlier turns.
+			c.EstimateScale = 0.7*c.EstimateScale + 0.3*observed
+		}
 		a.Runner.event(Event{Type: "model_usage", Message: fmt.Sprintf("input=%d output=%d; input estimate=%d", usage.PromptTokens, usage.CompletionTokens, estimate)})
 	}
 }
@@ -30,6 +40,26 @@ func (a *Agent) compactContext(ctx context.Context, d *TaskStore, tools []any, m
 	}
 	if d.State.Context != nil && d.State.Context.SessionManaged {
 		return a.compactSession(ctx, d, tools, maxRequests)
+	}
+	if d.State.CurrentStep == nil || (d.State.CurrentStep.Phase == "model" && len(d.State.CurrentStep.Calls) == 0) {
+		if len(d.State.Messages) >= d.State.RawStart() {
+			if groups, err := contextmgr.Groups(d.State.Messages, d.State.RawStart()); err == nil {
+				if prunePlan, err := contextmgr.PlanPrune(&d.State, groups, d.State.RawStart(), tools, d.contextConfig); err != nil {
+					return err
+				} else if prunePlan != nil {
+					c := d.State.EnsureContext()
+					c.PrunedToolThroughStep = prunePlan.ThroughStep
+					c.PruneCount++
+					c.InputEstimate = prunePlan.After
+					d.State.CurrentStep = nil
+					if err := d.Save(); err != nil {
+						return fmt.Errorf("prune commit: %w", err)
+					}
+					a.Runner.event(Event{Type: "context_pruned", Message: fmt.Sprintf("已程序性折叠较早 %d 组工具输出（保留最近 %d 组），估算输入 %d → %d tokens", prunePlan.GroupsFolded, d.contextConfig.PruneKeepGroups, prunePlan.Before, prunePlan.After)})
+					return nil
+				}
+			}
+		}
 	}
 	plan, err := contextmgr.Prepare(&d.State, tools, d.contextConfig)
 	if err != nil {
@@ -70,12 +100,22 @@ func (a *Agent) compactContext(ctx context.Context, d *TaskStore, tools []any, m
 		return err
 	}
 	messages := contextmgr.Build(&d.State, summary, plan.Cut)
-	count := contextmgr.Estimate(messages, tools, d.State.EnsureContext().EstimateScale)
+	old := d.State.EnsureContext()
+	next := d.State
+	next.Context = new(taskstate.Context)
+	*next.Context = *old
+	next.Context.Compactions++
+	next.Context.ArchivedSteps = old.ArchivedSteps + plan.RemovedSteps
+	if next.Context.PrunedToolThroughStep <= next.Context.ArchivedSteps {
+		next.Context.PrunedToolThroughStep = 0
+	}
+	next.Context.PromptTokens = 0
+	next.Messages = messages
+	count := contextmgr.Estimate(contextmgr.ProjectMessages(messages, nil, &next, d.contextConfig), tools, next.Context.EstimateScale)
 	if count >= d.contextConfig.InputBudget || count >= plan.Before {
 		return fmt.Errorf("CONTEXT_LIMIT: summary cannot produce a smaller valid request (%d estimated tokens)", count)
 	}
-	old := d.State.EnsureContext()
-	block := taskstate.HistoryBlock{TaskID: d.State.ID, FirstStep: old.ArchivedSteps + 1, LastStep: old.ArchivedSteps + plan.RemovedSteps, Messages: d.State.Messages[d.State.RawStart():plan.Cut]}
+	block := taskstate.HistoryBlock{TaskID: d.State.ID, FirstStep: old.ArchivedSteps + 1, LastStep: next.Context.ArchivedSteps, Messages: d.State.Messages[d.State.RawStart():plan.Cut]}
 	b, err := json.Marshal(block)
 	if err != nil {
 		return err
@@ -85,17 +125,10 @@ func (a *Agent) compactContext(ctx context.Context, d *TaskStore, tools []any, m
 		return fmt.Errorf("history persistence: %w", err)
 	}
 	// The history is durable first. Commit the complete new view in one state write.
-	next := d.State
-	next.Context = new(taskstate.Context)
-	*next.Context = *old
-	next.Context.Compactions++
-	next.Context.ArchivedSteps = block.LastStep
-	next.Context.PromptTokens = 0
 	next.Context.InputEstimate = count
 	next.Objects = append([]taskstate.Object(nil), next.Objects...)
 	next.AddObject(object)
 	next.History = append(append([]taskstate.History(nil), next.History...), taskstate.History{ObjectID: object.ID, FirstStep: block.FirstStep, LastStep: block.LastStep})
-	next.Messages = messages
 	next.CurrentStep = nil // an interrupted model request can safely restart at this boundary
 	if err = next.ValidateContext(); err != nil {
 		return err

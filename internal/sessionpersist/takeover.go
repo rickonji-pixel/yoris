@@ -191,6 +191,9 @@ func (a *Archiver) RecoverLeased(ctx context.Context, lease taskdb.Lease) (tasks
 		s.Context.SessionSummary = ""
 		s.Context.PinnedGoal = false
 	}
+	if s.Context != nil && s.Context.PrunedToolThroughSeq > wm.ArchivedSeq {
+		s.Context.PrunedToolThroughSeq = wm.ArchivedSeq
+	}
 
 	// Inherit archived prior-task tail (if any) when reconstructing from scratch.
 	if _, priorTail, tailErr := a.db.SessionTailAfter(lease.TaskID, afterSeq); tailErr == nil && len(priorTail) > 0 {

@@ -54,8 +54,12 @@ func sessionGroups(raw []Message) ([]contextmgr.Group, error) {
 func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, limit int) error {
 	s := &d.State
 	c := s.Context
-	cfg := d.contextConfig
-	before := contextmgr.Estimate(s.Messages, tools, c.EstimateScale)
+	cfg, err := d.contextConfig.Defaults()
+	if err != nil {
+		return err
+	}
+	wire := contextmgr.ProjectMessages(s.Messages, s.MessageSeqs, s, cfg)
+	before := contextmgr.Estimate(wire, tools, c.EstimateScale)
 	if before < int(float64(cfg.InputBudget)*cfg.Trigger) {
 		return nil
 	}
@@ -67,6 +71,7 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 		return fmt.Errorf("invalid session prefix")
 	}
 	raw := s.Messages[start:]
+	wireRaw := wire[start:]
 	groups, err := sessionGroups(raw)
 	if err != nil {
 		return err
@@ -77,6 +82,23 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 		if before >= cfg.InputBudget {
 			return fmt.Errorf("context limit: protected messages exceed input budget")
 		}
+		return nil
+	}
+	// Layer 1: Try programmatic reversible tool-result folding first while
+	// keeping the most recent PruneKeepGroups untouched. Only accept when it
+	// guarantees >= PruneMinHeadroom (avoiding cache thrashing); otherwise
+	// escalate immediately to Layer 2 LLM summarization.
+	if prunePlan, err := contextmgr.PlanPrune(s, groups, start, tools, cfg); err != nil {
+		return err
+	} else if prunePlan != nil {
+		c.PrunedToolThroughSeq = prunePlan.ThroughSeq
+		c.PruneCount++
+		c.InputEstimate = prunePlan.After
+		s.CurrentStep = nil
+		if err := d.Save(); err != nil {
+			return err
+		}
+		a.Runner.event(Event{Type: "context_pruned", Message: fmt.Sprintf("已程序性折叠较早 %d 组工具输出（至 seq=%d，保留最近 %d 组），估算输入 %d → %d tokens", prunePlan.GroupsFolded, prunePlan.ThroughSeq, cfg.PruneKeepGroups, prunePlan.Before, prunePlan.After)})
 		return nil
 	}
 	assets, err := d.DB.SessionArtifacts(ctx, s.ID, "", 0)
@@ -91,26 +113,26 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 	// (no separate session_memory column or object).
 	filesFooter := sessionFilesDigest(s, assets, registered, cfg.InputBudget)
 
-	build := func(summary string, cut int, pin bool) []Message {
+	buildFrom := func(source []Message, summary string, cut int, pin bool) []Message {
 		out := []Message{s.Messages[0], textMessage("user", summary)}
 		if pin {
 			out = append(out, textMessage("user", s.Goal))
 		}
-		return append(out, raw[cut:]...)
+		return append(out, source[cut:]...)
 	}
 	reserve := strings.Repeat("x", 3*cfg.SummaryTokens) + "\n" + filesFooter
 	if groups[keep-1].End == len(raw) {
 		if keep == 1 && before < cfg.InputBudget {
 			return nil
 		}
-		if keep > 1 && contextmgr.Estimate(build(reserve, groups[keep-2].End, true), tools, c.EstimateScale) < cfg.InputBudget {
+		if keep > 1 && contextmgr.Estimate(buildFrom(wireRaw, reserve, groups[keep-2].End, true), tools, c.EstimateScale) < cfg.InputBudget {
 			keep--
 		}
 	}
 	lo, hi := 1, keep
 	for lo < hi {
 		mid := (lo + hi) / 2
-		if contextmgr.Estimate(build(reserve, groups[mid-1].End, true), tools, c.EstimateScale) <= int(float64(cfg.InputBudget)*cfg.Target) {
+		if contextmgr.Estimate(buildFrom(wireRaw, reserve, groups[mid-1].End, true), tools, c.EstimateScale) <= int(float64(cfg.InputBudget)*cfg.Target) {
 			hi = mid
 		} else {
 			lo = mid + 1
@@ -158,14 +180,7 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 		combinedSummary = summary + "\n\n" + filesFooter
 	}
 	pinned := c.PinnedGoal || goalCovered
-	next := build(combinedSummary, cut, pinned)
-	count := contextmgr.Estimate(next, tools, c.EstimateScale)
-	if count >= before && before < cfg.InputBudget {
-		return nil
-	}
-	if count >= before || count >= cfg.InputBudget {
-		return fmt.Errorf("context limit: compressed input still requires %d tokens", count)
-	}
+	next := buildFrom(raw, combinedSummary, cut, pinned)
 	nextSeqs := make([]int64, 0, len(next))
 	nextSeqs = append(nextSeqs, 0, 0) // system, summary
 	if pinned {
@@ -174,10 +189,26 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 	if start+cut < len(s.MessageSeqs) {
 		nextSeqs = append(nextSeqs, s.MessageSeqs[start+cut:]...)
 	}
+	nextPrunedSeq := c.PrunedToolThroughSeq
+	if nextPrunedSeq <= seq {
+		nextPrunedSeq = 0
+	}
+	previewState := *s
+	previewCtx := *c
+	previewCtx.PrunedToolThroughSeq = nextPrunedSeq
+	previewState.Context = &previewCtx
+	count := contextmgr.Estimate(contextmgr.ProjectMessages(next, nextSeqs, &previewState, cfg), tools, c.EstimateScale)
+	if count >= before && before < cfg.InputBudget {
+		return nil
+	}
+	if count >= before || count >= cfg.InputBudget {
+		return fmt.Errorf("context limit: compressed input still requires %d tokens", count)
+	}
 	s.Messages = next
 	s.MessageSeqs = nextSeqs
 	c.SessionVersion++
 	c.CoveredThroughSeq = seq
+	c.PrunedToolThroughSeq = nextPrunedSeq
 	c.SessionSummary = combinedSummary
 	c.PinnedGoal = pinned
 	c.InputEstimate = count

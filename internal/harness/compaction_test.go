@@ -271,7 +271,7 @@ func TestLargeResultSavedBeforeContextReplacement(t *testing.T) {
 }
 
 func TestHistoricalReadPagesAreNotExternalizedAgain(t *testing.T) {
-	for _, name := range []string{"history_read", "session_files"} {
+	for _, name := range []string{"history_read", "session_files", "read_file", "list", "find", "grep"} {
 		t.Run(name, func(t *testing.T) {
 			store := TaskStore{contextConfig: contextmgr.Config{ToolResultBytes: 1024}, dir: t.TempDir()}
 			result, _ := json.Marshal(map[string]any{"text": strings.Repeat("原文", 700), "next_offset": 1400})
@@ -281,6 +281,45 @@ func TestHistoricalReadPagesAreNotExternalizedAgain(t *testing.T) {
 				t.Fatal("lost original page or created another object", err)
 			}
 		})
+	}
+}
+
+func TestExternalizedOutputKeepsHeadAndTailPreview(t *testing.T) {
+	store := TaskStore{contextConfig: contextmgr.Config{ToolResultBytes: 12 * 1024}, dir: t.TempDir()}
+	bigLog := "BUILD_START_HEADER\n" + strings.Repeat("compiling module ok\n", 1000) + "FATAL_TAIL_ERROR: assertion failed at line 42\n"
+	resBytes, _ := json.Marshal(map[string]any{"exit_code": 1, "output": bigLog})
+	view, err := store.contextResult(&taskstate.Call{ID: "cmd-1", Tool: "builtin__exec_command"}, Response{CallID: "cmd-1", OK: true, Result: resBytes})
+	if err != nil || len(store.State.Objects) != 1 {
+		t.Fatalf("expected exec_command > 12KiB to spill to objects: err=%v objs=%d", err, len(store.State.Objects))
+	}
+	var ref map[string]any
+	if err := json.Unmarshal(view.Result, &ref); err != nil {
+		t.Fatal(err)
+	}
+	preview, _ := ref["preview"].(string)
+	if !strings.Contains(preview, "BUILD_START_HEADER") || !strings.Contains(preview, "FATAL_TAIL_ERROR: assertion failed at line 42") {
+		t.Fatalf("preview missing head or tail error: %s", preview)
+	}
+}
+
+func TestUsageObserverEstimateScaleDecaysAfterOutlier(t *testing.T) {
+	a := &Agent{Runner: &Runner{}}
+	d := &TaskStore{State: taskstate.State{ID: "ema"}}
+	msgs := []Message{textMessage("user", strings.Repeat("hello world ", 100))}
+	est := contextmgr.Estimate(msgs, nil, 1)
+
+	// One outlier turn with 3x actual tokens raises EstimateScale promptly.
+	a.usageObserver(d, msgs, nil)(ModelUsage{PromptTokens: est * 3})
+	spiked := d.State.Context.EstimateScale
+	if spiked < 2.0 {
+		t.Fatalf("expected prompt upward adjustment, got %.2f", spiked)
+	}
+	// Several normal 1x turns smoothly decay EstimateScale back down (not permanently stuck).
+	for i := 0; i < 6; i++ {
+		a.usageObserver(d, msgs, nil)(ModelUsage{PromptTokens: est})
+	}
+	if d.State.Context.EstimateScale >= spiked*0.6 {
+		t.Fatalf("expected EstimateScale to decay after normal turns: spiked=%.2f now=%.2f", spiked, d.State.Context.EstimateScale)
 	}
 }
 

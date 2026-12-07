@@ -68,8 +68,8 @@ func TestMySQLImmutableObjectPublicationAndFencing(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload, _ := json.Marshal(persisted)
-	if bytes.Contains(payload, []byte("-unique-end")) || len(persisted.Objects) != 1 {
-		t.Fatal("checkpoint duplicated large body")
+	if bytes.Contains(payload, []byte(strings.Repeat("x", 1000))) || !bytes.Contains(payload, []byte("complete-canonical-body-")) || !bytes.Contains(payload, []byte("-unique-end")) || len(persisted.Objects) != 1 {
+		t.Fatal("checkpoint duplicated large body or lost head/tail preview")
 	}
 	loaded := &TaskStore{State: persisted, DB: d.DB, Archive: cloud}
 	b, err := loaded.readObject(context.Background(), persisted.Objects[0].ID)

@@ -583,11 +583,13 @@ func (a *Agent) Run(ctx context.Context, goal string) (answer string, runErr err
 					return "", err
 				}
 			}
+			wireMessages := messages
 			var usage func(ModelUsage)
 			if disk != nil {
-				usage = a.usageObserver(disk, messages, tools)
+				wireMessages = contextmgr.ProjectMessages(messages, disk.State.MessageSeqs, &disk.State, disk.contextConfig)
+				usage = a.usageObserver(disk, wireMessages, tools)
 			}
-			m, err = a.Client.completeStream(ctx, messages, tools, batch.Add, usage, 4096)
+			m, err = a.Client.completeStream(ctx, wireMessages, tools, batch.Add, usage, 4096)
 		}
 		// Close 串行完成最后一次发送，之后不会再有 timer 向前一 step 发事件。
 		batch.Close()

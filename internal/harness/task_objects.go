@@ -141,10 +141,43 @@ func (t *TaskStore) registerResult(c *taskstate.Call, r Response) error {
 	return firstErr
 }
 
+func isSelfBoundedBuiltin(name string) bool {
+	switch name {
+	case "read_file", "list", "find", "grep":
+		return true
+	}
+	return isTaskTool(name)
+}
+
+func headTailPreview(s string, maxBytes int) string {
+	if len(s) <= maxBytes || maxBytes < 64 {
+		return toolspec.Preview(s, maxBytes)
+	}
+	headBudget := maxBytes * 38 / 100
+	tailBudget := maxBytes - headBudget - 48
+	if tailBudget < 32 {
+		return toolspec.Preview(s, maxBytes)
+	}
+	headEnd := headBudget
+	for headEnd > 0 && headEnd < len(s) && (s[headEnd]&0xC0) == 0x80 {
+		headEnd--
+	}
+	tailStart := len(s) - tailBudget
+	if tailStart < headEnd {
+		return s
+	}
+	for tailStart < len(s) && (s[tailStart]&0xC0) == 0x80 {
+		tailStart++
+	}
+	omitted := tailStart - headEnd
+	return fmt.Sprintf("%s\n...[omitted %d bytes]...\n%s", s[:headEnd], omitted, s[tailStart:])
+}
+
 func (t *TaskStore) contextResult(c *taskstate.Call, r Response) (Response, error) {
-	// History and file readers already bound each page. Externalizing the page
-	// again can replace the requested source text with another object reference.
-	if c != nil && strings.HasPrefix(c.Tool, "builtin__") && isTaskTool(strings.TrimPrefix(c.Tool, "builtin__")) {
+	// Self-bounded workspace readers (read_file/list/find/grep) and task history
+	// tools bound their own page size; copying workspace files into objects/ adds
+	// redundant blobs and hides pagination fields.
+	if c != nil && strings.HasPrefix(c.Tool, "builtin__") && isSelfBoundedBuiltin(strings.TrimPrefix(c.Tool, "builtin__")) {
 		return r, nil
 	}
 	if e := t.registerResult(c, r); e != nil {
@@ -169,7 +202,14 @@ func (t *TaskStore) contextResult(c *taskstate.Call, r Response) (Response, erro
 	}
 	t.State.AddObject(o)
 	view := r
-	ref := map[string]any{"externalized": true, "object_id": o.ID, "bytes": len(b), "preview": toolspec.Preview(string(r.Result), 512), "task_id": t.State.ID, "read_with": "builtin__task_history_read"}
+	previewBudget := cfg.ToolResultBytes / 3
+	if previewBudget < 512 {
+		previewBudget = 512
+	}
+	if previewBudget > 4096 {
+		previewBudget = 4096
+	}
+	ref := map[string]any{"externalized": true, "object_id": o.ID, "bytes": len(b), "preview": headTailPreview(string(r.Result), previewBudget), "task_id": t.State.ID, "read_with": "builtin__task_history_read"}
 	if a, err := t.State.Memory.Register("task-object:"+o.ID, "完整工具结果，可使用builtin__task_history_read按object_id分页读取", r.CallID); err == nil {
 		ref["artifact_id"] = a.ID
 	} else {

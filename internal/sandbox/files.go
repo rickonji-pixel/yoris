@@ -4,18 +4,29 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	mcpclient "e.coding.net/xverse-git/rickon-self/yoris/internal/mcp"
 	toolspec "e.coding.net/xverse-git/rickon-self/yoris/internal/tool"
+)
+
+const (
+	readFileDefaultLines = 250
+	readFileMaxLines     = 500
+	readFileMaxBytes     = 16 * 1024
+	searchMaxBytes       = 12 * 1024
+	grepDefaultResults   = 50
+	grepMaxResults       = 200
 )
 
 func safeLocalPath(p string) bool {
@@ -29,20 +40,24 @@ func safeLocalPath(p string) bool {
 	}
 	return true
 }
-func runFile(ctx context.Context, in toolspec.Invocation, root *os.Root, rg string) (any, error) {
-	return runFilePolicy(ctx, in, root, rg, false)
+
+func runFile(ctx context.Context, in toolspec.Invocation, root *os.Root, rootPath, rg string) (any, error) {
+	return runFilePolicy(ctx, in, root, rootPath, rg, false)
 }
-func runFilePolicy(ctx context.Context, in toolspec.Invocation, root *os.Root, rg string, allowHidden bool) (any, error) {
+
+func runFilePolicy(ctx context.Context, in toolspec.Invocation, root *os.Root, rootPath, rg string, allowHidden bool) (any, error) {
 	validPath := safeLocalPath
 	if allowHidden {
 		validPath = fs.ValidPath
 	}
 
 	p, _ := in.Arguments["path"].(string)
+	if p == "" && in.Tool == "grep" {
+		p = "."
+	}
 	if !validPath(p) {
 		return nil, fmt.Errorf("path is outside allowed workspace or hidden/sensitive")
 	}
-	var err error
 
 	// Reject links in every component, including links staying inside the root.
 	current := ""
@@ -95,23 +110,41 @@ func runFilePolicy(ctx context.Context, in toolspec.Invocation, root *os.Root, r
 			lines = lines[:len(lines)-1]
 		}
 		start := toolspec.IntegerArg(in.Arguments, "start_line", 1)
-		max := toolspec.IntegerArg(in.Arguments, "max_lines", 2000)
+		maxLines := toolspec.IntegerArg(in.Arguments, "max_lines", readFileDefaultLines)
+		if maxLines > readFileMaxLines {
+			maxLines = readFileMaxLines
+		}
 		if start > len(lines)+1 {
 			return nil, fmt.Errorf("start_line exceeds file length")
 		}
 		var content strings.Builder
 		end := start - 1
-		for end < len(lines) && end < start-1+max {
-			if content.Len()+len(lines[end]) > 256*1024 {
+		truncatedLine := false
+		for end < len(lines) && end < start-1+maxLines {
+			if content.Len()+len(lines[end]) > readFileMaxBytes {
+				if end == start-1 {
+					content.WriteString(truncateUTF8(lines[end], readFileMaxBytes))
+					end++
+					truncatedLine = true
+				}
 				break
 			}
 			content.WriteString(lines[end])
 			end++
 		}
-		if end == start-1 && end < len(lines) {
-			return nil, fmt.Errorf("single line exceeds 256KiB")
+		limited := end < len(lines) || truncatedLine
+		out := map[string]any{
+			"path":        p,
+			"content":     content.String(),
+			"start_line":  start,
+			"end_line":    end,
+			"total_lines": len(lines),
+			"limited":     limited,
 		}
-		return map[string]any{"path": p, "content": content.String(), "start_line": start, "end_line": end, "total_lines": len(lines), "limited": end < len(lines)}, nil
+		if end < len(lines) {
+			out["next_start_line"] = end + 1
+		}
+		return out, nil
 	case "mkdir":
 		if err := root.Mkdir(p, 0755); err != nil {
 			return nil, err
@@ -202,23 +235,19 @@ func runFilePolicy(ctx context.Context, in toolspec.Invocation, root *os.Root, r
 			return nil, fmt.Errorf("write result uncertain: %w", e)
 		}
 		return map[string]any{"path": p, "bytes": len(s)}, nil
+	case "grep":
+		return runNativeGrep(ctx, in, rootPath, p, rg, allowHidden, validPath)
 	}
+
 	results := []any{}
-	skipped := 0
-	type segment struct {
-		path       string
-		start, end int
-	}
-	segments := []segment{}
-	var searchText strings.Builder
-	lineCount := 0
+	resultBytes := 0
 	scanned := 0
 	limited := false
 	query, _ := in.Arguments["query"].(string)
-	if (in.Tool == "find" || in.Tool == "grep") && query == "" {
+	if in.Tool == "find" && query == "" {
 		return nil, fmt.Errorf("query must not be empty")
 	}
-	err = fs.WalkDir(root.FS(), p, func(name string, d fs.DirEntry, e error) error {
+	err := fs.WalkDir(root.FS(), p, func(name string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
 		}
@@ -226,7 +255,7 @@ func runFilePolicy(ctx context.Context, in toolspec.Invocation, root *os.Root, r
 			return e
 		}
 		scanned++
-		if scanned > 5000 || len(results) >= 100 {
+		if scanned > 5000 || len(results) >= 100 || resultBytes >= searchMaxBytes {
 			limited = true
 			return fs.SkipAll
 		}
@@ -243,81 +272,225 @@ func runFilePolicy(ctx context.Context, in toolspec.Invocation, root *os.Root, r
 			return fs.SkipDir
 		}
 		if in.Tool == "list" {
-			results = append(results, map[string]any{"path": name, "directory": d.IsDir()})
+			item := map[string]any{"path": name, "directory": d.IsDir()}
+			resultBytes += len(name) + 32
+			results = append(results, item)
 			if d.IsDir() {
 				return fs.SkipDir
 			}
 			return nil
 		}
 		if in.Tool == "find" && strings.Contains(path.Base(name), query) {
-			results = append(results, map[string]any{"path": name, "directory": d.IsDir()})
-		}
-		if in.Tool == "grep" && !d.IsDir() {
-			s, e := read(name, 256*1024)
-			if e != nil {
-				skipped++
-				return nil
-			}
-			if s == "" {
-				return nil
-			}
-			if searchText.Len()+len(s)+1 > 16*1024*1024 {
-				limited = true
-				return fs.SkipAll
-			}
-			if !strings.HasSuffix(s, "\n") {
-				s += "\n"
-			}
-			n := strings.Count(s, "\n")
-			segments = append(segments, segment{name, lineCount + 1, lineCount + n})
-			lineCount += n
-			searchText.WriteString(s)
+			item := map[string]any{"path": name, "directory": d.IsDir()}
+			resultBytes += len(name) + 32
+			results = append(results, item)
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	if in.Tool == "grep" {
-		args := []string{"--no-config", "--color=never", "--line-number", "--max-count=100", "--max-columns=300", "--max-columns-preview"}
-		if regex, _ := in.Arguments["regex"].(bool); !regex {
-			args = append(args, "--fixed-strings")
+	return map[string]any{"results": results, "scanned": scanned, "limited": limited}, nil
+}
+
+func runNativeGrep(ctx context.Context, in toolspec.Invocation, rootPath, target, rg string, allowHidden bool, validPath func(string) bool) (any, error) {
+	query, _ := in.Arguments["query"].(string)
+	if query == "" {
+		return nil, fmt.Errorf("query must not be empty")
+	}
+	mode, _ := in.Arguments["output_mode"].(string)
+	if mode == "" {
+		mode = "content"
+	}
+	if mode != "content" && mode != "files_with_matches" && mode != "count" {
+		return nil, fmt.Errorf("unsupported output_mode %q", mode)
+	}
+	globPattern, _ := in.Arguments["glob"].(string)
+	if len(globPattern) > 256 || strings.ContainsRune(globPattern, 0) {
+		return nil, fmt.Errorf("invalid glob pattern")
+	}
+	maxResults := toolspec.IntegerArg(in.Arguments, "max_results", grepDefaultResults)
+	if maxResults > grepMaxResults {
+		maxResults = grepMaxResults
+	}
+	contextLines := toolspec.IntegerArg(in.Arguments, "context_lines", 0)
+	if contextLines > 5 {
+		contextLines = 5
+	}
+
+	args := []string{
+		"--no-config",
+		"--color=never",
+		"--no-follow",
+		"--max-filesize=256K",
+		"--max-columns=300",
+		"--max-columns-preview",
+	}
+	if allowHidden {
+		args = append(args, "--hidden")
+	} else {
+		args = append(args, "--glob=!**/*.pem", "--glob=!**/id_rsa", "--glob=!**/id_ed25519")
+	}
+	if target != ".git" && !strings.HasPrefix(target, ".git/") {
+		args = append(args, "--glob=!.git/**")
+	}
+	for _, skip := range []string{"node_modules", "vendor", "dist", "build", "__pycache__"} {
+		if target != skip && !strings.HasPrefix(target, skip+"/") {
+			args = append(args, "--glob=!**/"+skip+"/**")
 		}
-		args = append(args, "-e", query, "-")
-		cmd := exec.CommandContext(ctx, rg, args...)
-		cmd.Env = mcpclient.ProcessEnv()
-		cmd.Stdin = strings.NewReader(searchText.String())
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		output, e := cmd.Output()
-		if e != nil {
-			if exit, ok := e.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
-				return nil, fmt.Errorf("rg failed: %s (%w)", toolspec.Preview(stderr.String(), 500), e)
-			}
+	}
+	if globPattern != "" {
+		args = append(args, "--glob="+globPattern)
+	}
+	if regex, _ := in.Arguments["regex"].(bool); !regex {
+		args = append(args, "--fixed-strings")
+	}
+	if ignoreCase, _ := in.Arguments["ignore_case"].(bool); ignoreCase {
+		args = append(args, "--ignore-case")
+	}
+	switch mode {
+	case "files_with_matches":
+		args = append(args, "--files-with-matches")
+	case "count":
+		args = append(args, "--count", "--with-filename")
+	default:
+		args = append(args, "--json")
+		if contextLines > 0 {
+			args = append(args, fmt.Sprintf("--context=%d", contextLines))
 		}
-		scanner := bufio.NewScanner(bytes.NewReader(output))
-		scanner.Buffer(make([]byte, 4096), 64*1024)
-		for scanner.Scan() {
-			number, text, ok := strings.Cut(scanner.Text(), ":")
+	}
+	args = append(args, "-e", query, "--", filepath.FromSlash(target))
+
+	rgCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(rgCtx, rg, args...)
+	cmd.Dir = rootPath
+	cmd.Env = mcpclient.ProcessEnv()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+
+	normalizePath := func(raw string) (string, bool) {
+		rel := path.Clean(strings.TrimPrefix(filepath.ToSlash(raw), "./"))
+		if !validPath(rel) {
+			return "", false
+		}
+		return rel, true
+	}
+
+	results := []any{}
+	resultBytes := 0
+	limited := false
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 8*1024), 512*1024)
+
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		switch mode {
+		case "files_with_matches":
+			rel, ok := normalizePath(string(line))
 			if !ok {
 				continue
 			}
-			line, _ := strconv.Atoi(number)
-			for _, segment := range segments {
-				if line >= segment.start && line <= segment.end {
-					results = append(results, map[string]any{"path": segment.path, "line": line - segment.start + 1, "text": text})
-					break
-				}
+			if len(results) >= maxResults || resultBytes+len(rel)+4 > searchMaxBytes {
+				limited = true
+				cancel()
+				break
 			}
+			results = append(results, rel)
+			resultBytes += len(rel) + 4
+		case "count":
+			idx := bytes.LastIndexByte(line, ':')
+			if idx <= 0 {
+				continue
+			}
+			rel, ok := normalizePath(string(line[:idx]))
+			if !ok {
+				continue
+			}
+			cnt, e := strconv.Atoi(strings.TrimSpace(string(line[idx+1:])))
+			if e != nil {
+				continue
+			}
+			if len(results) >= maxResults || resultBytes+len(rel)+24 > searchMaxBytes {
+				limited = true
+				cancel()
+				break
+			}
+			results = append(results, map[string]any{"path": rel, "count": cnt})
+			resultBytes += len(rel) + 24
+		default:
+			var ev struct {
+				Type string `json:"type"`
+				Data struct {
+					Path       *struct{ Text string `json:"text"` } `json:"path"`
+					Lines      *struct{ Text string `json:"text"` } `json:"lines"`
+					LineNumber int                                   `json:"line_number"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(line, &ev) != nil || (ev.Type != "match" && ev.Type != "context") {
+				continue
+			}
+			if ev.Data.Path == nil || ev.Data.Lines == nil {
+				continue
+			}
+			rel, ok := normalizePath(ev.Data.Path.Text)
+			if !ok {
+				continue
+			}
+			text := strings.TrimRight(ev.Data.Lines.Text, "\r\n")
+			entryCost := len(rel) + len(text) + 48
+			if len(results) >= maxResults || resultBytes+entryCost > searchMaxBytes {
+				limited = true
+				cancel()
+				break
+			}
+			item := map[string]any{"path": rel, "line": ev.Data.LineNumber, "text": text}
+			if ev.Type == "context" {
+				item["context"] = true
+			}
+			results = append(results, item)
+			resultBytes += entryCost
 		}
-		if scanner.Err() != nil {
-			return nil, scanner.Err()
-		}
-		if len(results) >= 100 {
-			limited = true
+		if limited {
+			break
 		}
 	}
-	return map[string]any{"results": results, "scanned": scanned, "skipped": skipped, "limited": limited}, nil
+	scanErr := scanner.Err()
+	waitErr := cmd.Wait()
+	if !limited {
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if waitErr != nil {
+			if exit, ok := waitErr.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
+				return nil, fmt.Errorf("rg failed: %s (%w)", toolspec.Preview(stderr.String(), 500), waitErr)
+			}
+		}
+	}
+	return map[string]any{
+		"mode":    mode,
+		"results": results,
+		"count":   len(results),
+		"limited": limited,
+	}, nil
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func syncRootDirectory(root *os.Root, p string) error {

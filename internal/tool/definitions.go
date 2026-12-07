@@ -16,6 +16,9 @@ func IntegerArg(args map[string]any, key string, fallback int) int {
 	if n, ok := args[key].(float64); ok {
 		return int(n)
 	}
+	if n, ok := args[key].(int); ok {
+		return n
+	}
 	return fallback
 }
 func CommandDefinitions() map[string]Definition {

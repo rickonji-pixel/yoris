@@ -20,14 +20,19 @@ func FileDefinitions() map[string]Definition {
 			properties["query"] = map[string]string{"type": "string"}
 			required = append(required, "query")
 		case "grep":
-			properties["regex"] = map[string]string{"type": "boolean"}
-			description = "通过 rg 搜索 UTF-8 文本，默认字面匹配，regex=true 使用正则；忽略隐藏目录和常见依赖/构建目录，不读取 .gitignore，返回路径、行号和片段。" + description
-			properties["query"] = map[string]string{"type": "string"}
-			required = append(required, "query")
+			properties["query"] = map[string]string{"type": "string", "description": "搜索关键字或正则表达式"}
+			properties["regex"] = map[string]any{"type": "boolean", "description": "false 为字面匹配（默认），true 为正则"}
+			properties["ignore_case"] = map[string]any{"type": "boolean", "description": "是否忽略大小写（rg -i）"}
+			properties["glob"] = map[string]any{"type": "string", "description": "可选 rg --glob 文件过滤（如 *.go、!*_test.go）"}
+			properties["context_lines"] = map[string]any{"type": "integer", "minimum": 0, "maximum": 5, "description": "命中行前后附带上下文行数（0-5，仅 content 模式生效）"}
+			properties["output_mode"] = map[string]any{"type": "string", "enum": []string{"content", "files_with_matches", "count"}, "description": "输出模式：content（默认，返回命中行）、files_with_matches（仅返回文件路径，省 token）、count（每文件命中数）"}
+			properties["max_results"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "description": "最大返回条数（默认 50，上限 200）"}
+			description = "通过原生 rg 搜索 UTF-8 文本，支持字面/正则、忽略大小写、glob 过滤、上下文行及 files_with_matches/count 模式；不跟随符号链接，自动跳过常见构建/依赖目录，单次响应上限 12KiB。" + description
+			required = []string{"query"}
 		case "read_file":
 			properties["start_line"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 1000000}
-			properties["max_lines"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 2000}
-			description = "读取 UTF-8 文件，可用 start_line/max_lines 按行分页，大文件最多8MiB、每页最多256KiB，返回实际行范围与是否截断。" + description
+			properties["max_lines"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 500}
+			description = "读取 UTF-8 文件，默认返回 250 行（最多 500 行、单页最多 16KiB），大文件最多 8MiB，截断时返回 next_start_line 供按行分页。" + description
 		case "mkdir":
 			description = "创建单层目录，父目录必须存在，不覆盖。" + description
 			effect = EffectWrite

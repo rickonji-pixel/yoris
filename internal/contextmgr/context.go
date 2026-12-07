@@ -13,11 +13,15 @@ import (
 )
 
 type Config struct {
-	InputBudget     int     `json:"input_budget_tokens"`
-	Trigger         float64 `json:"trigger_ratio"`
-	Target          float64 `json:"target_ratio"`
-	SummaryTokens   int     `json:"summary_tokens"`
-	ToolResultBytes int     `json:"tool_result_bytes"`
+	InputBudget      int     `json:"input_budget_tokens"`
+	Trigger          float64 `json:"trigger_ratio"`
+	Target           float64 `json:"target_ratio"`
+	SummaryTokens    int     `json:"summary_tokens"`
+	ToolResultBytes  int     `json:"tool_result_bytes"`
+	PruneTarget      float64 `json:"prune_target_ratio,omitempty"`
+	PruneMinHeadroom float64 `json:"prune_min_headroom,omitempty"`
+	PruneKeepGroups  int     `json:"prune_keep_groups,omitempty"`
+	PruneMinBytes    int     `json:"prune_min_bytes,omitempty"`
 }
 
 func (c Config) Defaults() (Config, error) {
@@ -34,9 +38,30 @@ func (c Config) Defaults() (Config, error) {
 		c.SummaryTokens = 2048
 	}
 	if c.ToolResultBytes == 0 {
-		c.ToolResultBytes = 24 * 1024
+		c.ToolResultBytes = 12 * 1024
 	}
-	if c.InputBudget < 4096 || c.InputBudget > 4*1024*1024 || c.Target <= 0 || c.Target >= c.Trigger || c.Trigger >= 1 || c.SummaryTokens < 128 || c.SummaryTokens >= c.InputBudget/2 || c.ToolResultBytes < 1024 || c.ToolResultBytes > 1024*1024 {
+	if c.PruneTarget == 0 {
+		c.PruneTarget = 0.35
+		if c.PruneTarget < c.Target {
+			c.PruneTarget = c.Target
+		}
+		if c.PruneTarget >= c.Trigger {
+			c.PruneTarget = c.Target
+		}
+	}
+	if c.PruneMinHeadroom == 0 {
+		c.PruneMinHeadroom = 0.20
+		if gap := c.Trigger - c.PruneTarget; gap > 0 && c.PruneMinHeadroom > gap {
+			c.PruneMinHeadroom = gap
+		}
+	}
+	if c.PruneKeepGroups == 0 {
+		c.PruneKeepGroups = 6
+	}
+	if c.PruneMinBytes == 0 {
+		c.PruneMinBytes = 512
+	}
+	if c.InputBudget < 4096 || c.InputBudget > 4*1024*1024 || c.Target <= 0 || c.Target >= c.Trigger || c.Trigger >= 1 || c.SummaryTokens < 128 || c.SummaryTokens >= c.InputBudget/2 || c.ToolResultBytes < 1024 || c.ToolResultBytes > 1024*1024 || c.PruneTarget <= 0 || c.PruneTarget >= c.Trigger || c.PruneMinHeadroom <= 0 || c.PruneMinHeadroom >= c.Trigger || c.PruneKeepGroups < 1 || c.PruneMinBytes < 64 {
 		return c, fmt.Errorf("invalid context budget configuration")
 	}
 	return c, nil
@@ -137,7 +162,8 @@ func Prepare(s *taskstate.State, tools []any, c Config) (*Plan, error) {
 	if s.Context != nil {
 		scale = s.Context.EstimateScale
 	}
-	before := Estimate(s.Messages, tools, scale)
+	wire := ProjectMessages(s.Messages, s.MessageSeqs, s, c)
+	before := Estimate(wire, tools, scale)
 	if before < int(float64(c.InputBudget)*c.Trigger) {
 		return nil, nil
 	}
@@ -170,8 +196,10 @@ func Prepare(s *taskstate.State, tools []any, c Config) (*Plan, error) {
 	lastCut := len(groups) - 2
 	placeholder := strings.Repeat("s", c.SummaryTokens*3)
 	target := int(float64(c.InputBudget) * c.Target)
+	wireState := *s
+	wireState.Messages = wire
 	index := sort.Search(lastCut, func(i int) bool {
-		return Estimate(Build(s, placeholder, groups[i].End), tools, scale) <= target
+		return Estimate(Build(&wireState, placeholder, groups[i].End), tools, scale) <= target
 	})
 	p.Cut, p.RemovedSteps, p.Groups = groups[index].End, index+1, groups[:index+1]
 	return p, nil
@@ -192,6 +220,7 @@ const SummaryPrompt = `你是任务上下文压缩器，只整理已提供的历
 
 // Chunk by complete steps when the summarizer cannot accept the full removed prefix.
 func Summarize(ctx context.Context, s *taskstate.State, p *Plan, c Config, call SummarizeFunc) (string, error) {
+	source := ProjectMessages(s.Messages, s.MessageSeqs, s, c)
 	summary := p.PreviousSummary
 	for at, passes := 0, 0; at < len(p.Groups); passes++ {
 		if passes == 16 {
@@ -201,7 +230,7 @@ func Summarize(ctx context.Context, s *taskstate.State, p *Plan, c Config, call 
 			return "", err
 		}
 		requestThrough := func(end int) ([]taskstate.Message, error) {
-			raw, err := json.Marshal(s.Messages[p.Groups[at].Start:p.Groups[end-1].End])
+			raw, err := json.Marshal(source[p.Groups[at].Start:p.Groups[end-1].End])
 			if err != nil {
 				return nil, err
 			}
