@@ -34,7 +34,7 @@ function fixture() {
     replaceChildren(...nodes) { this.text = ''; this.children = nodes; }
   }
   const element = (tag, className, text) => new Node(tag, className, text);
-  const nodes = Object.fromEntries(['timeline', 'timeline-empty', 'activity', 'activity-text'].map(id => [id, element('div')]));
+  const nodes = Object.fromEntries(['timeline', 'timeline-empty', 'activity', 'activity-text', 'header-usage'].map(id => [id, element('div')]));
   const context = {
     element, $: id => nodes[id], URL, scopeQuery: () => 'project_id=demo',
     document: { createElement: tag => element(tag), createTextNode: text => element('#text', '', text) },
@@ -108,6 +108,14 @@ tool.render({type:'tool_start', step_id:2, tool:'reports__save', call_id:'c1', a
 assert.equal(tool.nodes.timeline.children.length, 3);
 assert.equal(tool.run.toolNodes.get('0:c1').status.textContent, '已拒绝');
 assert.ok(tool.run.toolNodes.get('2:c1').arguments.textContent.includes('b.md'));
+assert.ok(tool.run.toolNodes.get('2:c1').preview.textContent.includes('b.md'));
+
+// Layer 1 折叠与 token 遥测展示。
+tool.render({type:'model_usage', message:'input=12400 output=320; input estimate=12000'});
+assert.equal(tool.nodes['header-usage'].textContent, '12.4K tokens');
+tool.render({type:'context_pruned', message:'已程序性折叠较早 6 组工具输出'});
+assert.equal(tool.nodes['header-usage'].textContent, '12.4K tokens · 折叠 1');
+assert.ok(tool.nodes.timeline.children.at(-1).textContent.includes('已程序性折叠较早 6 组工具输出'));
 
 // 模型文本只能生成文本节点及允许的格式；原始 HTML 和危险链接不得执行。
 const target = live.element('div');

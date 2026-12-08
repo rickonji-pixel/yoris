@@ -22,7 +22,20 @@
     if (value === undefined) return '（未提供）';
     return JSON.stringify(value, null, 2);
   }
-  const fieldNames = {root:'资料或保存目录',path:'路径',query:'查找关键词',limit:'最多返回条数',kind:'查找类型',filename:'文件名',content:'正文',text:'文本',prefix:'文本前缀',config:'执行设置',workspace:'相对路径基准',plugin_id:'插件',version:'版本',bytes:'字节数',matches:'匹配结果',entries:'目录内容',name:'名称',type:'类型',line:'行号',truncated:'结果已截断',scanned_files:'已扫描文件数'};
+  const fieldNames = {
+    root: '资料或保存目录', path: '路径', query: '查找关键词', limit: '最多返回条数',
+    kind: '查找类型', filename: '文件名', content: '正文', text: '文本', prefix: '文本前缀',
+    config: '执行设置', workspace: '相对路径基准', plugin_id: '插件', version: '版本',
+    bytes: '字节数', matches: '匹配结果', entries: '目录内容', name: '名称', type: '类型',
+    line: '行号', truncated: '结果已截断', limited: '结果已截断', scanned_files: '已扫描文件数',
+    command: '命令', start_line: '起始行', end_line: '结束行', max_lines: '最多行数',
+    total_lines: '总行数', next_start_line: '下一页起始行', ignore_case: '忽略大小写',
+    glob: '文件过滤', output_mode: '输出模式', context_lines: '上下文行数',
+    max_results: '最大条数', old_text: '原文本', new_text: '新文本', exit_code: '退出码',
+    output: '输出', reason: '原因', scope: '作用域', ttl_seconds: '有效期（秒）',
+    filesystem: '目录权限', network: '网络目标', permission_id: '权限编号',
+    externalized: '已外置大结果', object_id: '对象编号', preview: '预览'
+  };
   function fieldName(key) { return Object.hasOwn(fieldNames,key) ? fieldNames[key] : key; }
   function readable(value) {
     if (WireJSON.isRaw(value)) return WireJSON.display(value);
@@ -32,8 +45,27 @@
     return value == null ? '（未提供）' : String(value);
   }
   function actionName(name) {
-    const taskActions = {builtin__task_memory_read: '查阅任务笔记', builtin__task_memory_update: '更新任务笔记', builtin__task_history_read: '查阅任务原文', builtin__history_search:'搜索项目历史', builtin__history_read:'读取历史原话'};
-    if (taskActions[name]) return taskActions[name];
+    const builtinActions = {
+      builtin__read_file: '读取文件',
+      builtin__write_file: '创建文件',
+      builtin__edit_file: '编辑文件',
+      builtin__mkdir: '创建目录',
+      builtin__list: '列出目录',
+      builtin__find: '查找文件',
+      builtin__grep: '搜索代码',
+      builtin__exec_command: '运行命令',
+      builtin__poll_command: '查看命令输出',
+      builtin__stop_command: '终止命令',
+      builtin__request_permissions: '申请执行权限',
+      builtin__current_time: '获取当前时间',
+      builtin__task_memory_read: '查阅任务笔记',
+      builtin__task_memory_update: '更新任务笔记',
+      builtin__task_history_read: '查阅任务原文',
+      builtin__history_search: '搜索项目历史',
+      builtin__history_read: '读取历史原话',
+      builtin__session_files: '查看会话文件'
+    };
+    if (builtinActions[name]) return builtinActions[name];
     for (const plugin of state.plugins) for (const tool of plugin.manifest.tools || []) {
       if (`${plugin.manifest.id}__${tool.name}` === name) return `${plugin.manifest.name} · ${(tool.description || tool.name).split('。')[0]}`;
     }
@@ -196,6 +228,7 @@
     const ready = Boolean(state.token);
     const occupied = busy();
     $('goal').disabled = !ready || occupied || !(state.bootstrap.model_ready || state.bootstrap.queued_workers);
+    $('goal').placeholder = active() ? '任务进行中，输入补充说明或中途引导…' : '描述你的任务…';
     $('ask').disabled = !ready || occupied || !(state.bootstrap.model_ready || state.bootstrap.queued_workers) || !$('goal').value.trim();
     $('ask').hidden = false;
     $('ask').setAttribute('aria-label', state.starting ? '正在提交任务' : '发送任务');
@@ -280,6 +313,8 @@
     $('run-id').textContent = '尚未开始任务';
     $('run-status').textContent = '就绪';
     $('run-status').className = 'badge';
+    if ($('header-usage')) { $('header-usage').textContent = ''; $('header-usage').hidden = true; }
+    if ($('jump-bottom')) $('jump-bottom').hidden = true;
     message('global-error', '');
     persistRun();
     renderTasks();
@@ -341,9 +376,51 @@
   }
 
   function renderEvent(event, run) {
+    function formatTokens(n) {
+      if (!n || n <= 0) return '';
+      return n >= 1000 ? `${(n / 1000).toFixed(1)}K tokens` : `${n} tokens`;
+    }
+    function updateUsageBadge() {
+      const badge = $('header-usage');
+      if (!badge) return;
+      const parts = [];
+      if (run.lastInputTokens > 0) parts.push(formatTokens(run.lastInputTokens));
+      if (run.pruneCount > 0) parts.push(`折叠 ${run.pruneCount}`);
+      if (run.compactCount > 0) parts.push(`摘要 ${run.compactCount}`);
+      badge.textContent = parts.join(' · ');
+      badge.hidden = parts.length === 0;
+    }
+    function toolArgSummary(args) {
+      if (!args || typeof args !== 'object') return '';
+      const pick = args.command || args.path || args.filename || args.query || args.reason || args.object_id;
+      if (pick === undefined || pick === null || pick === '') return '';
+      const text = String(pick).replace(/\s+/g, ' ').trim();
+      const suffix = args.path && args.query ? ` · ${String(args.query).slice(0, 32)}` : '';
+      const full = text + suffix;
+      return full.length > 68 ? full.slice(0, 65) + '…' : full;
+    }
+    if (event.type === 'context_pruned') {
+      run.pruneCount = (run.pruneCount || 0) + 1;
+      updateUsageBadge();
+      const item = element('li', 'event event-system');
+      item.append(element('span', 'system-pill', `⚡ ${event.message || '已程序性折叠较早工具输出'}`));
+      $('timeline').append(item);
+      $('timeline-empty').hidden = true;
+      $('activity').hidden = false;
+      $('activity-text').textContent = '上下文已折叠，继续执行…';
+      return;
+    }
     if (event.type === 'context_compacting' || event.type === 'context_compacted') {
       $('activity').hidden = false;
       $('activity-text').textContent = event.type === 'context_compacting' ? '正在整理任务上下文…' : '上下文已整理，继续执行…';
+      if (event.type === 'context_compacted') {
+        run.compactCount = (run.compactCount || 0) + 1;
+        updateUsageBadge();
+        const item = element('li', 'event event-system');
+        item.append(element('span', 'system-pill', `✦ ${event.message || '会话上下文已摘要压缩'}`));
+        $('timeline').append(item);
+        $('timeline-empty').hidden = true;
+      }
       return;
     }
     if (event.type === 'worker_resumed') {
@@ -356,7 +433,14 @@
       }
       return;
     }
-    if (event.type === 'model_usage') return;
+    if (event.type === 'model_usage') {
+      const m = /input=(\d+)/.exec(event.message || '');
+      if (m) {
+        run.lastInputTokens = Number(m[1]);
+        updateUsageBadge();
+      }
+      return;
+    }
     if (event.type === 'model_request') {
       run.modelRequests++;
       $('activity').hidden = false; $('activity-text').textContent = '正在思考…';
@@ -395,13 +479,16 @@
         const item = element('li', 'event event-tool');
         const card = element('details', 'tool-card'); const summary = element('summary');
         const title = element('span', 'tool-name', actionName(event.tool));
+        const preview = element('span', 'tool-preview', '');
         const status = element('span', 'tool-state', '执行中'); const body = element('div', 'tool-body');
-        summary.append(title, status); card.append(summary, body); item.append(card); $('timeline').append(item);
-        node = { card, status, body }; run.toolNodes.set(id, node); run.eventCount++;
+        summary.append(title, preview, status); card.append(summary, body); item.append(card); $('timeline').append(item);
+        node = { card, preview, status, body }; run.toolNodes.set(id, node); run.eventCount++;
       }
       if (event.arguments !== undefined) {
         if (!node.arguments) { node.arguments = element('pre'); node.body.append(element('h4', '', '操作内容'), node.arguments); }
         node.arguments.textContent = readable(event.arguments);
+        const hint = toolArgSummary(event.arguments);
+        if (hint && node.preview) node.preview.textContent = hint;
       }
       if (event.type === 'approval_required') node.status.textContent = '等待确认';
       else if (event.type === 'approved') node.status.textContent = '已批准 · 执行中';
@@ -886,6 +973,30 @@
   });
   for (const id of ['open-settings', 'header-settings', 'composer-settings']) $(id).addEventListener('click', openSettings);
   $('close-settings').addEventListener('click', () => $('settings-dialog').close());
+  function applyTheme(theme) {
+    if (theme === 'dark') document.documentElement.dataset.theme = 'dark';
+    else delete document.documentElement.dataset.theme;
+    try { localStorage.setItem('yoris.theme', theme); } catch (_) {}
+  }
+  try {
+    const savedTheme = localStorage.getItem('yoris.theme');
+    if (savedTheme === 'dark' || savedTheme === 'light') applyTheme(savedTheme);
+  } catch (_) {}
+  if ($('theme-toggle')) {
+    $('theme-toggle').addEventListener('click', () => {
+      applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+    });
+  }
+  if ($('chat-scroll') && $('jump-bottom')) {
+    $('chat-scroll').addEventListener('scroll', () => {
+      const s = $('chat-scroll');
+      const gap = s.scrollHeight - s.scrollTop - s.clientHeight;
+      $('jump-bottom').hidden = gap < 180 || $('conversation').hidden;
+    });
+    $('jump-bottom').addEventListener('click', () => {
+      $('chat-scroll').scrollTo({ top: $('chat-scroll').scrollHeight, behavior: 'smooth' });
+    });
+  }
   $('open-sidebar').addEventListener('click', () => { $('sidebar').classList.add('open'); $('sidebar-backdrop').hidden = false; });
   $('close-sidebar').addEventListener('click', closeSidebar);
   $('sidebar-backdrop').addEventListener('click', closeSidebar);
@@ -998,7 +1109,17 @@
       state.bootstrap = bootstrap;
       state.token = bootstrap.token;
       $('model').textContent = bootstrap.model || '未配置';
+      if ($('header-model')) {
+        $('header-model').textContent = bootstrap.model || '';
+        $('header-model').hidden = !bootstrap.model;
+      }
       $('workspace').textContent = bootstrap.workspace || '未提供';
+      if ($('workspace-short') && bootstrap.workspace) {
+        const base = bootstrap.workspace.replace(/\/+$/, '').split('/').pop() || bootstrap.workspace;
+        $('workspace-short').textContent = base;
+        $('workspace-short').title = bootstrap.workspace;
+        if ($('workspace-avatar')) $('workspace-avatar').textContent = base.slice(0, 1).toUpperCase();
+      }
       $('budget').textContent = `最多 ${bootstrap.max_turns} 次分析、${bootstrap.max_calls} 次操作，${bootstrap.timeout}`;
       $('connection').textContent = '已连接本地服务';
       $('connection').className = 'connection active';

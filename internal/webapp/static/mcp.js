@@ -1,5 +1,6 @@
 (() => {
   'use strict';
+  try { if (localStorage.getItem('yoris.theme') === 'dark') document.documentElement.dataset.theme = 'dark'; } catch (_) {}
   const $ = id => document.getElementById(id);
   const state = {token:'', rows:[], probes:new Map(), revision:0, preview:null, uploading:false, installing:false};
   const el = (tag,cls,text) => {const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
