@@ -12,7 +12,8 @@ unset GOROOT
 # Rename within this workspace instead of truncating a user's running binary.
 cp .work/harness .work/yoris-release
 mv -f .work/yoris-release outputs/yoris
-# Existing launchers and packages use outputs/harness.
-ln -f outputs/yoris .work/harness-compat || cp outputs/yoris .work/harness-compat
+# Existing launchers and packages use outputs/harness; copy rather than hardlink
+# so sandbox workspace mount checks never reject nlink > 1 inside this repo.
+cp outputs/yoris .work/harness-compat
 mv -f .work/harness-compat outputs/harness
 printf 'Built: %s/outputs/yoris\n' "$ROOT"

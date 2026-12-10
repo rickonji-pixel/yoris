@@ -60,7 +60,7 @@ c.commit()
   await page.waitForFunction(() => document.querySelector('#run-status').textContent === '已完成');
   assert.equal(fs.existsSync(path.join(work, 'outputs/reports/a.md')), false);
   assert.equal(fs.readFileSync(path.join(work, 'outputs/reports/b.md'), 'utf8'), 'b.md');
-  await page.getByText('已保存的任务', {exact:true}).click();
+  await page.locator('#tasks-drawer > summary').click();
   await page.locator('#refresh-saved').click();
   const saved = page.locator('[data-task-id="saved-task"]');
   await saved.waitFor();

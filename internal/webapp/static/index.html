@@ -28,35 +28,38 @@
       <span>新会话</span>
     </button>
 
-    <div class="scope-picker">
-      <div class="scope-group">
-        <label for="project-picker">项目</label>
-        <div class="scope-row">
-          <select id="project-picker" disabled></select>
-          <button id="add-project" class="scope-add-btn" type="button" aria-label="新建项目" title="新建项目" disabled>＋</button>
-        </div>
-      </div>
-      <div class="scope-group">
-        <label for="session-picker">会话</label>
-        <select id="session-picker" disabled><option value="">新会话</option></select>
-      </div>
-    </div>
-
     <div class="sidebar-scroll">
-      <div class="history-label">最近任务</div>
-      <nav id="task-list" class="task-list" aria-label="最近任务"></nav>
-      <p id="history-empty" class="history-empty">开始一个任务，<br>这里会记录它的执行进展。</p>
-      <p id="history-error" class="small muted sidebar-error" role="status" hidden></p>
+      <div class="sidebar-section">
+        <div class="section-bar">
+          <span class="history-label">项目</span>
+          <button id="add-project" class="section-add-btn" type="button" aria-label="新建项目" title="新建项目" disabled>＋</button>
+        </div>
+        <nav id="project-list" class="nav-list" aria-label="项目列表"></nav>
+      </div>
 
-      <details class="saved-drawer">
+      <div class="sidebar-section">
+        <div class="section-bar">
+          <span class="history-label">会话</span>
+          <span id="session-count" class="count">0</span>
+        </div>
+        <nav id="session-list" class="nav-list" aria-label="会话列表"></nav>
+        <p id="session-empty" class="history-empty">当前项目还没有会话，<br>在右侧开始第一轮对话。</p>
+      </div>
+
+      <details id="tasks-drawer" class="saved-drawer">
         <summary>
-          <span>已保存的任务</span>
+          <span>后台与已保存任务</span>
+          <span id="active-task-count" class="count"></span>
         </summary>
         <div class="saved-toolbar">
           <button id="refresh-saved" class="button small-button ghost" type="button">刷新</button>
         </div>
+        <nav id="task-list" class="task-list" aria-label="最近任务"></nav>
+        <p id="history-empty" class="history-empty" hidden>暂无后台任务。</p>
         <div id="saved-tasks" class="saved-tasks-list"></div>
       </details>
+
+      <p id="history-error" class="small muted sidebar-error" role="status" hidden></p>
     </div>
 
     <div class="sidebar-bottom">
@@ -187,10 +190,22 @@
         <label for="goal" class="sr-only">描述你的任务</label>
         <textarea id="goal" name="goal" rows="2" required placeholder="描述你的任务…" disabled></textarea>
         <div class="composer-bottom">
-          <button id="composer-settings" class="composer-tools" type="button">
-            <span aria-hidden="true">⊕</span>
-            <span>可用能力</span>
-          </button>
+          <div class="composer-left-tools">
+            <div id="composer-project-wrap" class="composer-project-pill" title="新会话绑定的项目">
+              <span class="pill-icon" aria-hidden="true">◫</span>
+              <label for="project-picker" class="sr-only">绑定项目</label>
+              <select id="project-picker" class="composer-project-select" disabled></select>
+              <span id="session-project-label" class="session-project-label" hidden></span>
+            </div>
+            <button id="composer-add-project" class="composer-tools" type="button" title="创建新项目并绑定到此会话" disabled>
+              <span aria-hidden="true">＋</span>
+              <span>新建项目</span>
+            </button>
+            <button id="composer-settings" class="composer-tools" type="button">
+              <span aria-hidden="true">⊕</span>
+              <span>可用能力</span>
+            </button>
+          </div>
           <div class="composer-actions">
             <span class="key-hint">Enter 发送 · Shift + Enter 换行</span>
             <button id="ask" class="send-button" type="submit" aria-label="发送任务" disabled>↑</button>

@@ -334,61 +334,102 @@ summary {
   border-color: var(--accent);
 }
 
-.scope-picker {
-  display: grid;
-  gap: 8px;
-  padding: 10px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-}
-
-.scope-group {
-  display: grid;
-  gap: 4px;
-}
-
-.scope-picker label {
-  font-size: 11px;
-  font-weight: 550;
-  color: var(--muted);
-}
-
-.scope-row {
+.sidebar-section {
   display: flex;
-  gap: 6px;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 10px;
 }
 
-.scope-picker select {
-  padding: 6px 8px;
-  font-size: 12px;
-  border-radius: 7px;
-  background: var(--surface-subtle);
-  border-color: transparent;
+.section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px 4px;
 }
 
-.scope-picker select:hover:not(:disabled) {
-  border-color: var(--line-strong);
+.section-bar .history-label {
+  padding: 0;
 }
 
-.scope-add-btn {
-  flex-shrink: 0;
-  width: 30px;
-  height: 30px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  background: var(--surface-subtle);
-  color: var(--ink-secondary);
+.section-add-btn {
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
   display: grid;
   place-items: center;
   font-size: 15px;
   line-height: 1;
 }
 
-.scope-add-btn:hover:not(:disabled) {
-  background: var(--accent-soft);
-  border-color: var(--accent);
+.section-add-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
   color: var(--accent-ink);
+}
+
+.nav-list {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+}
+
+.nav-item {
+  background: transparent;
+  border: 1px solid transparent;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  text-align: left;
+  width: 100%;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--ink-secondary);
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.nav-item:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.nav-item.selected {
+  background: var(--surface-active);
+  color: var(--ink);
+  font-weight: 550;
+}
+
+.nav-item .item-icon {
+  font-size: 13px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.nav-item.selected .item-icon {
+  color: var(--accent-ink);
+}
+
+.nav-item .item-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.session-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--line-strong);
+  flex-shrink: 0;
+}
+
+.nav-item.selected .session-dot {
+  background: var(--accent);
 }
 
 .sidebar-scroll {
@@ -1346,6 +1387,63 @@ summary {
   justify-content: space-between;
   gap: 10px;
   padding-top: 4px;
+  flex-wrap: wrap;
+}
+
+.composer-left-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.composer-project-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  max-width: 210px;
+}
+
+.composer-project-pill:hover:not(.locked) {
+  border-color: var(--accent);
+}
+
+.composer-project-pill.locked {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent-ink);
+}
+
+.pill-icon {
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.composer-project-select {
+  border: 0;
+  background: transparent;
+  padding: 0 2px 0 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: inherit;
+  width: auto;
+  max-width: 155px;
+  cursor: pointer;
+}
+
+.session-project-label {
+  font-size: 12px;
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .composer-tools {

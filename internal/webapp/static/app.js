@@ -5,6 +5,7 @@
   const SESSION_KEY = 'harness03.run';
   const state = {
     token: '', bootstrap: null, plugins: [], run: null,
+    projects: [], sessions: [],
     project: 'default', session: '', scopeVersion: 0, savedRequest: 0, saved: [], savedCursor: '',
     starting: false, cancelling: false, timer: null, polling: false,
     pollStopped: false, approvalDecision: null, preview: null,
@@ -136,20 +137,67 @@
     select.replaceChildren(...options);
     select.value = selected;
   }
+  function currentProjectTitle() {
+    const found = state.projects.find(p => p.id === state.project);
+    return (found && (found.title || found.id)) || '默认项目';
+  }
+  function renderProjects() {
+    const list = $('project-list');
+    if (!list) return;
+    list.replaceChildren();
+    for (const p of state.projects) {
+      const btn = element('button', `nav-item project-item${p.id === state.project ? ' selected' : ''}`);
+      btn.type = 'button';
+      btn.dataset.projectId = p.id;
+      btn.title = p.title || p.id;
+      btn.append(element('span', 'item-icon', '◫'), element('span', 'item-title', p.title || p.id));
+      btn.addEventListener('click', () => {
+        if (busy()) return;
+        if (p.id !== state.project || state.session) selectScope(p.id);
+        closeSidebar();
+      });
+      list.append(btn);
+    }
+  }
+  function renderSessions() {
+    const list = $('session-list');
+    if (!list) return;
+    list.replaceChildren();
+    if ($('session-count')) $('session-count').textContent = String(state.sessions.length);
+    if ($('session-empty')) $('session-empty').hidden = state.sessions.length > 0;
+    for (const s of state.sessions) {
+      const btn = element('button', `nav-item session-item${s.id === state.session ? ' selected' : ''}`);
+      btn.type = 'button';
+      btn.dataset.sessionId = s.id;
+      btn.title = s.title || s.id;
+      const liveTask = state.tasks.find(t => t.session_id === s.id && ['running', 'waiting_approval'].includes(t.status));
+      const dot = element('span', liveTask ? `task-state ${liveTask.status}` : 'session-dot');
+      btn.append(dot, element('span', 'item-title', s.title || s.id));
+      btn.addEventListener('click', () => {
+        if (busy()) return;
+        if (s.id !== state.session) selectScope(state.project, s.id);
+        closeSidebar();
+      });
+      list.append(btn);
+    }
+  }
   async function selectScope(project, session = '', rememberedRun = '') {
     const generation = ++state.scopeVersion;
-    state.project = project; state.session = session; state.tasks = []; state.saved = []; state.savedCursor = ''; state.activeID = '';
+    state.project = project; state.session = session; state.sessions = []; state.tasks = []; state.saved = []; state.savedCursor = ''; state.activeID = '';
     state.taskRequest++; state.savedRequest++;
     clearTask(); renderTranscript(); $('saved-tasks').replaceChildren();
-    $('goal').value = ''; $('session-picker').replaceChildren(new Option('新会话',''));
+    $('goal').value = '';
+    if ($('project-picker')) $('project-picker').value = project;
+    renderProjects(); renderSessions(); syncControls();
     storageSet('harness03.project', project); storageSet('harness03.session', session);
     try {
       const list = await api('/api/sessions?project_id='+encodeURIComponent(project));
       if (generation !== state.scopeVersion) return;
-      if (session && !list.some(s => s.id === session)) {
+      state.sessions = Array.isArray(list) ? list : [];
+      if (session && !state.sessions.some(s => s.id === session)) {
         state.session = ''; storageSet('harness03.session','');
       }
-      fillSelect($('session-picker'), list, state.session, '新会话');
+      renderSessions(); syncControls();
       await Promise.all([refreshTasks(),refreshSaved()]);
       if (generation !== state.scopeVersion || state.starting || state.run) return;
       const selected = state.tasks.find(t => t.id === rememberedRun && t.session_id === state.session)
@@ -159,8 +207,10 @@
   }
   async function loadProjects(preferred) {
     const projects = await api('/api/projects');
-    const project = projects.some(p => p.id === preferred) ? preferred : 'default';
-    fillSelect($('project-picker'), projects, project);
+    state.projects = Array.isArray(projects) ? projects : [];
+    const project = state.projects.some(p => p.id === preferred) ? preferred : 'default';
+    fillSelect($('project-picker'), state.projects, project);
+    renderProjects();
     return project;
   }
   function showSteering(box, taskID, page) {
@@ -233,7 +283,25 @@
     $('ask').hidden = false;
     $('ask').setAttribute('aria-label', state.starting ? '正在提交任务' : '发送任务');
     $('new-task').disabled = !ready || occupied;
-    for (const id of ['project-picker','session-picker','add-project']) $(id).disabled = !ready || occupied;
+    const isNewSession = !state.session;
+    if ($('project-picker')) {
+      $('project-picker').hidden = !isNewSession;
+      $('project-picker').disabled = !ready || occupied || !isNewSession;
+      if (state.project) $('project-picker').value = state.project;
+    }
+    if ($('session-project-label')) {
+      $('session-project-label').hidden = isNewSession;
+      $('session-project-label').textContent = currentProjectTitle();
+    }
+    if ($('composer-project-wrap')) {
+      $('composer-project-wrap').classList.toggle('locked', !isNewSession);
+      $('composer-project-wrap').title = isNewSession ? '选择新会话要绑定的项目' : '当前会话已绑定此项目；点击“新会话”可切换或新建项目';
+    }
+    if ($('composer-add-project')) {
+      $('composer-add-project').hidden = !isNewSession;
+      $('composer-add-project').disabled = !ready || occupied || !isNewSession;
+    }
+    if ($('add-project')) $('add-project').disabled = !ready || occupied;
     $('cancel').hidden = !active();
     $('cancel').disabled = !active() || state.cancelling;
     $('cancel').setAttribute('aria-label', state.cancelling ? '正在停止任务' : '停止任务');
@@ -256,6 +324,11 @@
   function renderTasks() {
     $('task-list').replaceChildren();
     $('history-empty').hidden = state.tasks.length > 0;
+    const liveCount = state.tasks.filter(t => ['running', 'waiting_approval'].includes(t.status)).length;
+    if ($('active-task-count')) $('active-task-count').textContent = liveCount > 0 ? `${liveCount} 进行中` : (state.tasks.length ? String(state.tasks.length) : '');
+    if ($('tasks-drawer') && state.tasks.some(t => t.status === 'waiting_approval' || (!t.session_id && t.status === 'running'))) {
+      $('tasks-drawer').open = true;
+    }
     for (const task of state.tasks) {
       const button = element('button', `task-link${state.run && state.run.id === task.id ? ' selected' : ''}`);
       button.type = 'button'; button.dataset.id = task.id;
@@ -275,6 +348,7 @@
       });
       $('task-list').append(button);
     }
+    renderSessions();
     syncControls();
   }
   async function refreshTasks() {
@@ -943,11 +1017,15 @@
     if (busy()) return;
     selectScope(state.project); $('goal').rows = 2; $('goal').focus(); closeSidebar();
   });
-  $('project-picker').addEventListener('change',event => selectScope(event.target.value));
-  $('session-picker').addEventListener('change',event => selectScope(state.project,event.target.value));
-  $('add-project').addEventListener('click',() => {
-    $('project-title').value = ''; message('project-error',''); $('project-dialog').showModal(); $('project-title').focus();
-  });
+  $('project-picker').addEventListener('change', event => selectScope(event.target.value));
+  function openNewProjectDialog() {
+    $('project-title').value = '';
+    message('project-error', '');
+    $('project-dialog').showModal();
+    $('project-title').focus();
+  }
+  $('add-project').addEventListener('click', openNewProjectDialog);
+  if ($('composer-add-project')) $('composer-add-project').addEventListener('click', openNewProjectDialog);
   $('dismiss-project').addEventListener('click',() => $('project-dialog').close());
   $('project-form').addEventListener('submit', async event => {
     event.preventDefault();

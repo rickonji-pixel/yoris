@@ -9,6 +9,7 @@ case "${1:-status}" in
   restart)
     if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
       launchctl bootout "$DOMAIN/$LABEL"
+      sleep 1
     fi
     launchctl bootstrap "$DOMAIN" "$PLIST"
     ;;
