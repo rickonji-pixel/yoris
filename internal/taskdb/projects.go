@@ -16,7 +16,7 @@ import (
 )
 
 const DefaultProjectID = "default"
-const defaultProjectTitle = "默认项目"
+const defaultProjectTitle = "无项目"
 
 var ErrConflict = errors.New("identifier is already used for different data")
 var ErrSessionBusy = errors.New("session already has an unfinished task")

@@ -137,20 +137,25 @@
     select.replaceChildren(...options);
     select.value = selected;
   }
+  function projectLabel(p) {
+    if (!p || p.id === 'default') return '无项目';
+    return p.title || p.id;
+  }
   function currentProjectTitle() {
     const found = state.projects.find(p => p.id === state.project);
-    return (found && (found.title || found.id)) || '默认项目';
+    return projectLabel(found);
   }
   function renderProjects() {
     const list = $('project-list');
     if (!list) return;
     list.replaceChildren();
     for (const p of state.projects) {
+      const label = projectLabel(p);
       const btn = element('button', `nav-item project-item${p.id === state.project ? ' selected' : ''}`);
       btn.type = 'button';
       btn.dataset.projectId = p.id;
-      btn.title = p.title || p.id;
-      btn.append(element('span', 'item-icon', '◫'), element('span', 'item-title', p.title || p.id));
+      btn.title = label;
+      btn.append(element('span', 'item-icon', p.id === 'default' ? '○' : '◫'), element('span', 'item-title', label));
       btn.addEventListener('click', () => {
         if (busy()) return;
         if (p.id !== state.project || state.session) selectScope(p.id);
@@ -209,7 +214,7 @@
     const projects = await api('/api/projects');
     state.projects = Array.isArray(projects) ? projects : [];
     const project = state.projects.some(p => p.id === preferred) ? preferred : 'default';
-    fillSelect($('project-picker'), state.projects, project);
+    fillSelect($('project-picker'), state.projects.map(p => ({ id: p.id, title: projectLabel(p) })), project);
     renderProjects();
     return project;
   }
