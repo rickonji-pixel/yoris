@@ -101,6 +101,10 @@ type ModelUsage struct {
 }
 
 func (c *ModelClient) completeStream(ctx context.Context, messages []Message, tools []any, onText func(string), onUsage func(ModelUsage), maxOutput int) (Message, error) {
+	return c.completeStreamWithToolChoice(ctx, messages, tools, "auto", onText, onUsage, maxOutput)
+}
+
+func (c *ModelClient) completeStreamWithToolChoice(ctx context.Context, messages []Message, tools []any, toolChoice string, onText func(string), onUsage func(ModelUsage), maxOutput int) (Message, error) {
 	if c.Key == "" {
 		return Message{}, fmt.Errorf("HARNESS_MODEL_API_KEY is missing; load the local model configuration")
 	}
@@ -118,11 +122,14 @@ func (c *ModelClient) completeStream(ctx context.Context, messages []Message, to
 	if endpoint, err := url.Parse(base); err == nil && endpoint.Hostname() == "openrouter.ai" {
 		body["reasoning"] = map[string]bool{"enabled": true}
 	}
-	// tool_choice=auto 让模型自行决定是否调用；parallel_tool_calls=false 只是请求模型
-	// 一轮尽量只发一个调用。宿主仍会顺序执行返回的所有 tool_calls，不会并行执行。
+	// tool_choice=auto 让模型自行决定是否调用；tool_choice=none 用于 Fork 前缀缓存摘要，
+	// 复用完整 tools 定义命中前缀缓存同时禁止调用工具。
 	if len(tools) > 0 {
 		body["tools"] = tools
-		body["tool_choice"] = "auto"
+		if toolChoice == "" {
+			toolChoice = "auto"
+		}
+		body["tool_choice"] = toolChoice
 		body["parallel_tool_calls"] = false
 	}
 

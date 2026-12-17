@@ -151,27 +151,7 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 		selected[i] = contextmgr.Group{Start: g.Start + start, End: g.End + start}
 	}
 	plan := contextmgr.Plan{PreviousSummary: c.SessionSummary, Groups: selected}
-	summary, err := contextmgr.Summarize(ctx, s, &plan, cfg, func(ctx context.Context, request []Message) (string, error) {
-		if s.ModelCalls+1 >= limit {
-			return "", budgetError("MODEL_BUDGET: insufficient budget for summary and next request")
-		}
-		if err := d.CheckControl(); err != nil {
-			return "", err
-		}
-		s.ModelCalls++
-		c.SummaryCalls++
-		if err := d.Save(); err != nil {
-			return "", err
-		}
-		m, err := a.Client.completeStream(ctx, request, nil, nil, a.usageObserver(d, request, nil), 4096)
-		if err != nil {
-			return "", err
-		}
-		if m.Content == nil || len(m.ToolCalls) != 0 {
-			return "", fmt.Errorf("invalid summary response")
-		}
-		return *m.Content, nil
-	})
+	summary, forked, err := a.runLayer2Summary(ctx, d, &plan, tools, cfg, limit)
 	if err != nil {
 		return err
 	}
@@ -216,7 +196,11 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 	if err := d.Save(); err != nil {
 		return err
 	}
-	a.Runner.event(Event{Type: "context_compacted", Message: fmt.Sprintf("会话摘要已覆盖至 %d，估算输入 %d → %d tokens", seq, before, count)})
+	mode := "独立分块"
+	if forked {
+		mode = "Fork 缓存复用"
+	}
+	a.Runner.event(Event{Type: "context_compacted", Message: fmt.Sprintf("会话摘要已覆盖至 %d（%s），估算输入 %d → %d tokens", seq, mode, before, count)})
 	return nil
 }
 

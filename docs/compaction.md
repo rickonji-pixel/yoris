@@ -2,7 +2,7 @@
 
 本文描述 `yoris` 的分层上下文压缩方案，在**不破坏 v6 只追加日志（`active.jsonl` / `sealed_*.jsonl`）与 KV-Cache 前缀稳定性**的前提下，把长程任务的上下文成本与精度损耗降到最低。
 
-> **当前实现状态**：**Layer 0（源头限流与工具改造）**、**Layer 1（单一触发线 + 保护最近 6 轮 + 余量门禁程序性可逆折叠）**与 **EMA 估算校准**均已实现并验收；**Layer 2（Fork 缓存结构化摘要）**与 **Layer 3（超限响应式兜底）**为后续升级项。
+> **当前实现状态**：**Layer 0（源头限流与工具改造）**、**Layer 1（单一触发线 + 保护最近 6 轮 + 余量门禁程序性可逆折叠）**、**Layer 2（6 段锚定结构化摘要 + Fork 前缀缓存复用 + 独立分块自动回退）**以及 **双向 EMA 估算校准（`[0.35, 64.0]`）**均已实现并验收；**Layer 3（上游超限响应式兜底）**与显式 provider cache breakpoint 为后续升级项。
 
 ## 1. 设计原则
 
@@ -56,13 +56,31 @@
 - **保留失败尾巴**：失败的 `exec_command`/`poll_command`（`!ok` 或非零退出码）保留命令摘要、退出码及**末尾 15 行（上限 1 KiB）错误输出**。
 - **通用折叠**：其它 MCP/已外置回执保留工具名、成功标记、`object_id`（或 256 字节预览）、字节数与 `seq`。
 
-### 3.4 估算倍率防膨胀修复（EMA）
+### 3.4 估算倍率双向校准（EMA，`[0.35, 64.0]`）
 
-`usageObserver`（[internal/harness/compaction.go](../internal/harness/compaction.go)）不再使用永久单调递增的 `math.Max`，改为非对称平滑更新：
-- 实际 `PromptTokens` 高于当前倍率时快速上调（`0.4*old + 0.6*observed`），防爆窗；
-- 恢复正常轮次后平滑回落（`0.7*old + 0.3*observed`），避免单次异常轮把倍率永久锁死导致过早压缩。
+`usageObserver`（[internal/harness/compaction.go](../internal/harness/compaction.go)）用上游真实返回的 `usage.prompt_tokens` 校准本地字符启发式估算，倍率范围放开至 **`[0.35, 64.0]`**（修复此前下限锁死 `1.0` 导致中文场景虚高 1.5～2 倍、提前压缩的问题）：
+- 首轮拿到真实 `PromptTokens` 时立即校准到实际模型词表比例（例如中文场景直接降至 ~0.55）；
+- 后续轮次采用非对称 EMA：实测偏大时快速上调（`0.4*old + 0.6*observed`）防爆窗，恢复正常后平滑回落（`0.7*old + 0.3*observed`）。
 
-## 4. Layer 2 & Layer 3（后续升级计划）
+## 4. Layer 2：结构化锚定摘要 + Fork 前缀缓存复用（已实现）
 
-- **Layer 2（大模型摘要升级）**：保留当前兜底链路，后续将 `SummaryPrompt` 升级为 6 段锚定结构化模板（原始目标与硬约束 / 已确认事实 / 已完成改动 / 失败尝试与死路 / 待办阻塞 / 下一步动作），并支持 **Fork 前缀缓存摘要**（复用主对话前缀 + `tool_choice: "none"` 命中 KV-Cache，失败回退独立请求）。
+当 Layer 1 无法在保留最近 6 轮的前提下压到 `<= 60%` 时，当场升级进入 Layer 2（核心入口：[contextmgr/context.go](../internal/contextmgr/context.go)、[harness/compaction.go](../internal/harness/compaction.go)、[harness/session_compaction.go](../internal/harness/session_compaction.go)）：
+
+1. **二分选切点（Target = 30%，保最近完整尾部）**：按完整 `Group`（步）边界二分查找最早切点 `cut`，在压到 `<= 30%` 的前提下尽可能保留最多最近完整轮次原文，MySQL 模式下同时附带 `sessionFilesDigest`（任务笔记 + 文件/大对象清单）并固定未覆盖的 `PinnedGoal`。
+2. **6 段锚定结构化模板**（`SummaryTokens` 默认提升至 `3072`，单摘要上限 `32 KiB`）：
+   - `## 1. 原始目标与硬约束`（逐字保留，增量合并时只增不删）
+   - `## 2. 已确认事实与结论`（带来源文件/命令，区分事实与推测）
+   - `## 3. 已完成改动与产物`（精确路径、关键符号与测试状态）
+   - `## 4. 失败尝试与已排除路径`（报错原文、根因与已排除方案）
+   - `## 5. 待办与当前阻塞`（严禁将未执行计划写成已完成）
+   - `## 6. 下一步直接动作`（精确到下一个文件或命令）
+3. **Fork 前缀缓存复用（优先路径）**：
+   - 当被切前缀 + 尾部压缩指令可装入单次 `InputBudget` 时，调用 `SummarizeFork` 复用**与上一轮完全一致的 `system` + `tools` + `wireMessages[:cutEnd]` 前缀**，仅在末尾追加 1 条 `ForkSummaryMessage` 并传 **`tool_choice: "none"`**，直接命中上游 KV-Cache。
+4. **自动独立分块回退（兜底路径）**：
+   - 若前缀本身超过单次 `InputBudget`，或遇到不支持 `tool_choice: "none"` 的模型商（HTTP 400/422）、模型无视约束输出 `tool_calls`、或摘要超长/为空，自动回退到不带 `tools` 的独立分块 `Summarize`（按 `Group` 边界最多分 16 块滚动汇总）；5xx 故障、取消与预算耗尽则直接失败，不浪费二次请求。
+5. **与 Layer 1 衔接**：摘要落盘（覆盖更新 `sessions.summary` 与 `summary_covered_seq`）后，自动清理已被新摘要覆盖的旧 `PrunedToolThroughSeq` / `PrunedToolThroughStep`。
+
+## 5. Layer 3（后续升级计划）
+
 - **Layer 3（响应式兜底）**：捕获上游 `context_length_exceeded`，动态校准估算倍率后强制执行 `Layer 1 → Layer 2` 并重试本轮请求。
+- **显式 Cache Breakpoint**：按主流模型商协议注入显式 cache breakpoint 标记。

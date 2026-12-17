@@ -120,7 +120,7 @@ func PlanPrune(s *taskstate.State, groups []Group, groupBase int, tools []any, c
 		return nil, err
 	}
 	scale := 1.0
-	if s.Context != nil && s.Context.EstimateScale > 1 {
+	if s.Context != nil && s.Context.EstimateScale > 0 {
 		scale = s.Context.EstimateScale
 	}
 	curWire := ProjectMessages(s.Messages, s.MessageSeqs, s, cfg)

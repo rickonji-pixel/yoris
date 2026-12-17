@@ -3,8 +3,10 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"strings"
 
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/contextmgr"
 	"e.coding.net/xverse-git/rickon-self/yoris/internal/taskstate"
@@ -18,20 +20,82 @@ func (a *Agent) usageObserver(d *TaskStore, messages []Message, tools []any) fun
 			return
 		}
 		c := d.State.EnsureContext()
+		firstSample := c.PromptTokens == 0
 		c.PromptTokens = usage.PromptTokens
-		observed := math.Max(1, math.Min(64, float64(usage.PromptTokens)/float64(estimate)*1.05))
+		observed := math.Max(0.35, math.Min(64, float64(usage.PromptTokens)/float64(estimate)*1.05))
 		switch {
-		case c.EstimateScale <= 1:
+		case firstSample || c.EstimateScale <= 0:
 			c.EstimateScale = observed
 		case observed > c.EstimateScale:
 			// React quickly to upward spikes so we don't blow context limits.
 			c.EstimateScale = 0.4*c.EstimateScale + 0.6*observed
 		default:
-			// Smoothly decay back after transient outlier turns.
+			// Smoothly decay back toward actual model tokenizer ratio.
 			c.EstimateScale = 0.7*c.EstimateScale + 0.3*observed
 		}
 		a.Runner.event(Event{Type: "model_usage", Message: fmt.Sprintf("input=%d output=%d; input estimate=%d", usage.PromptTokens, usage.CompletionTokens, estimate)})
 	}
+}
+
+type summaryCompatError struct{ err error }
+
+func (e summaryCompatError) Error() string { return e.err.Error() }
+func (e summaryCompatError) Unwrap() error { return e.err }
+
+// runLayer2Summary prefers KV-cache-reusing forked compaction (exact live
+// prefix + tools + tool_choice="none") and falls back automatically to
+// standalone chunked Summarize when the prefix overflows or a provider rejects
+// tool_choice="none" / emits tool calls.
+func (a *Agent) runLayer2Summary(ctx context.Context, d *TaskStore, plan *contextmgr.Plan, tools []any, cfg contextmgr.Config, maxRequests int) (string, bool, error) {
+	invoke := func(messages []Message, reqTools []any, toolChoice string) (string, error) {
+		if d.State.ModelCalls+1 >= maxRequests {
+			return "", budgetError("MODEL_BUDGET: no allowance for summary and next task request")
+		}
+		if err := d.CheckControl(); err != nil {
+			return "", err
+		}
+		d.State.ModelCalls++
+		d.State.EnsureContext().SummaryCalls++
+		if err := d.Save(); err != nil {
+			return "", err
+		}
+		m, err := a.Client.completeStreamWithToolChoice(ctx, messages, reqTools, toolChoice, nil, a.usageObserver(d, messages, reqTools), 4096)
+		if err != nil {
+			if len(reqTools) > 0 && (strings.Contains(err.Error(), "Model API HTTP 400") || strings.Contains(err.Error(), "Model API HTTP 422")) {
+				return "", summaryCompatError{err: err}
+			}
+			return "", fmt.Errorf("context summary: %w", err)
+		}
+		if len(m.ToolCalls) != 0 || m.Content == nil {
+			err := fmt.Errorf("summary attempted tool execution or returned no text")
+			if len(reqTools) > 0 {
+				return "", summaryCompatError{err: err}
+			}
+			return "", err
+		}
+		return *m.Content, nil
+	}
+
+	summary, ok, forkErr := contextmgr.SummarizeFork(ctx, &d.State, plan, tools, cfg, func(ctx context.Context, req []Message) (string, error) {
+		return invoke(req, tools, "none")
+	})
+	if ok && forkErr == nil {
+		return summary, true, nil
+	}
+	if forkErr != nil {
+		var compat summaryCompatError
+		if !errors.As(forkErr, &compat) && !strings.Contains(forkErr.Error(), "summary is empty or exceeds configured summary budget") {
+			return "", false, forkErr
+		}
+		// Compatibility / tool-call / oversize-summary fallback only when budget & context remain valid.
+		if ctx.Err() != nil || d.CheckControl() != nil || d.State.ModelCalls+1 >= maxRequests {
+			return "", false, forkErr
+		}
+	}
+	summary, err := contextmgr.Summarize(ctx, &d.State, plan, cfg, func(ctx context.Context, req []Message) (string, error) {
+		return invoke(req, nil, "")
+	})
+	return summary, false, err
 }
 
 func (a *Agent) compactContext(ctx context.Context, d *TaskStore, tools []any, maxRequests int) error {
@@ -69,27 +133,7 @@ func (a *Agent) compactContext(ctx context.Context, d *TaskStore, tools []any, m
 		return nil
 	}
 	a.Runner.event(Event{Type: "context_compacting", Message: fmt.Sprintf("正在整理较早的 %d 个步骤，保留任务笔记、文件引用与近期操作", plan.RemovedSteps)})
-	summary, err := contextmgr.Summarize(ctx, &d.State, plan, d.contextConfig, func(ctx context.Context, messages []Message) (string, error) {
-		if d.State.ModelCalls+1 >= maxRequests {
-			return "", budgetError("MODEL_BUDGET: no allowance for summary and next task request")
-		}
-		if err := d.CheckControl(); err != nil {
-			return "", err
-		}
-		d.State.ModelCalls++
-		d.State.EnsureContext().SummaryCalls++
-		if err := d.Save(); err != nil {
-			return "", err
-		}
-		m, err := a.Client.completeStream(ctx, messages, nil, nil, a.usageObserver(d, messages, nil), 4096)
-		if err != nil {
-			return "", fmt.Errorf("context summary: %w", err)
-		}
-		if len(m.ToolCalls) != 0 || m.Content == nil {
-			return "", fmt.Errorf("summary attempted tool execution or returned no text")
-		}
-		return *m.Content, nil
-	})
+	summary, forked, err := a.runLayer2Summary(ctx, d, plan, tools, d.contextConfig, maxRequests)
 	if err != nil {
 		return err
 	} // old messages still intact
@@ -137,6 +181,10 @@ func (a *Agent) compactContext(ctx context.Context, d *TaskStore, tools []any, m
 	if err = d.Save(); err != nil {
 		return fmt.Errorf("compaction commit: %w", err)
 	}
-	a.Runner.event(Event{Type: "context_compacted", Message: fmt.Sprintf("上下文已整理：估算输入 %d → %d tokens；原文已保存", plan.Before, count)})
+	mode := "独立分块"
+	if forked {
+		mode = "Fork 缓存复用"
+	}
+	a.Runner.event(Event{Type: "context_compacted", Message: fmt.Sprintf("上下文已整理（%s）：估算输入 %d → %d tokens；原文已保存", mode, plan.Before, count)})
 	return nil
 }

@@ -64,8 +64,9 @@ func checkCompactionResume(t *testing.T, mysql bool) {
 	const firstArgs = `{ "payload": {"number": 9007199254740993, "text": "<表>\n\"一\""} }`
 	client := &ModelClient{Key: "test", HTTP: testHTTP(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var input struct {
-			Messages []Message
-			Tools    []any
+			Messages   []Message
+			Tools      []any
+			ToolChoice string `json:"tool_choice"`
 		}
 		raw, err := io.ReadAll(req.Body)
 		if err != nil {
@@ -75,10 +76,10 @@ func checkCompactionResume(t *testing.T, mysql bool) {
 		if err = json.Unmarshal(raw, &input); err != nil {
 			t.Fatal(err)
 		}
-		if *input.Messages[0].Content == contextmgr.SummaryPrompt {
+		if contextmgr.IsSummaryRequest(input.Messages) {
 			summaries++
-			if len(input.Tools) != 0 {
-				t.Error("summary received executable tools")
+			if len(input.Tools) != 0 && input.ToolChoice != "none" {
+				t.Error("summary received executable tools without tool_choice=none")
 			}
 			reviewFinal(w, "已完成旧步骤，按目标继续；此摘要故意省略文件位置。")
 			return
@@ -320,6 +321,24 @@ func TestUsageObserverEstimateScaleDecaysAfterOutlier(t *testing.T) {
 	}
 	if d.State.Context.EstimateScale >= spiked*0.6 {
 		t.Fatalf("expected EstimateScale to decay after normal turns: spiked=%.2f now=%.2f", spiked, d.State.Context.EstimateScale)
+	}
+}
+
+func TestUsageObserverCalibratesDownwardForChinese(t *testing.T) {
+	a := &Agent{Runner: &Runner{}}
+	d := &TaskStore{State: taskstate.State{ID: "zh-cal"}}
+	msgs := []Message{textMessage("user", strings.Repeat("中文对话上下文压缩校准测试内容。", 80))}
+	rawEst := contextmgr.Estimate(msgs, nil, 1)
+	// Simulate real tokenizer where Chinese averages ~1 token/char instead of 2 tokens/char.
+	actualPrompt := rawEst / 2
+	a.usageObserver(d, msgs, nil)(ModelUsage{PromptTokens: actualPrompt})
+	scale := d.State.Context.EstimateScale
+	if scale >= 0.70 || scale < 0.35 {
+		t.Fatalf("expected downward calibration in [0.35, 0.70), got %.3f", scale)
+	}
+	calibrated := contextmgr.Estimate(msgs, nil, scale)
+	if calibrated >= int(float64(rawEst)*0.70) {
+		t.Fatalf("Estimate ignored downward scale %.3f: raw=%d calibrated=%d", scale, rawEst, calibrated)
 	}
 }
 

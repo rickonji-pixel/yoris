@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -95,5 +96,109 @@ func TestCompactContextLayer1PrunesWithoutLLMAndEscalatesWhenFloorTooHigh(t *tes
 	}
 	if !foundEvent {
 		t.Fatalf("expected context_pruned event, got %+v", events)
+	}
+}
+
+func TestLayer2ForkReusesPrefixAndFallsBackGracefully(t *testing.T) {
+	t.Setenv("HARNESS_MYSQL_DSN", "")
+	for _, mode := range []string{"fork_success", "fallback_on_400", "fallback_on_tool_call"} {
+		t.Run(mode, func(t *testing.T) {
+			store, err := NewStore(t.TempDir(), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := OpenTask(store, "layer2-"+mode, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+
+			cfg, err := (contextmgr.Config{
+				InputBudget:     12000,
+				Trigger:         0.75,
+				Target:          0.35,
+				PruneKeepGroups: 6,
+				SummaryTokens:   1024,
+			}).Defaults()
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.contextConfig = cfg
+			d.State.Goal = "refactor auth middleware"
+			d.State.Status = "running"
+			d.State.Messages = []Message{textMessage("system", "live-system-prefix"), textMessage("user", d.State.Goal)}
+			d.State.EnsureContext()
+
+			// 4 steps with large assistant prose so Layer 1 escalates immediately to Layer 2 (<= 6 steps).
+			for step := 1; step <= 4; step++ {
+				prose := fmt.Sprintf("step-%d analysis: ", step) + strings.Repeat("detailed architectural reasoning ", 240)
+				d.State.Messages = append(d.State.Messages, textMessage("assistant", prose))
+				d.State.CompletedSteps = step
+			}
+			if err := d.Save(); err != nil {
+				t.Fatal(err)
+			}
+
+			tools := []any{map[string]any{"type": "function", "function": map[string]any{"name": "builtin__read_file"}}}
+			forkCalls, standaloneCalls := 0, 0
+			client := &ModelClient{Key: "test", HTTP: testHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Messages   []Message `json:"messages"`
+					Tools      []any     `json:"tools"`
+					ToolChoice string    `json:"tool_choice"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Fatal(err)
+				}
+				if !contextmgr.IsSummaryRequest(req.Messages) {
+					t.Fatalf("unexpected non-summary request: %+v", req.Messages)
+				}
+				if *req.Messages[0].Content == "live-system-prefix" {
+					forkCalls++
+					if len(req.Tools) != 1 || req.ToolChoice != "none" {
+						t.Fatalf("fork compaction must preserve tools with tool_choice=none: tools=%d choice=%q", len(req.Tools), req.ToolChoice)
+					}
+					last := *req.Messages[len(req.Messages)-1].Content
+					if !strings.Contains(last, "## 1. 原始目标与硬约束") || !strings.Contains(last, "## 6. 下一步直接动作") {
+						t.Fatalf("fork prompt missing 6-section anchored schema: %s", last)
+					}
+					switch mode {
+					case "fallback_on_400":
+						w.WriteHeader(http.StatusBadRequest)
+						w.Write([]byte(`{"error":{"message":"tool_choice none unsupported"}}`))
+						return
+					case "fallback_on_tool_call":
+						reviewCalls(w, ToolCall{ID: "bad", Type: "function", Function: FunctionCall{Name: "builtin__read_file", Arguments: "{}"}})
+						return
+					default:
+						reviewFinal(w, "## 1. 原始目标与硬约束\n- refactor auth middleware\n## 6. 下一步直接动作\n- edit auth.go")
+						return
+					}
+				}
+				standaloneCalls++
+				if len(req.Tools) != 0 {
+					t.Fatalf("standalone fallback must not send tools: %d", len(req.Tools))
+				}
+				reviewFinal(w, "## 1. 原始目标与硬约束\n- refactor auth middleware (fallback)\n## 6. 下一步直接动作\n- edit auth.go")
+			}))}
+
+			var events []Event
+			a := &Agent{Client: client, Runner: &Runner{Emit: func(e Event) { events = append(events, e) }}}
+			if err := a.compactContext(context.Background(), d, tools, 24); err != nil {
+				t.Fatalf("compactContext failed in mode %s: %v", mode, err)
+			}
+			if mode == "fork_success" {
+				if forkCalls != 1 || standaloneCalls != 0 {
+					t.Fatalf("expected 1 fork call and 0 fallback calls, got fork=%d standalone=%d", forkCalls, standaloneCalls)
+				}
+			} else {
+				if forkCalls != 1 || standaloneCalls != 1 {
+					t.Fatalf("expected 1 fork + 1 standalone fallback, got fork=%d standalone=%d", forkCalls, standaloneCalls)
+				}
+			}
+			if d.State.Context.Compactions != 1 {
+				t.Fatalf("expected Compactions=1, got %d", d.State.Context.Compactions)
+			}
+		})
 	}
 }

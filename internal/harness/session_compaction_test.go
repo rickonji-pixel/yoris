@@ -35,7 +35,7 @@ func TestMySQLSessionCompactsAcrossSeparateTasks(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 			t.Fatal(err)
 		}
-		if *input.Messages[0].Content == contextmgr.SummaryPrompt {
+		if contextmgr.IsSummaryRequest(input.Messages) {
 			summaries++
 			reviewFinal(w, fmt.Sprintf("累计历史 #%d", summaries))
 			return
@@ -123,7 +123,7 @@ func TestMySQLCompactionAfterColdTailLossAndRecoveryNotice(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 			t.Fatal(err)
 		}
-		if *input.Messages[0].Content == contextmgr.SummaryPrompt {
+		if contextmgr.IsSummaryRequest(input.Messages) {
 			summaries++
 			reviewFinal(w, fmt.Sprintf("恢复后摘要 #%d", summaries))
 			return
