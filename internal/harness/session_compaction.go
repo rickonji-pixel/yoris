@@ -196,7 +196,7 @@ func (a *Agent) compactSession(ctx context.Context, d *TaskStore, tools []any, l
 	if err := d.Save(); err != nil {
 		return err
 	}
-	mode := "独立分块"
+	mode := "独立兼容回退"
 	if forked {
 		mode = "Fork 缓存复用"
 	}

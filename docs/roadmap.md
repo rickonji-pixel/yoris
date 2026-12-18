@@ -6,7 +6,7 @@
 - **三层漏斗**：
   1. **源头限流（已完成）**：`read_file`（250 行 / 16 KiB 分页）、原生 `rg` `grep`（glob / ignore_case / context_lines / files_with_matches / count / 12 KiB 上限）自限流且不落 `objects/`；`exec_command` / MCP 超 12 KiB 落 `objects/` 并返回头尾预览。
   2. **程序性可逆压缩（已完成）**：统一 `80%` 触发线 + 保护最近 6 轮（6 个 step 全部 tool）+ 必须压至 `<= 60%` 的余量升级门禁；通过 `State.Context.PrunedToolThroughSeq` + 纯函数 `ProjectMessages` 按工具差异化折叠，不修改 WAL，与 v6 存储正交；同步实现 `[0.35, 64.0]` 双向 EMA 估算校准。
-  3. **大模型结构化摘要（已完成）**：6 段锚定结构化模板（`SummaryTokens=3072`）+ **Fork 前缀缓存复用**（复用 live 前缀与 `tools` + `tool_choice="none"` 命中 KV-Cache）+ 独立分块自动回退。
+  3. **大模型结构化摘要（已完成）**：6 段锚定结构化模板（`SummaryTokens=3072`）+ **Fork 前缀缓存复用**（复用 live 前缀与 `tools` + `tool_choice="none"` 命中 KV-Cache）+ 单次独立兼容回退（已移除过度设计的 16 块二分滚动分块）。
   4. **超限兜底与显式缓存标记（待做）**：上游 `context_length_exceeded` 响应式强压重试（Layer 3）与主流模型商显式 cache breakpoint 适配。
 
 ## 2. 评测体系（Eval）

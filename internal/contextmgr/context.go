@@ -279,7 +279,7 @@ func validateSummary(summary string, c Config) error {
 // the exact projected prefix up to the cut boundary and appending one user
 // summarization instruction. Returns (summary, true, nil) on success, or
 // ("", false, err) when the prefix does not fit or the fork call fails so the
-// caller can fall back cleanly to standalone chunked Summarize.
+// caller can fall back cleanly to single-shot standalone Summarize.
 func SummarizeFork(ctx context.Context, s *taskstate.State, p *Plan, tools []any, c Config, call SummarizeFunc) (string, bool, error) {
 	if len(p.Groups) == 0 {
 		return "", false, nil
@@ -309,63 +309,35 @@ func SummarizeFork(ctx context.Context, s *taskstate.State, p *Plan, tools []any
 	return summary, true, nil
 }
 
-// Chunk by complete steps when the summarizer cannot accept the full removed prefix.
+// Summarize performs a single-shot standalone Layer 2 summary (without tools)
+// used as a compatibility fallback when forked compaction cannot run.
 func Summarize(ctx context.Context, s *taskstate.State, p *Plan, c Config, call SummarizeFunc) (string, error) {
+	if len(p.Groups) == 0 {
+		return "", fmt.Errorf("CONTEXT_LIMIT: no closed steps to summarize")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	source := ProjectMessages(s.Messages, s.MessageSeqs, s, c)
-	summary := p.PreviousSummary
-	for at, passes := 0, 0; at < len(p.Groups); passes++ {
-		if passes == 16 {
-			return "", fmt.Errorf("CONTEXT_LIMIT: too many summary chunks")
-		}
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		requestThrough := func(end int) ([]taskstate.Message, error) {
-			raw, err := json.Marshal(source[p.Groups[at].Start:p.Groups[end-1].End])
-			if err != nil {
-				return nil, err
-			}
-			text := "原始任务：" + s.Goal + "\n旧摘要：" + summary + "\n以下为待整理的历史资料：\n" + string(raw)
-			return []taskstate.Message{Text("system", SummaryPrompt), Text("user", text)}, nil
-		}
-		scale := 1.0
-		if s.Context != nil && s.Context.EstimateScale > 0 {
-			scale = s.Context.EstimateScale
-		}
-		// The serialized request grows monotonically as complete groups are added.
-		// Most compacted prefixes fit in one request. If not, bisect at group boundaries.
-		end := len(p.Groups)
-		request, err := requestThrough(end)
-		if err != nil {
-			return "", err
-		}
-		if Estimate(request, nil, scale) > c.InputBudget {
-			hi := end
-			end = at
-			for end+1 < hi {
-				mid := end + (hi-end)/2
-				next, e := requestThrough(mid)
-				if e != nil {
-					return "", e
-				}
-				if Estimate(next, nil, scale) <= c.InputBudget {
-					end, request = mid, next
-				} else {
-					hi = mid
-				}
-			}
-			if end == at {
-				return "", fmt.Errorf("CONTEXT_LIMIT: one closed step exceeds summary input budget")
-			}
-		}
-		summary, err = call(ctx, request)
-		if err != nil {
-			return "", err
-		}
-		if err := validateSummary(summary, c); err != nil {
-			return "", err
-		}
-		at = end
+	raw, err := json.Marshal(source[p.Groups[0].Start:p.Groups[len(p.Groups)-1].End])
+	if err != nil {
+		return "", err
+	}
+	text := "原始任务：" + s.Goal + "\n旧摘要：" + p.PreviousSummary + "\n以下为待整理的历史资料：\n" + string(raw)
+	request := []taskstate.Message{Text("system", SummaryPrompt), Text("user", text)}
+	scale := 1.0
+	if s.Context != nil && s.Context.EstimateScale > 0 {
+		scale = s.Context.EstimateScale
+	}
+	if Estimate(request, nil, scale) > c.InputBudget {
+		return "", fmt.Errorf("CONTEXT_LIMIT: summary input exceeds configured input budget")
+	}
+	summary, err := call(ctx, request)
+	if err != nil {
+		return "", err
+	}
+	if err := validateSummary(summary, c); err != nil {
+		return "", err
 	}
 	return summary, nil
 }

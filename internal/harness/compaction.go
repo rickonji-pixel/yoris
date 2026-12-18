@@ -44,7 +44,7 @@ func (e summaryCompatError) Unwrap() error { return e.err }
 
 // runLayer2Summary prefers KV-cache-reusing forked compaction (exact live
 // prefix + tools + tool_choice="none") and falls back automatically to
-// standalone chunked Summarize when the prefix overflows or a provider rejects
+// single-shot standalone Summarize when the prefix overflows or a provider rejects
 // tool_choice="none" / emits tool calls.
 func (a *Agent) runLayer2Summary(ctx context.Context, d *TaskStore, plan *contextmgr.Plan, tools []any, cfg contextmgr.Config, maxRequests int) (string, bool, error) {
 	invoke := func(messages []Message, reqTools []any, toolChoice string) (string, error) {
@@ -181,7 +181,7 @@ func (a *Agent) compactContext(ctx context.Context, d *TaskStore, tools []any, m
 	if err = d.Save(); err != nil {
 		return fmt.Errorf("compaction commit: %w", err)
 	}
-	mode := "独立分块"
+	mode := "独立兼容回退"
 	if forked {
 		mode = "Fork 缓存复用"
 	}

@@ -66,37 +66,40 @@ func BenchmarkSummarizeShortSteps(b *testing.B) {
 	}
 }
 
-func TestSummaryChunksCoverEachGroupOnce(t *testing.T) {
+func TestSummarizeSingleShotAndRejectsOversize(t *testing.T) {
 	s := historyState()
-	cfg, _ := (Config{InputBudget: 5000, SummaryTokens: 300}).Defaults()
 	groups, err := Groups(s.Messages, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	at, calls := 0, 0
-	_, err = Summarize(context.Background(), &s, &Plan{Groups: groups}, cfg, func(_ context.Context, req []taskstate.Message) (string, error) {
-		if Estimate(req, nil, 1) > cfg.InputBudget {
-			t.Fatal("summary request exceeds budget")
-		}
+	// Oversized single-shot request must fail cleanly instead of multi-chunk rolling.
+	smallCfg, _ := (Config{InputBudget: 5000, SummaryTokens: 300}).Defaults()
+	called := 0
+	if _, err := Summarize(context.Background(), &s, &Plan{Groups: groups}, smallCfg, func(_ context.Context, _ []taskstate.Message) (string, error) {
+		called++
+		return "summary", nil
+	}); err == nil || called != 0 {
+		t.Fatalf("expected budget rejection without calling model, err=%v called=%d", err, called)
+	}
+
+	// Normal single-shot request sends all selected groups in order in one call.
+	fitCfg, _ := (Config{InputBudget: 24000, SummaryTokens: 300}).Defaults()
+	_, err = Summarize(context.Background(), &s, &Plan{Groups: groups[:2]}, fitCfg, func(_ context.Context, req []taskstate.Message) (string, error) {
+		called++
 		_, raw, found := strings.Cut(*req[1].Content, "以下为待整理的历史资料：\n")
 		var msgs []taskstate.Message
-		if !found || json.Unmarshal([]byte(raw), &msgs) != nil || len(msgs) != 2 {
-			t.Fatal("expected exactly one closed tool group")
+		if !found || json.Unmarshal([]byte(raw), &msgs) != nil || len(msgs) != 4 {
+			t.Fatalf("expected 2 closed tool groups (4 messages), got %d", len(msgs))
 		}
-		if at >= len(groups) || msgs[0].ToolCalls[0].ID != s.Messages[groups[at].Start].ToolCalls[0].ID || msgs[1].ToolCallID != msgs[0].ToolCalls[0].ID {
-			t.Fatal("summary input lost a group or changed its order")
-		}
-		at++
-		calls++
 		return "summary", nil
 	})
-	if err != nil || calls != len(groups) {
-		t.Fatal(err, calls, len(groups))
+	if err != nil || called != 1 {
+		t.Fatalf("expected 1 single-shot summary call, err=%v called=%d", err, called)
 	}
 }
 func TestCompactionPreservesMemoryGoalAndWholeGroups(t *testing.T) {
 	s := historyState()
-	c, _ := (Config{InputBudget: 10000, SummaryTokens: 500}).Defaults()
+	c, _ := (Config{InputBudget: 15000, SummaryTokens: 500}).Defaults()
 	p, err := Prepare(&s, nil, c)
 	if err != nil || p == nil || p.RemovedSteps < 2 {
 		t.Fatal(p, err)
@@ -139,7 +142,7 @@ func TestIncompleteCallsAndOversizeGoalAreNotTruncated(t *testing.T) {
 func TestSummaryFailureLeavesRawMessagesAndNewNotesUntouched(t *testing.T) {
 	s := historyState()
 	before, _ := json.Marshal(s)
-	c, _ := (Config{InputBudget: 10000, SummaryTokens: 500}).Defaults()
+	c, _ := (Config{InputBudget: 15000, SummaryTokens: 500}).Defaults()
 	p, _ := Prepare(&s, nil, c)
 	_, err := Summarize(context.Background(), &s, p, c, func(context.Context, []taskstate.Message) (string, error) { return "", context.Canceled })
 	after, _ := json.Marshal(s)

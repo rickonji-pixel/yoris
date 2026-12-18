@@ -2,7 +2,7 @@
 
 本文描述 `yoris` 的分层上下文压缩方案，在**不破坏 v6 只追加日志（`active.jsonl` / `sealed_*.jsonl`）与 KV-Cache 前缀稳定性**的前提下，把长程任务的上下文成本与精度损耗降到最低。
 
-> **当前实现状态**：**Layer 0（源头限流与工具改造）**、**Layer 1（单一触发线 + 保护最近 6 轮 + 余量门禁程序性可逆折叠）**、**Layer 2（6 段锚定结构化摘要 + Fork 前缀缓存复用 + 独立分块自动回退）**以及 **双向 EMA 估算校准（`[0.35, 64.0]`）**均已实现并验收；**Layer 3（上游超限响应式兜底）**与显式 provider cache breakpoint 为后续升级项。
+> **当前实现状态**：**Layer 0（源头限流与工具改造）**、**Layer 1（单一触发线 + 保护最近 6 轮 + 余量门禁程序性可逆折叠）**、**Layer 2（6 段锚定结构化摘要 + Fork 前缀缓存复用 + 单次独立兼容回退）**以及 **双向 EMA 估算校准（`[0.35, 64.0]`）**均已实现并验收；**Layer 3（上游超限响应式兜底）**与显式 provider cache breakpoint 为后续升级项。
 
 ## 1. 设计原则
 
@@ -76,8 +76,9 @@
    - `## 6. 下一步直接动作`（精确到下一个文件或命令）
 3. **Fork 前缀缓存复用（优先路径）**：
    - 当被切前缀 + 尾部压缩指令可装入单次 `InputBudget` 时，调用 `SummarizeFork` 复用**与上一轮完全一致的 `system` + `tools` + `wireMessages[:cutEnd]` 前缀**，仅在末尾追加 1 条 `ForkSummaryMessage` 并传 **`tool_choice: "none"`**，直接命中上游 KV-Cache。
-4. **自动独立分块回退（兜底路径）**：
-   - 若前缀本身超过单次 `InputBudget`，或遇到不支持 `tool_choice: "none"` 的模型商（HTTP 400/422）、模型无视约束输出 `tool_calls`、或摘要超长/为空，自动回退到不带 `tools` 的独立分块 `Summarize`（按 `Group` 边界最多分 16 块滚动汇总）；5xx 故障、取消与预算耗尽则直接失败，不浪费二次请求。
+4. **极简单次独立兼容回退（去掉历史 16 块二分滚动分块）**：
+   - 借助 Layer 0 工具限流与每轮发请求前 80% 监控，被切前半段常规场景必然可单次装入 `InputBudget`，无需复杂的多块滚动状态机（也避免多块滚雪球失真）。
+   - 仅当遇到不支持 `tool_choice: "none"` 的兼容模型商（HTTP 400/422）、模型无视约束输出 `tool_calls`、摘要超长/为空，或带 `tools` 的 Fork 恰好贴边超窗时，自动回退到**单次**不带 `tools` 的独立 `Summarize`；5xx 故障、取消与预算耗尽则直接失败，不浪费二次请求。
 5. **与 Layer 1 衔接**：摘要落盘（覆盖更新 `sessions.summary` 与 `summary_covered_seq`）后，自动清理已被新摘要覆盖的旧 `PrunedToolThroughSeq` / `PrunedToolThroughStep`。
 
 ## 5. Layer 3（后续升级计划）
