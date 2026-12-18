@@ -185,6 +185,19 @@
       });
       list.append(btn);
     }
+    updateHeaderTitle();
+  }
+  function updateHeaderTitle() {
+    const titleEl = $('header-title');
+    if (!titleEl) return;
+    const current = state.session && state.sessions.find(s => s.id === state.session);
+    if (current && current.title) {
+      titleEl.textContent = current.title;
+      titleEl.title = current.title;
+    } else {
+      titleEl.replaceChildren(document.createTextNode('yoris '), element('span', '', 'Agent'));
+      titleEl.title = '';
+    }
   }
   async function selectScope(project, session = '', rememberedRun = '') {
     const generation = ++state.scopeVersion;
@@ -455,6 +468,29 @@
   }
 
   function renderEvent(event, run) {
+    function setClass(el, name, on) {
+      if (!el || !el.classList) return;
+      if (typeof el.classList.toggle === 'function') el.classList.toggle(name, on);
+      else if (on && typeof el.classList.add === 'function') el.classList.add(name);
+    }
+    function toolKind(name) {
+      if (!name) return 'mcp';
+      if (['builtin__read_file', 'builtin__write_file', 'builtin__edit_file', 'builtin__mkdir', 'builtin__session_files'].includes(name)) return 'file';
+      if (['builtin__grep', 'builtin__find', 'builtin__list', 'builtin__history_search', 'builtin__history_read', 'builtin__task_history_read', 'builtin__task_memory_read', 'builtin__task_memory_update'].includes(name)) return 'search';
+      if (['builtin__exec_command', 'builtin__poll_command', 'builtin__stop_command'].includes(name)) return 'command';
+      if (name === 'builtin__request_permissions') return 'permission';
+      return 'mcp';
+    }
+    function renderEditDiff(box, oldText, newText) {
+      box.replaceChildren();
+      const maxLines = 36;
+      const delLines = String(oldText || '').split('\n');
+      const addLines = String(newText || '').split('\n');
+      delLines.slice(0, maxLines).forEach(line => box.append(element('span', 'diff-line diff-del', `- ${line}`)));
+      if (delLines.length > maxLines) box.append(element('span', 'diff-line diff-del', `… 省略其余 ${delLines.length - maxLines} 行删除`));
+      addLines.slice(0, maxLines).forEach(line => box.append(element('span', 'diff-line diff-add', `+ ${line}`)));
+      if (addLines.length > maxLines) box.append(element('span', 'diff-line diff-add', `… 省略其余 ${addLines.length - maxLines} 行新增`));
+    }
     function formatTokens(n) {
       if (!n || n <= 0) return '';
       return n >= 1000 ? `${(n / 1000).toFixed(1)}K tokens` : `${n} tokens`;
@@ -507,6 +543,7 @@
         if (!node.complete) {
           node.complete = true;
           node.heading.textContent = '已中断 · 任务已恢复';
+          setClass(node.item, 'streaming', false);
           node.item.classList.add('has-error');
         }
       }
@@ -536,17 +573,37 @@
         const body = element('div', 'event-message');
         title.append(heading); item.append(title, body);
         $('timeline').append(item); $('timeline-empty').hidden = true;
-        node = { item, heading, body, text: '', complete: false };
+        node = { item, title, heading, body, text: '', complete: false, copyBtn: null };
         run.messageNodes.set(id, node); run.eventCount++;
       }
       if (event.type === 'assistant_delta') {
         node.text += event.message || ''; node.body.textContent = node.text;
+        setClass(node.item, 'streaming', true);
         $('activity').hidden = true;
       } else if (event.type === 'assistant_incomplete') {
-        node.complete = true; node.heading.textContent = '已中断 · 内容未完成'; node.item.classList.add('has-error');
+        node.complete = true; node.heading.textContent = '已中断 · 内容未完成';
+        setClass(node.item, 'streaming', false);
+        node.item.classList.add('has-error');
       } else {
         node.text = event.message || ''; node.complete = true; node.heading.textContent = '';
+        setClass(node.item, 'streaming', false);
         HarnessRender.renderMarkdown(node.body, node.text);
+        if (!node.copyBtn && node.text && typeof navigator !== 'undefined' && navigator.clipboard) {
+          const btn = element('button', 'msg-copy-btn', '复制');
+          if (typeof btn.addEventListener === 'function') {
+            btn.type = 'button';
+            btn.addEventListener('click', async () => {
+              try {
+                await navigator.clipboard.writeText(node.text);
+                btn.textContent = '已复制';
+                btn.classList.add('copied');
+                setTimeout(() => { btn.textContent = '复制'; btn.classList.remove('copied'); }, 1500);
+              } catch (_) {}
+            });
+            node.title.append(btn);
+            node.copyBtn = btn;
+          }
+        }
       }
       return;
     }
@@ -556,7 +613,10 @@
       let node = run.toolNodes.get(id);
       if (!node) {
         const item = element('li', 'event event-tool');
-        const card = element('details', 'tool-card'); const summary = element('summary');
+        const card = element('details', 'tool-card');
+        card.dataset.kind = toolKind(event.tool);
+        setClass(card, 'is-running', true);
+        const summary = element('summary');
         const title = element('span', 'tool-name', actionName(event.tool));
         const preview = element('span', 'tool-preview', '');
         const status = element('span', 'tool-state', '执行中'); const body = element('div', 'tool-body');
@@ -564,15 +624,29 @@
         node = { card, preview, status, body }; run.toolNodes.set(id, node); run.eventCount++;
       }
       if (event.arguments !== undefined) {
+        if (event.tool === 'builtin__edit_file' && event.arguments && typeof event.arguments === 'object'
+          && typeof event.arguments.old_text === 'string' && typeof event.arguments.new_text === 'string') {
+          if (!node.diff) {
+            node.diff = element('div', 'diff-view');
+            node.body.append(element('h4', '', '代码变更'), node.diff);
+          }
+          renderEditDiff(node.diff, event.arguments.old_text, event.arguments.new_text);
+        }
         if (!node.arguments) { node.arguments = element('pre'); node.body.append(element('h4', '', '操作内容'), node.arguments); }
         node.arguments.textContent = readable(event.arguments);
         const hint = toolArgSummary(event.arguments);
         if (hint && node.preview) node.preview.textContent = hint;
       }
-      if (event.type === 'approval_required') node.status.textContent = '等待确认';
-      else if (event.type === 'approved') node.status.textContent = '已批准 · 执行中';
+      if (event.type === 'approval_required') {
+        node.status.textContent = '等待确认';
+        setClass(node.card, 'is-running', false);
+      } else if (event.type === 'approved') {
+        node.status.textContent = '已批准 · 执行中';
+        setClass(node.card, 'is-running', true);
+      }
       if (event.response) {
         const response = event.response;
+        setClass(node.card, 'is-running', false);
         node.status.textContent = response.ok ? `已完成${event.milliseconds ? ' · ' + (event.milliseconds / 1000).toFixed(1) + ' 秒' : ''}` : response.error && response.error.code === 'USER_DENIED' ? '已拒绝' : '未完成';
         if (!node.result) { node.result = element('pre'); node.body.append(element('h4', '', '执行结果'), node.result); }
         node.result.textContent = response.ok ? readable(response.result) : errorText(response.error);
@@ -1080,6 +1154,18 @@
       $('chat-scroll').scrollTo({ top: $('chat-scroll').scrollHeight, behavior: 'smooth' });
     });
   }
+  function setSidebarCollapsed(collapsed) {
+    const shell = $('app-shell');
+    if (!shell) return;
+    shell.classList.toggle('sidebar-collapsed', collapsed);
+    if ($('expand-sidebar')) $('expand-sidebar').hidden = !collapsed;
+    try { localStorage.setItem('yoris.sidebar', collapsed ? 'collapsed' : 'open'); } catch (_) {}
+  }
+  try {
+    if (localStorage.getItem('yoris.sidebar') === 'collapsed') setSidebarCollapsed(true);
+  } catch (_) {}
+  if ($('collapse-sidebar')) $('collapse-sidebar').addEventListener('click', () => setSidebarCollapsed(true));
+  if ($('expand-sidebar')) $('expand-sidebar').addEventListener('click', () => setSidebarCollapsed(false));
   $('open-sidebar').addEventListener('click', () => { $('sidebar').classList.add('open'); $('sidebar-backdrop').hidden = false; });
   $('close-sidebar').addEventListener('click', closeSidebar);
   $('sidebar-backdrop').addEventListener('click', closeSidebar);
@@ -1087,7 +1173,18 @@
     if (busy()) return;
     $('goal').value = button.dataset.prompt; $('goal').focus(); syncControls();
   }));
-  document.addEventListener('keydown', event => { if (event.key === 'Escape') closeSidebar(); });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') closeSidebar();
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      if (!$('new-task').disabled) $('new-task').click();
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key === '\\') {
+      event.preventDefault();
+      const shell = $('app-shell');
+      if (shell) setSidebarCollapsed(!shell.classList.contains('sidebar-collapsed'));
+    }
+  });
   $('cancel').addEventListener('click', cancel);
   $('approve').addEventListener('click', () => decide(true));
   $('reject').addEventListener('click', () => decide(false));
@@ -1139,14 +1236,14 @@
           details.append(element('summary', '', '查看结果'), element('p', '', task.final));
           card.append(details);
         } else if (task.status !== 'cancelled') {
-          const button = element('button', '', '继续任务');
+          const button = element('button', 'button small-button primary', '继续任务');
           button.disabled = task.blocked || (task.controls || []).some(c => c.kind === 'approval' && !c.decision) || busy()
             || state.tasks.some(r => r.task_id === task.id && ['running', 'waiting_approval'].includes(r.status));
           button.onclick = () => startRun({mode:'agent', resume_id:task.id, session_id:task.session_id, goal:task.goal});
           card.append(button);
         }
         if (task.status === 'paused' || task.status === 'queued') {
-          const stop = element('button','','停止任务');
+          const stop = element('button', 'button small-button', '停止任务');
           stop.onclick = async () => {
             stop.disabled = true;
             try {
@@ -1166,7 +1263,7 @@
           if (payload.warning) panel.append(element('small', '', payload.warning));
           const choices = [['approve', '批准'], ['reject', '拒绝']];
           for (const [decision, label] of choices) {
-            const button = element('button', '', label);
+            const button = element('button', `button small-button${decision === 'approve' ? ' primary' : ''}`, label);
             button.onclick = async () => {
               button.disabled = true;
               try {

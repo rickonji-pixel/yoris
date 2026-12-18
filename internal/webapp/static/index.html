@@ -12,27 +12,37 @@
   <script src="/static/app.js" defer></script>
 </head>
 <body>
-<div class="app-shell">
+<div id="app-shell" class="app-shell">
   <aside id="sidebar" class="sidebar" aria-label="任务导航">
-    <div class="sidebar-brand">
-      <span class="brand-mark" aria-hidden="true">y</span>
-      <div class="brand-text">
-        <strong>yoris</strong>
-        <span class="brand-sub">Agent Workbench</span>
+    <div class="sidebar-top">
+      <div class="sidebar-brand">
+        <span class="brand-mark" aria-hidden="true">y</span>
+        <div class="brand-text">
+          <strong>yoris</strong>
+          <span class="brand-sub">Agent</span>
+        </div>
       </div>
-      <button id="close-sidebar" class="icon-button mobile-only" type="button" aria-label="关闭导航">×</button>
+      <button id="collapse-sidebar" class="icon-button desktop-only" type="button" aria-label="收起侧边栏" title="收起侧边栏 (⌘\)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+      </button>
+      <button id="close-sidebar" class="icon-button mobile-only" type="button" aria-label="关闭导航">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
     </div>
 
     <button id="new-task" class="new-task-button" type="button">
-      <span class="plus-icon" aria-hidden="true">＋</span>
+      <svg class="btn-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
       <span>新会话</span>
+      <kbd class="kbd-hint">⌘K</kbd>
     </button>
 
     <div class="sidebar-scroll">
       <div class="sidebar-section">
         <div class="section-bar">
           <span class="history-label">项目</span>
-          <button id="add-project" class="section-add-btn" type="button" aria-label="新建项目" title="新建项目" disabled>＋</button>
+          <button id="add-project" class="section-add-btn" type="button" aria-label="新建项目" title="新建项目" disabled>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
         </div>
         <nav id="project-list" class="nav-list" aria-label="项目列表"></nav>
       </div>
@@ -48,7 +58,7 @@
 
       <details id="tasks-drawer" class="saved-drawer">
         <summary>
-          <span>后台与已保存任务</span>
+          <span class="drawer-title">后台与已保存任务</span>
           <span id="active-task-count" class="count"></span>
         </summary>
         <div class="saved-toolbar">
@@ -64,12 +74,12 @@
 
     <div class="sidebar-bottom">
       <a class="nav-button" href="/mcp" target="_blank" rel="noopener">
-        <span class="nav-icon" aria-hidden="true">⊞</span>
+        <svg class="nav-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
         <span>MCP 服务</span>
         <span class="count">↗</span>
       </a>
       <button id="open-settings" class="nav-button" type="button">
-        <span class="nav-icon" aria-hidden="true">⚙</span>
+        <svg class="nav-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         <span>能力与设置</span>
         <span id="plugin-count" class="count">—</span>
       </button>
@@ -77,7 +87,7 @@
         <span id="workspace-avatar" class="profile-icon" aria-hidden="true">Y</span>
         <div class="profile-meta">
           <strong id="workspace-short">本地工作区</strong>
-          <span>本地运行</span>
+          <span>本地沙盒</span>
         </div>
         <span id="connection" class="connection" title="服务连接状态">连接中</span>
       </div>
@@ -89,15 +99,27 @@
   <main class="chat-main">
     <header class="chat-header">
       <div class="header-left">
-        <button id="open-sidebar" class="icon-button mobile-only" type="button" aria-label="打开任务导航">☰</button>
-        <span class="header-name">yoris <span>Agent</span></span>
-        <span id="header-model" class="meta-pill" hidden></span>
+        <button id="open-sidebar" class="icon-button mobile-only" type="button" aria-label="打开任务导航">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
+        <button id="expand-sidebar" class="icon-button expand-sidebar-btn" type="button" aria-label="展开侧边栏" title="展开侧边栏 (⌘\)" hidden>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+        </button>
+        <div class="header-breadcrumb">
+          <span id="header-title" class="header-name">yoris <span>Agent</span></span>
+        </div>
+        <span id="header-model" class="meta-pill model-pill" hidden></span>
         <span id="header-usage" class="meta-pill usage-pill" hidden></span>
       </div>
       <div class="header-right">
         <span id="run-status" class="badge">就绪</span>
-        <button id="theme-toggle" class="icon-button" type="button" aria-label="切换浅色或深色主题" title="切换深浅主题">◐</button>
-        <button id="header-settings" class="icon-button" type="button" aria-label="打开能力与设置" title="能力与设置">⚙</button>
+        <button id="theme-toggle" class="icon-button" type="button" aria-label="切换浅色或深色主题" title="切换深浅主题">
+          <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg class="icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <button id="header-settings" class="icon-button" type="button" aria-label="打开能力与设置" title="能力与设置">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
       </div>
     </header>
 
@@ -105,25 +127,35 @@
       <section id="session-history" class="session-history" aria-label="会话记录" hidden></section>
 
       <section id="welcome" class="welcome">
+        <div class="welcome-glow" aria-hidden="true"></div>
         <div class="welcome-mark" aria-hidden="true">y</div>
-        <p class="welcome-kicker">CODING &amp; OFFICE AGENT</p>
+        <p class="welcome-kicker">GENERAL CODING &amp; OFFICE AGENT</p>
         <h1>今天想一起完成什么？</h1>
-        <p class="welcome-description">描述你的目标，我会读取工作区、调用工具并在沙盒中验证结果。</p>
+        <p class="welcome-description">读取仓库、搜索符号、执行命令、整理资料——所有高风险操作经审批后在隔离沙盒中完成。</p>
         <div class="suggestions">
           <button type="button" data-prompt="先浏览当前工作区目录结构，找出核心入口并总结项目架构。">
-            <span class="suggestion-icon" aria-hidden="true">⌘</span>
+            <span class="suggestion-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            </span>
             <strong>探索代码库</strong>
-            <small>理清结构、定位入口与关键逻辑</small>
+            <small>梳理模块结构、关键入口与调用链路</small>
+            <span class="suggestion-arrow" aria-hidden="true">→</span>
           </button>
           <button type="button" data-prompt="运行现有测试并定位失败原因，给出最小改动修复方案后验证通过。">
-            <span class="suggestion-icon" aria-hidden="true">✓</span>
+            <span class="suggestion-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            </span>
             <strong>调试与修复</strong>
-            <small>执行命令、排查报错并回归测试</small>
+            <small>执行测试命令、定位报错并回归验证</small>
+            <span class="suggestion-arrow" aria-hidden="true">→</span>
           </button>
           <button type="button" data-prompt="整理当前目录中的资料或数据文件，生成结构清晰的汇总报告。">
-            <span class="suggestion-icon" aria-hidden="true">▤</span>
+            <span class="suggestion-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            </span>
             <strong>资料与报告</strong>
-            <small>提取重点、汇总数据并生成文档</small>
+            <small>汇总数据与文档，交付结构化结论</small>
+            <span class="suggestion-arrow" aria-hidden="true">→</span>
           </button>
         </div>
       </section>
@@ -143,17 +175,19 @@
 
         <section id="approval" class="approval" aria-labelledby="approval-heading" hidden>
           <div class="approval-top">
-            <span class="approval-symbol" aria-hidden="true">!</span>
+            <span class="approval-symbol" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            </span>
             <div>
               <h3 id="approval-heading">需要你的确认</h3>
-              <p class="small muted">批准后才会执行这项操作。</p>
+              <p class="small muted">此操作已冻结参数，批准后才会实际执行。</p>
             </div>
           </div>
           <dl id="approval-meta" class="approval-meta"></dl>
           <h4>操作内容</h4>
           <pre id="approval-arguments" tabindex="0"></pre>
           <details class="approval-settings">
-            <summary>查看执行设置</summary>
+            <summary>查看执行环境与配置</summary>
             <pre id="approval-context" tabindex="0"></pre>
           </details>
           <p class="field-help">等待确认会计入任务时限；停止任务不会撤销此前完成的操作。</p>
@@ -181,7 +215,10 @@
       </section>
     </div>
 
-    <button id="jump-bottom" class="jump-bottom" type="button" aria-label="滚动到底部" hidden>↓ 回到最新</button>
+    <button id="jump-bottom" class="jump-bottom" type="button" aria-label="滚动到底部" hidden>
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M19 12l-7 7-7-7"/></svg>
+      <span>回到最新</span>
+    </button>
 
     <div class="composer-dock">
       <div id="global-error" class="notice danger" role="alert" hidden></div>
@@ -192,28 +229,32 @@
         <div class="composer-bottom">
           <div class="composer-left-tools">
             <div id="composer-project-wrap" class="composer-project-pill" title="新会话绑定的项目">
-              <span class="pill-icon" aria-hidden="true">◫</span>
+              <svg class="pill-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
               <label for="project-picker" class="sr-only">绑定项目</label>
               <select id="project-picker" class="composer-project-select" disabled></select>
               <span id="session-project-label" class="session-project-label" hidden></span>
             </div>
             <button id="composer-add-project" class="composer-tools" type="button" title="创建新项目并绑定到此会话" disabled>
-              <span aria-hidden="true">＋</span>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
               <span>新建项目</span>
             </button>
             <button id="composer-settings" class="composer-tools" type="button">
-              <span aria-hidden="true">⊕</span>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>
               <span>可用能力</span>
             </button>
           </div>
           <div class="composer-actions">
-            <span class="key-hint">Enter 发送 · Shift + Enter 换行</span>
-            <button id="ask" class="send-button" type="submit" aria-label="发送任务" disabled>↑</button>
-            <button id="cancel" class="send-button stop-button" type="button" aria-label="停止任务" hidden disabled>■</button>
+            <span class="key-hint">Enter 发送 · Shift+Enter 换行</span>
+            <button id="ask" class="send-button" type="submit" aria-label="发送任务" disabled>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+            </button>
+            <button id="cancel" class="send-button stop-button" type="button" aria-label="停止任务" hidden disabled>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2.5"/></svg>
+            </button>
           </div>
         </div>
       </form>
-      <p class="composer-note">在当前会话继续追问或中途补充引导，或点击左侧“新会话”开启新话题。</p>
+      <p class="composer-note">执行中随时输入补充说明进行中途引导，或按 ⌘K 开启新会话。</p>
     </div>
   </main>
 </div>
@@ -224,7 +265,9 @@
       <p class="eyebrow">工作区与扩展</p>
       <h2 id="settings-heading">能力与设置</h2>
     </div>
-    <button id="close-settings" class="icon-button" type="button" aria-label="关闭设置">×</button>
+    <button id="close-settings" class="icon-button" type="button" aria-label="关闭设置">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
   </div>
   <div class="settings-body">
     <details class="runtime-settings" open>
@@ -234,7 +277,7 @@
         <dt>任务限制</dt><dd id="budget">读取中</dd>
         <dt>工作目录</dt><dd id="workspace">读取中</dd>
       </dl>
-      <p class="field-help">任务进度实时持久化。可在侧栏“已保存的任务”继续暂停任务或查看历史结果。</p>
+      <p class="field-help">任务进度实时持久化。可在侧栏“后台与已保存任务”继续暂停任务或查看历史结果。</p>
     </details>
 
     <aside class="plugins-column" aria-labelledby="plugins-heading">
@@ -251,7 +294,7 @@
 
       <section class="panel import-panel" aria-labelledby="import-heading">
         <div class="import-title">
-          <img src="/static/plug.svg" alt="" width="19" height="19">
+          <img src="/static/plug.svg" alt="" width="18" height="18">
           <h3 id="import-heading">添加新的能力</h3>
         </div>
         <p class="small muted">选择插件 ZIP 包，预览并确认来源后再安装。最多 256 个条目，展开后不超过 4 MiB。</p>

@@ -1,7 +1,13 @@
 (() => {
   'use strict';
-  try { if (localStorage.getItem('yoris.theme') === 'dark') document.documentElement.dataset.theme = 'dark'; } catch (_) {}
+  function applyTheme(theme) {
+    if (theme === 'dark') document.documentElement.dataset.theme = 'dark';
+    else delete document.documentElement.dataset.theme;
+    try { localStorage.setItem('yoris.theme', theme); } catch (_) {}
+  }
+  try { if (localStorage.getItem('yoris.theme') === 'dark') applyTheme('dark'); } catch (_) {}
   const $ = id => document.getElementById(id);
+  if ($('theme-toggle')) $('theme-toggle').addEventListener('click', () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
   const state = {token:'', rows:[], probes:new Map(), revision:0, preview:null, uploading:false, installing:false};
   const el = (tag,cls,text) => {const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
   const notice = (id,text) => {$(id).textContent=text;$(id).hidden=!text;};
